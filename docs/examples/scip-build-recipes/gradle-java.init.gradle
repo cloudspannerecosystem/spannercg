@@ -1,0 +1,35 @@
+// Copyright 2026 Google LLC
+//
+// Use of this source code is governed by an MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
+// Java-only SCIP instrumentation (scip-javac 0.13.1), hardened for Spring:
+//  - jars ride the annotationProcessor CONFIGURATIONS (Error Prone owns the
+//    task-level processor path lazily; task mutation breaks it)
+//  - the -Xplugin arg is added in doFirst, at EXECUTION time: Spring's
+//    JavaConventions does setCompilerArgs(...) — a hard replace — during
+//    configuration, wiping anything added earlier
+//  - Kotlin tasks untouched (Spring's Kotlin 2.4.10 > scip-kotlinc's compiler)
+gradle.projectsLoaded {
+  if (gradle.parent != null) return
+  rootProject.allprojects { p ->
+    p.plugins.withId('java') {
+      // Materialize these four jars from Maven Central (e.g. `coursier fetch org.scip-code:scip-javac:0.13.1 org.scip-code:scip-java-bindings:0.9.0`)
+      // and point this comma-separated list at their absolute paths on your CI runner.
+      def jars = p.files('/PATH/TO/scip-javac-0.13.1.jar,/PATH/TO/scip-shared-0.13.1.jar,/PATH/TO/scip-java-bindings-0.9.0.jar,/PATH/TO/protobuf-java-4.34.2.jar'.split(','))
+      // EVERY source set has its own annotation-processor configuration
+      // (testFixtures, multi-release java21/java24, jmh, ...). Feeding only
+      // annotationProcessor/testAnnotationProcessor leaves those tasks with
+      // the -Xplugin flag but no jar -> "plug-in not found: scip".
+      p.sourceSets.all { ss ->
+        p.dependencies.add(ss.annotationProcessorConfigurationName, jars)
+      }
+      p.tasks.withType(org.gradle.api.tasks.compile.JavaCompile).configureEach { t ->
+        t.doFirst {
+          t.options.compilerArgs.add('-Xplugin:scip -sourceroot:' + rootProject.projectDir + ' -targetroot:' + rootProject.projectDir + '/build/scip-targetroot')
+        }
+      }
+    }
+  }
+}

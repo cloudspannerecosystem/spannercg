@@ -1,0 +1,28 @@
+// Copyright 2026 Google LLC
+//
+// Use of this source code is governed by an MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
+// Manual SCIP instrumentation via scip-kotlinc 0.13.1 + full plugin classpath.
+// Root build only — skips included builds (build-logic).
+gradle.projectsLoaded {
+  if (gradle.parent != null) return
+  rootProject.allprojects { p ->
+    p.tasks.matching { it.name.startsWith('compileKotlin') }.configureEach { t ->
+      try {
+        t.compilerOptions.freeCompilerArgs.addAll([
+          '-Xplugin=/PATH/TO/scip-kotlinc-0.13.1.jar',
+          '-Xplugin=/PATH/TO/scip-shared-0.13.1.jar',
+          '-Xplugin=/PATH/TO/scip-kotlin-bindings-0.9.0.jar',
+          '-Xplugin=/PATH/TO/scip-java-bindings-0.9.0.jar',
+          '-Xplugin=/PATH/TO/protobuf-kotlin-4.34.2.jar',
+          '-Xplugin=/PATH/TO/protobuf-java-4.34.2.jar',
+          '-Xplugin=/PATH/TO/annotations-13.0.jar',
+          '-P', 'plugin:scip-kotlinc:sourceroot=' + rootProject.projectDir,
+          '-P', 'plugin:scip-kotlinc:targetroot=' + rootProject.projectDir + '/build/scip-targetroot'
+        ])
+      } catch (Throwable e) { logger.warn("scip-manual: skip ${t.path}: $e") }
+    }
+  }
+}

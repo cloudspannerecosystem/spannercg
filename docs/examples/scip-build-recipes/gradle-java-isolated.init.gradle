@@ -1,0 +1,32 @@
+// Copyright 2026 Google LLC
+//
+// Use of this source code is governed by an MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
+// Isolated-Projects-compatible variant of gradle-java.init.gradle. Repos
+// that enable Gradle's Isolated Projects (JUnit 5 does) reject the classic
+// `rootProject.allprojects { ... }` wiring with "Project ':' cannot access
+// 'Project.plugins' functionality on subprojects" — and Isolated Projects
+// also forbids --no-configuration-cache, so drop that flag too.
+// gradle.lifecycle.beforeProject is the isolated-safe equivalent: it runs in
+// each project's own context. Proven on junit-team/junit5 (Gradle 9.7).
+// Jar paths below are one machine's Coursier cache — point them at wherever
+// your CI materializes the scip-javac artifacts (see README).
+gradle.lifecycle.beforeProject { p ->
+  p.plugins.withId('java') {
+    // Materialize these four jars from Maven Central (e.g. `coursier fetch org.scip-code:scip-javac:0.13.1 org.scip-code:scip-java-bindings:0.9.0`)
+    // and point this comma-separated list at their absolute paths on your CI runner.
+    def jars = p.files('/PATH/TO/scip-javac-0.13.1.jar,/PATH/TO/scip-shared-0.13.1.jar,/PATH/TO/scip-java-bindings-0.9.0.jar,/PATH/TO/protobuf-java-4.34.2.jar'.split(','))
+    p.sourceSets.all { ss ->
+      p.dependencies.add(ss.annotationProcessorConfigurationName, jars)
+    }
+    def targetroot = new File(p.gradle.rootProject != null ? p.rootDir : p.rootDir, 'build/scip-targetroot').absolutePath
+    def sourceroot = p.rootDir.absolutePath
+    p.tasks.withType(org.gradle.api.tasks.compile.JavaCompile).configureEach { t ->
+      t.doFirst {
+        t.options.compilerArgs.add('-Xplugin:scip -sourceroot:' + sourceroot + ' -targetroot:' + targetroot)
+      }
+    }
+  }
+}
