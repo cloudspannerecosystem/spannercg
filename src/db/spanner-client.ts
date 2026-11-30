@@ -9,7 +9,7 @@
 /**
  * Unified Spanner client factory and local Spanner Omni gRPC transport layer.
  *
- * NOTE ON NODE.JS SPANNER OMNI SUPPORT (b/575300246):
+ * NOTE ON NODE.JS SPANNER OMNI SUPPORT:
  * The official `@google-cloud/spanner` Node.js SDK does not yet provide a
  * built-in Spanner Omni client mode (currently only the Java, Go, and Python
  * Spanner client libraries expose native `OMNI` connection options).

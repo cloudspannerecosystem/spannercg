@@ -10,7 +10,7 @@ on:
   schedule:
     # Daily chaos soak at 06:00 UTC
     - cron: '0 6 * * *'
-    # Weekly Monday 08:00 UTC @google-cloud/spanner@latest canary (b/575300246)
+    # Weekly Monday 08:00 UTC @google-cloud/spanner@latest canary
     - cron: '0 8 * * 1'
   workflow_dispatch:
 
