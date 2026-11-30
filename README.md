@@ -2,7 +2,7 @@
 
 **One shared code graph for your whole team, served from Google Cloud Spanner.** The platform team indexes each repo once and publishes its graph to a shared Spanner instance. Every engineer's AI agent then reads that same graph: no local indexing, no per-repo setup. Ask how something works and get the exact source, the call paths, and the blast radius in one call, for repos you cloned and repos you never did. Local deployment on a single machine is also supported via [Spanner Omni](#run-locally-with-spanner-omni-instead-of-cloud-spanner).
 
-<img src="https://cdn.jsdelivr.net/npm/@google/spannercg@0.1.16/assets/dashboard-repo-details.png" alt="SpannerCG dashboard showing every repo on the shared instance, with one repo's details expanded" width="900" />
+<img src="https://raw.githubusercontent.com/cloudspannerecosystem/spannercg/main/assets/dashboard-repo-details.png" alt="SpannerCG dashboard showing every repo on the shared instance, with one repo's details expanded" width="900" />
 
 ## Table of contents
 
@@ -36,7 +36,7 @@ Every step is one command plus what you should see.
 
 ### Install the CLI (everyone)
 
-SpannerCG runs on Node.js 22.13 or later (tested on 22, 24, 26).
+SpannerCG runs on Node.js 22.16 or later (tested on 22, 24, 26).
 
 1. Check your Node.js version:
 
@@ -44,7 +44,7 @@ SpannerCG runs on Node.js 22.13 or later (tested on 22, 24, 26).
    node --version
    ```
 
-   If the version is below 22.13, install Node.js LTS:
+   If the version is below 22.16, install Node.js LTS:
 
    ```bash
    nvm install --lts && nvm use --lts
@@ -280,7 +280,7 @@ Your platform team has onboarded the repos. Your whole setup is one command.
 
    The output is `SpannerCG status dashboard is live at http://127.0.0.1:7317/`. The page refreshes itself:
 
-   <img src="https://cdn.jsdelivr.net/npm/@google/spannercg@0.1.16/assets/dashboard.png" alt="SpannerCG status dashboard" width="880" />
+   <img src="https://raw.githubusercontent.com/cloudspannerecosystem/spannercg/main/assets/dashboard.png" alt="SpannerCG status dashboard" width="880" />
 
 7. Remove a repo when its graph is no longer needed:
 
