@@ -10,14 +10,15 @@
  * Node.js version and built-in SQLite capability checks.
  *
  * SpannerCG requires:
- *   1. Unflagged `node:sqlite` (landed in Node.js 22.13.0 / 23.4.0; nodejs#55890)
- *   2. `StatementSync.prototype.iterate` (landed in Node.js 22.13.0 / 23.4.0; nodejs#54213)
- *   3. SQLite compiled with the FTS5 extension (included in official nodejs.org
- *      builds, but omitted by some distro/Homebrew builds).
+ *   1. Unflagged `node:sqlite` (landed in Node.js 22.13.0; nodejs#55890)
+ *   2. `StatementSync.prototype.iterate` (landed in Node.js 22.13.0; nodejs#54213)
+ *   3. SQLite compiled with the FTS5 extension (enabled in official nodejs.org
+ *      builds starting in Node.js 22.16.0 and 24.0.0 via nodejs#57621; never
+ *      backported to EOL 23.x, and omitted by some distro/Homebrew builds).
  *
  * Note on Node 25+: Node 25+ was previously hard-blocked here for V8's
  * turboshaft WASM JIT Zone allocator OOM during tree-sitter grammar compilation
- * (#54, #81, #140). That crash is now prevented across all Node >= 22.13
+ * (#54, #81, #140). That crash is now prevented across all Node >= 22.16
  * versions by re-execing with `--liftoff-only` in
  * `src/extraction/wasm-runtime-flags.ts` (#293, #298).
  *
@@ -27,20 +28,22 @@
 
 /**
  * Lowest supported Node.js version string. Matches the `engines.node` floor in
- * package.json (`>=22.13.0`). Both unflagged `node:sqlite` (nodejs#55890) and
- * `StatementSync.prototype.iterate` (nodejs#54213) landed in v22.13.0 (and
- * v23.4.0 on the 23.x line). `engines` alone only *warns* on install (unless
- * the user set `engine-strict`), so the CLI bootstrap also hard-blocks below
- * this floor.
+ * package.json (`^22.16.0 || >=24.0.0`). Official nodejs.org builds first
+ * compiled `node:sqlite` with `SQLITE_ENABLE_FTS5` in v22.16.0 and v24.0.0
+ * (nodejs#57621; never backported to EOL 23.x). `engines` alone only *warns*
+ * on install (unless the user set `engine-strict`), so the CLI bootstrap also
+ * hard-blocks below this floor.
  */
-export const MIN_NODE_VERSION = '22.13.0';
+export const MIN_NODE_VERSION = '22.16.0';
 
 /**
- * Return true when `nodeVersion` (e.g. `process.versions.node` or `'22.13.0'`)
+ * Return true when `nodeVersion` (e.g. `process.versions.node` or `'22.16.0'`)
  * satisfies SpannerCG's runtime floor:
  *   - Node 24.0.0+ (including 25.x, 26.x, and newer)
- *   - Node 23.4.0+ (where unflagged `node:sqlite` and `.iterate()` landed on 23.x)
- *   - Node 22.13.0+ (where unflagged `node:sqlite` and `.iterate()` were backported)
+ *   - Node 22.16.0+ (where `SQLITE_ENABLE_FTS5` landed on 22.x via nodejs#57621)
+ *
+ * Node 23.x is rejected because 23.x reached EOL before nodejs#57621 landed,
+ * so official Node 23 builds omit FTS5.
  */
 export function isNodeVersionSupported(nodeVersion: string): boolean {
   const cleaned = nodeVersion.trim().replace(/^v/i, '');
@@ -51,8 +54,7 @@ export function isNodeVersionSupported(nodeVersion: string): boolean {
     return false;
   }
   if (major >= 24) return true;
-  if (major === 23) return minor >= 4;
-  if (major === 22) return minor >= 13;
+  if (major === 22) return minor >= 16;
   return false;
 }
 
@@ -72,7 +74,7 @@ export function buildNodeTooOldBanner(nodeVersion: string): string {
     sep,
     `[SpannerCG] Unsupported Node.js version: ${nodeVersion}`,
     sep,
-    `SpannerCG requires Node.js ${MIN_NODE_VERSION} or newer (22.13+ or 24+).`,
+    `SpannerCG requires Node.js ${MIN_NODE_VERSION} or newer (22.16+ or 24+).`,
     'Older Node.js releases lack required built-in runtime APIs and are not',
     'supported.',
     '',

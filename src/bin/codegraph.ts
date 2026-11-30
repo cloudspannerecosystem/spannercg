@@ -93,10 +93,10 @@ async function loadCodeGraph(): Promise<typeof import('../index')> {
 const importESM = new Function('specifier', 'return import(specifier)') as
   (specifier: string) => Promise<typeof import('@clack/prompts')>;
 
-// Enforce the supported Node floor (>=22.13.0, or >=23.4.0 on 23.x, or >=24.0.0).
+// Enforce the supported Node floor (^22.16.0 || >=24.0.0).
 // `engines` in package.json only *warns* on install (unless engine-strict), so
-// hard-block here to keep users off versions that lack unflagged `node:sqlite`
-// or `StatementSync.prototype.iterate`.
+// hard-block here to keep users off versions that lack unflagged `node:sqlite`,
+// `StatementSync.prototype.iterate`, or SQLite FTS5 (nodejs#57621).
 const nodeVersion = process.versions.node;
 if (!isNodeVersionSupported(nodeVersion)) {
   process.stderr.write(buildNodeTooOldBanner(nodeVersion) + '\n');

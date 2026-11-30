@@ -15,7 +15,7 @@
  *
  * SpannerCG ships with a bundled Node runtime, so `node:sqlite` (real SQLite,
  * with WAL + FTS5) is always available — there is no native build step and no
- * wasm fallback. When run from source instead, it requires Node >= 22.13.
+ * wasm fallback. When run from source instead, it requires Node 22.16+ or 24+.
  */
 
 export interface SqliteStatement {
@@ -166,8 +166,8 @@ export function createDatabase(dbPath: string, opts?: { readOnly?: boolean }): {
     const msg = error instanceof Error ? error.message : String(error);
     throw new Error(
       'Failed to open SQLite via the built-in node:sqlite module.\n' +
-      'SpannerCG requires node:sqlite (Node.js 22.13+). Install the self-contained\n' +
-      'SpannerCG release (it bundles a compatible Node), or run on Node 22.13+.\n' +
+      'SpannerCG requires node:sqlite with FTS5 (Node.js 22.16+ or 24+). Install\n' +
+      'the self-contained SpannerCG release (it bundles a compatible Node), or run on Node 22.16+ / 24+.\n' +
       `Underlying error: ${msg}`
     );
   }

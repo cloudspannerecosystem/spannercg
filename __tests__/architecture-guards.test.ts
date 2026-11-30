@@ -168,7 +168,7 @@ describe('architecture guards (§5.2.4)', () => {
     const ciYml = fs.readFileSync(path.join(ROOT_DIR, '.github', 'workflows', 'ci.yml'), 'utf-8');
     expect(ciYml).toContain('contents: read');
     expect(ciYml).toContain('cancel-in-progress: true');
-    expect(ciYml).toContain("node: ['22.13.0', 24, 26]");
+    expect(ciYml).toContain("node: ['22.16.0', 24, 26]");
     expect(ciYml).toContain('npx vitest run --coverage --maxWorkers=2 --minWorkers=1');
     expect(ciYml).toContain(`'${DEFAULT_OMNI_IMAGE_TAG}'`);
     expect(ciYml).toContain(`'2026.r5'`);
@@ -193,6 +193,7 @@ describe('architecture guards (§5.2.4)', () => {
     const lockContent = fs.readFileSync(path.join(ROOT_DIR, 'package-lock.json'), 'utf-8');
     expect(lockContent).toContain('"node_modules/@vitest/coverage-v8"');
     expect(lockContent).not.toMatch(/airlock-proxy|uplink\.goog/);
+    expect(lockContent).not.toMatch(/\/-\/@/);
   });
 
   it('src/ and documentation files contain zero removed SPANNERCG_REGISTRY_{PROJECT,INSTANCE,ENDPOINT}, :9010, or host.docker.internal references', () => {

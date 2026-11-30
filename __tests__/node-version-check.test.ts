@@ -7,11 +7,11 @@
  */
 
 /**
- * Pin the Node.js version floor (`>=22.13.0` / `>=23.4.0` / `>=24.0.0`) and
- * SQLite FTS5 capability check + banners. Both unflagged `node:sqlite`
- * (nodejs#55890) and `StatementSync.prototype.iterate` (nodejs#54213) landed in
- * Node 22.13.0 and 23.4.0. Node 25+ is supported via `--liftoff-only` re-exec
- * in `src/extraction/wasm-runtime-flags.ts`.
+ * Pin the Node.js version floor (`^22.16.0 || >=24.0.0`) and
+ * SQLite FTS5 capability check + banners. Official nodejs.org builds first
+ * compiled `node:sqlite` with FTS5 in Node 22.16.0 and 24.0.0 (nodejs#57621;
+ * never backported to EOL 23.x). Node 25+ is supported via `--liftoff-only`
+ * re-exec in `src/extraction/wasm-runtime-flags.ts`.
  */
 
 import { describe, it, expect } from 'vitest';
@@ -26,16 +26,19 @@ import {
 } from '../src/bin/node-version-check';
 
 describe('isNodeVersionSupported', () => {
-  it('enforces the 22.13.0 floor on 22.x and 23.4.0 floor on 23.x, while allowing 24, 25, and 26+', () => {
-    expect(MIN_NODE_VERSION).toBe('22.13.0');
+  it('enforces the 22.16.0 floor on 22.x, rejects EOL 23.x, and allows 24, 25, and 26+', () => {
+    expect(MIN_NODE_VERSION).toBe('22.16.0');
     expect(isNodeVersionSupported('18.20.0')).toBe(false);
     expect(isNodeVersionSupported('20.19.0')).toBe(false);
     expect(isNodeVersionSupported('22.5.0')).toBe(false);
     expect(isNodeVersionSupported('22.12.0')).toBe(false);
-    expect(isNodeVersionSupported('22.13.0')).toBe(true);
+    expect(isNodeVersionSupported('22.13.0')).toBe(false);
+    expect(isNodeVersionSupported('22.15.1')).toBe(false);
+    expect(isNodeVersionSupported('22.16.0')).toBe(true);
     expect(isNodeVersionSupported('v22.22.0')).toBe(true);
     expect(isNodeVersionSupported('23.3.0')).toBe(false);
-    expect(isNodeVersionSupported('23.4.0')).toBe(true);
+    expect(isNodeVersionSupported('23.4.0')).toBe(false);
+    expect(isNodeVersionSupported('23.11.1')).toBe(false);
     expect(isNodeVersionSupported('24.0.0')).toBe(true);
     expect(isNodeVersionSupported('25.7.0')).toBe(true);
     expect(isNodeVersionSupported('26.2.0')).toBe(true);
@@ -50,9 +53,9 @@ describe('buildNodeTooOldBanner', () => {
     );
   });
 
-  it('states the supported floor matching MIN_NODE_VERSION (22.13.0) without leaking sqlite internals', () => {
-    expect(MIN_NODE_VERSION).toBe('22.13.0');
-    const banner = buildNodeTooOldBanner('22.12.0');
+  it('states the supported floor matching MIN_NODE_VERSION (22.16.0) without leaking sqlite internals', () => {
+    expect(MIN_NODE_VERSION).toBe('22.16.0');
+    const banner = buildNodeTooOldBanner('22.15.0');
     expect(banner).toContain(`requires Node.js ${MIN_NODE_VERSION} or newer`);
     expect(banner.toLowerCase()).not.toContain('sqlite');
     expect(banner.toLowerCase()).not.toContain('fts5');
