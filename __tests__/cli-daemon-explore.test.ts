@@ -24,12 +24,17 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { getDaemonPidPath, getDaemonRuntimeDir } from '../src/mcp/daemon-paths';
 
 const CLI = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
 
+function canonicalRoot(root: string): string {
+  try { return fs.realpathSync(root); } catch { return path.resolve(root); }
+}
+
 function readDaemonPid(root: string): number | null {
   try {
-    const raw = JSON.parse(fs.readFileSync(path.join(root, '.spannercg', 'daemon.pid'), 'utf8')) as { pid?: number };
+    const raw = JSON.parse(fs.readFileSync(getDaemonPidPath(canonicalRoot(root)), 'utf8')) as { pid?: number };
     return typeof raw.pid === 'number' ? raw.pid : null;
   } catch {
     return null;
@@ -69,6 +74,7 @@ describe.runIf(fs.existsSync(CLI))('CLI explore via daemon', () => {
     for (const pid of daemonPids) {
       try { process.kill(pid); } catch { /* already gone */ }
     }
+    fs.rmSync(getDaemonRuntimeDir(canonicalRoot(dir)), { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -96,7 +102,7 @@ describe.runIf(fs.existsSync(CLI))('CLI explore via daemon', () => {
     // Kill the running daemon so "no new daemon appears" is provable.
     const pid = readDaemonPid(dir);
     if (pid) { try { process.kill(pid); } catch { /* gone */ } }
-    fs.rmSync(path.join(dir, '.spannercg', 'daemon.pid'), { force: true });
+    fs.rmSync(getDaemonPidPath(canonicalRoot(dir)), { force: true });
 
     const flagOut = runExplore(dir, 'releaseStock', ['--no-daemon']);
     expect(flagOut).toContain('releaseStock');

@@ -196,11 +196,14 @@ describeOmni('multi-repo explore (Omni): local + remote repo param, MCP then CLI
     try { handler?.setRepoRouter(null); } catch { /* teardown */ }
     try { await localCg?.close(); } catch { /* teardown */ }
     // Reap any daemons the CLI tests spawned.
+    const { getDaemonPidPath, getDaemonRuntimeDir } = await import('../src/mcp/daemon-paths');
     for (const dir of dirs.values()) {
+      const canonical = (() => { try { return fs.realpathSync(dir); } catch { return path.resolve(dir); } })();
       try {
-        const rec = JSON.parse(fs.readFileSync(path.join(dir, '.spannercg', 'daemon.pid'), 'utf8')) as { pid?: number };
+        const rec = JSON.parse(fs.readFileSync(getDaemonPidPath(canonical), 'utf8')) as { pid?: number };
         if (rec.pid) process.kill(rec.pid);
       } catch { /* none */ }
+      fs.rmSync(getDaemonRuntimeDir(canonical), { recursive: true, force: true });
     }
     // Drop temporary registry and graph databases from local Omni (R2-9):
     const regSt = RegistryStore.open(omniRegistryCoords(REG_DB));

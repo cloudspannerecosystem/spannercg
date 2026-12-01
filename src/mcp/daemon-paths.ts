@@ -15,14 +15,15 @@
  *
  *   - `daemon.sock` — Unix domain socket / named pipe the daemon listens on.
  *   - `daemon.pid` — atomic-create lockfile holding the daemon's pid + version.
+ *   - `daemon.log` — detached daemon stderr/stdout log.
  *
- * Both live under `.spannercg/` so the project-scoped uninstall (`spannercg
- * uninit`) sweeps them up for free.
+ * All three live outside the project root under `~/.spannercg/run/<hash>/` so
+ * MCP serving never creates or dirties files inside the user's git repository.
  *
  * Special-case: Unix domain socket paths have a hard length limit (~104 on
- * macOS, ~108 on Linux); when the in-project path exceeds it we fall back to
+ * macOS, ~108 on Linux); when the runtime-dir path exceeds it we fall back to
  * an absolute-path hash under `os.tmpdir()`. The pidfile always stays in the
- * project (it doesn't have a length limit) — and acts as the authoritative
+ * runtime dir (it doesn't have a length limit) — and acts as the authoritative
  * pointer to the socket path the daemon chose.
  *
  * Second special-case (#997, #974): some filesystems can't host an AF_UNIX node
@@ -39,19 +40,33 @@
 import * as crypto from 'crypto';
 import * as os from 'os';
 import * as path from 'path';
-import { getCodeGraphDir } from '../directory';
+import { codeGraphDirName } from '../directory';
 
-/** Soft upper bound for in-project socket paths. */
+/** Soft upper bound for Unix domain socket paths (~104 macOS, ~108 Linux). */
 const POSIX_SOCKET_PATH_LIMIT = 100;
 
-/** Short stable identifier for a project root — used in tmpdir/pipe names. */
+/** Short stable identifier for a project root — used in runtime dir & socket names. */
 function projectHash(projectRoot: string): string {
-  return crypto.createHash('sha256').update(path.resolve(projectRoot)).digest('hex').slice(0, 16);
+  const dirName = codeGraphDirName();
+  const resolved = path.resolve(projectRoot);
+  const key = dirName === '.spannercg' ? resolved : `${resolved}\0${dirName}`;
+  return crypto.createHash('sha256').update(key).digest('hex').slice(0, 16);
+}
+
+/**
+ * Per-project daemon runtime directory under the user's home directory
+ * (`~/.spannercg/run/<hash>`). Keeping `daemon.pid`, `daemon.sock`, and
+ * `daemon.log` outside the project root guarantees MCP serving never creates
+ * or dirties files inside the user's git repository (especially in attach-only
+ * checkouts that have no local `.spannercg/`).
+ */
+export function getDaemonRuntimeDir(projectRoot: string): string {
+  return path.join(os.homedir(), '.spannercg', 'run', projectHash(projectRoot));
 }
 
 /**
  * The deterministic tmpdir socket path for `projectRoot` — the fallback used
- * when the in-project location can't host a socket (too long, or an FS that
+ * when the runtime-dir location can't host a socket (too long, or an FS that
  * doesn't support AF_UNIX). Hash keeps it project-scoped, and being purely a
  * function of the root means the daemon and the proxy compute the identical
  * path without talking to each other.
@@ -67,21 +82,19 @@ function tmpdirSocketPath(projectRoot: string): string {
  * coordination — even when the preferred candidate is unusable and both fall
  * through to the same fallback.
  *
- *   - Windows: a single named pipe (lives in the kernel pipe namespace, not on
- *     the project FS, so neither the length nor the ExFAT hazard applies).
- *   - Short in-project path: `[ .spannercg/daemon.sock , <tmpdir> ]` — try the
- *     project first, fall back to tmpdir if its FS can't host a socket (#997).
- *   - Long in-project path (deep monorepos, Bazel out dirs): `[ <tmpdir> ]` only
- *     — bind would throw ENAMETOOLONG, so we skip straight to tmpdir.
+ *   - Windows: a single named pipe (lives in the kernel pipe namespace).
+ *   - Short runtime-dir path: `[ ~/.spannercg/run/<hash>/daemon.sock , <tmpdir> ]`.
+ *   - Long runtime-dir path (long $HOME): `[ <tmpdir> ]` only — bind would throw
+ *     ENAMETOOLONG, so we skip straight to tmpdir.
  */
 export function getDaemonSocketCandidates(projectRoot: string): string[] {
   if (process.platform === 'win32') {
     return [`\\\\.\\pipe\\spannercg-${projectHash(projectRoot)}`];
   }
-  const inProject = path.join(getCodeGraphDir(projectRoot), 'daemon.sock');
+  const runtimeSock = path.join(getDaemonRuntimeDir(projectRoot), 'daemon.sock');
   const tmp = tmpdirSocketPath(projectRoot);
-  if (inProject.length > POSIX_SOCKET_PATH_LIMIT) return [tmp];
-  return [inProject, tmp];
+  if (runtimeSock.length > POSIX_SOCKET_PATH_LIMIT) return [tmp];
+  return [runtimeSock, tmp];
 }
 
 /**
@@ -96,9 +109,14 @@ export function getDaemonSocketPath(projectRoot: string): string {
   return getDaemonSocketCandidates(projectRoot)[0]!;
 }
 
-/** Absolute path to the daemon pid lockfile for `projectRoot`. */
+/** Absolute path to the daemon pid lockfile for `projectRoot` (outside the repo). */
 export function getDaemonPidPath(projectRoot: string): string {
-  return path.join(getCodeGraphDir(projectRoot), 'daemon.pid');
+  return path.join(getDaemonRuntimeDir(projectRoot), 'daemon.pid');
+}
+
+/** Absolute path to the detached daemon's log file for `projectRoot` (outside the repo). */
+export function getDaemonLogPath(projectRoot: string): string {
+  return path.join(getDaemonRuntimeDir(projectRoot), 'daemon.log');
 }
 
 /** Structured contents of the pid lockfile. */

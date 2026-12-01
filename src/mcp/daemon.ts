@@ -228,6 +228,7 @@ export class Daemon {
     const listen = (socketPath: string): Promise<net.Server> =>
       new Promise<net.Server>((resolve, reject) => {
         if (process.platform !== 'win32') {
+          try { fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 }); } catch { /* handled by listen */ }
           try { fs.unlinkSync(socketPath); } catch { /* not-exists is fine */ }
         }
         const server = net.createServer((socket) => this.handleConnection(socket));
@@ -562,9 +563,9 @@ export type AcquireResult =
  */
 export function tryAcquireDaemonLock(projectRoot: string): AcquireResult {
   const pidPath = getDaemonPidPath(projectRoot);
-  // Make sure the .spannercg/ directory exists — the daemon may be the first
-  // thing to touch it on a fresh-clone-but-already-initialized checkout.
-  fs.mkdirSync(path.dirname(pidPath), { recursive: true });
+  // Make sure the per-project runtime directory exists with owner-only perms
+  // so daemon.pid, daemon.sock, and daemon.log aren't readable by other users.
+  fs.mkdirSync(path.dirname(pidPath), { recursive: true, mode: 0o700 });
 
   const info: DaemonLockInfo = {
     pid: process.pid,

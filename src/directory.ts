@@ -90,9 +90,56 @@ export function isCodeGraphDataDir(name: string): boolean {
 }
 
 /**
+ * Per-project out-of-tree data directory overrides used by ephemeral Spanner
+ * builds (`index`/`sync` scratching inside `os.tmpdir()` so zero `.spannercg*`
+ * files are ever created inside the user's git working tree).
+ */
+const codeGraphDirOverrides = new Map<string, string>();
+
+function canonicalProjectKey(projectRoot: string): string {
+  const resolved = path.resolve(projectRoot);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isPathInsideDir(childPath: string, parentDir: string): boolean {
+  const rel = path.relative(path.resolve(parentDir), path.resolve(childPath));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/**
+ * Redirect `getCodeGraphDir(projectRoot)` to an absolute out-of-tree directory
+ * (e.g. an `os.tmpdir()` scratch folder) for the current process, or pass `null`
+ * to clear the override. Keeps `SPANNERCG_DIR` strict while allowing ephemeral
+ * builds to run completely outside the repository.
+ */
+export function setCodeGraphDirOverride(projectRoot: string, absDir: string | null): void {
+  const key = canonicalProjectKey(projectRoot);
+  if (absDir === null) {
+    codeGraphDirOverrides.delete(key);
+  } else {
+    codeGraphDirOverrides.set(key, path.resolve(absDir));
+  }
+}
+
+/** Whether `projectRoot` currently has an out-of-tree data directory override. */
+export function hasCodeGraphDirOverride(projectRoot: string): boolean {
+  if (codeGraphDirOverrides.size === 0) return false;
+  return codeGraphDirOverrides.has(canonicalProjectKey(projectRoot));
+}
+
+/**
  * Get the .spannercg directory path for a project
  */
 export function getCodeGraphDir(projectRoot: string): string {
+  if (codeGraphDirOverrides.size === 0) {
+    return path.join(projectRoot, codeGraphDirName());
+  }
+  const override = codeGraphDirOverrides.get(canonicalProjectKey(projectRoot));
+  if (override) return override;
   return path.join(projectRoot, codeGraphDirName());
 }
 
@@ -684,9 +731,12 @@ export function createDirectory(projectRoot: string): void {
   // Create main directory (if it doesn't exist)
   fs.mkdirSync(codegraphDir, { recursive: true });
 
-  // Write .gitignore inside .spannercg (create if absent, upgrade a stale
-  // pre-wildcard default left by an older version — issue #788).
-  ensureGitignore(path.join(codegraphDir, '.gitignore'));
+  // Write .gitignore inside .spannercg when the data dir lives inside the repo
+  // (create if absent, upgrade a stale pre-wildcard default left by an older
+  // version — issue #788). Out-of-tree ephemeral scratch dirs don't need one.
+  if (isPathInsideDir(codegraphDir, projectRoot)) {
+    ensureGitignore(path.join(codegraphDir, '.gitignore'));
+  }
 }
 
 /**
@@ -825,15 +875,18 @@ export function validateDirectory(projectRoot: string): {
     return { valid: false, errors };
   }
 
-  // Auto-repair / upgrade .gitignore (non-critical file). A missing one is
-  // recreated; a stale pre-wildcard default that never ignored daemon.pid is
-  // regenerated in place (issue #788); a user-authored file is left alone.
-  const gitignorePath = path.join(codegraphDir, '.gitignore');
-  const existedBefore = fs.existsSync(gitignorePath);
-  if (!ensureGitignore(gitignorePath) && !existedBefore) {
-    // Only a missing-and-uncreatable file is surfaced; a failed in-place
-    // upgrade of an existing file is non-fatal — the index still works.
-    errors.push('.gitignore missing in .spannercg directory and could not be created');
+  // Auto-repair / upgrade .gitignore (non-critical file) when inside the repo.
+  // A missing one is recreated; a stale pre-wildcard default that never ignored
+  // daemon.pid is regenerated in place (issue #788); a user-authored file is
+  // left alone.
+  if (isPathInsideDir(codegraphDir, projectRoot)) {
+    const gitignorePath = path.join(codegraphDir, '.gitignore');
+    const existedBefore = fs.existsSync(gitignorePath);
+    if (!ensureGitignore(gitignorePath) && !existedBefore) {
+      // Only a missing-and-uncreatable file is surfaced; a failed in-place
+      // upgrade of an existing file is non-fatal — the index still works.
+      errors.push('.gitignore missing in .spannercg directory and could not be created');
+    }
   }
 
   return {

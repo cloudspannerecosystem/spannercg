@@ -45,7 +45,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { spawn, StdioOptions } from 'child_process';
-import { findNearestCodeGraphRoot, getCodeGraphDir } from '../directory';
+import { findNearestCodeGraphRoot, getCodeGraphDir, isInitialized } from '../directory';
 import { StdioTransport } from './transport';
 import { MCPEngine } from './engine';
 import { MCPSession } from './session';
@@ -56,7 +56,7 @@ import {
   tryAcquireDaemonLock,
 } from './daemon';
 import { connectWithHello, runLocalHandshakeProxy } from './proxy';
-import { getDaemonSocketCandidates } from './daemon-paths';
+import { getDaemonLogPath, getDaemonRuntimeDir, getDaemonSocketCandidates } from './daemon-paths';
 import { checkForUpdateInBackground } from '../upgrade/update-check';
 import { EARLY_PPID } from './early-ppid';
 import { supervisionLostReason, parsePpidPollMs, parseHostPpid } from './ppid-watchdog';
@@ -146,7 +146,7 @@ export function stampLogChunk(chunk: string | Uint8Array): string | Uint8Array {
  * still dies: a wedged loop writes nothing, so the files stay still.
  */
 export function watchdogProgressPaths(root: string | null): { progressPaths?: string[] } {
-  if (!root) return {};
+  if (!root || !isInitialized(root)) return {};
   const dbPath = path.join(getCodeGraphDir(root), 'spannercg.db');
   return { progressPaths: [dbPath, `${dbPath}-wal`] };
 }
@@ -193,7 +193,9 @@ export function spawnDetachedDaemon(root: string): void {
   let logFd: number | null = null;
   let stdio: StdioOptions = 'ignore';
   try {
-    logFd = fs.openSync(path.join(getCodeGraphDir(root), 'daemon.log'), 'a');
+    const logPath = getDaemonLogPath(root);
+    fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+    logFd = fs.openSync(logPath, 'a', 0o600);
     stdio = ['ignore', logFd, logFd];
   } catch {
     stdio = 'ignore'; // no log file — discard daemon output rather than fail
@@ -298,9 +300,22 @@ export class MCPServer {
 
     const root = resolveDaemonRoot(this.projectPath);
     if (!root) {
-      // No initialized project found — daemon mode has nowhere to put its
-      // socket. The fresh-checkout / outside-project case; behave as before.
+      // No initialized project found — daemon mode has nowhere to key on.
+      // The fresh-checkout / outside-project case; behave as before.
       return this.startDirect('no .spannercg/ root found');
+    }
+
+    // Fail fast to direct mode if the daemon runtime dir (~/.spannercg/run/<hash>)
+    // isn't writable (e.g. read-only $HOME or Seatbelt-style sandbox), instead
+    // of spawning a doomed daemon and polling for ~6s before falling back.
+    try {
+      const runtimeDir = getDaemonRuntimeDir(root);
+      fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+      const probe = path.join(runtimeDir, `.probe-${process.pid}`);
+      fs.writeFileSync(probe, '');
+      fs.unlinkSync(probe);
+    } catch {
+      return this.startDirect('daemon runtime dir is not writable');
     }
 
     try {
