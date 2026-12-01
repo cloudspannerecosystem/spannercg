@@ -48,9 +48,11 @@ try {
 
 import { Command } from 'commander';
 import { CANCEL as SETUP_CANCEL, type Prompter as SetupPrompter } from '../setup/prompter';
+import * as crypto from 'crypto';
+import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
-import { getCodeGraphDir, isInitialized, isSpannerAttachRoot, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, hasStructuralKeyword, extractCodeTokens } from '../directory';
+import { getCodeGraphDir, setCodeGraphDirOverride, hasCodeGraphDirOverride, isInitialized, isSpannerAttachRoot, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, hasStructuralKeyword, extractCodeTokens } from '../directory';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
 import { createShimmerProgress } from '../ui/shimmer-progress';
@@ -438,18 +440,24 @@ function printIndexResult(clack: typeof import('@clack/prompts'), result: IndexR
     clack.note(breakdown, 'Error breakdown');
 
     if (projectPath) {
-      writeErrorLog(projectPath, result.errors);
-      clack.log.info('See .spannercg/errors.log for details');
+      const logPath = writeErrorLog(projectPath, result.errors);
+      if (logPath) {
+        clack.log.info(`See ${logPath} for details`);
+      }
     }
 
     if (result.filesIndexed > 0) {
       clack.log.info(`The index is fully usable ${getGlyphs().dash} only the failed files are missing.`);
     }
   } else if (projectPath) {
-    const logPath = path.join(getCodeGraphDir(projectPath), 'errors.log');
-    if (fs.existsSync(logPath)) {
-      fs.unlinkSync(logPath);
-    }
+    const logPath = hasCodeGraphDirOverride(projectPath)
+      ? ephemeralErrorLogPath(projectPath)
+      : path.join(getCodeGraphDir(projectPath), 'errors.log');
+    try {
+      if (fs.existsSync(logPath)) {
+        fs.unlinkSync(logPath);
+      }
+    } catch { /* best-effort */ }
   }
 }
 
@@ -529,14 +537,26 @@ async function offerIndexIgnoredRepos(
   return result;
 }
 
-/**
- * Write detailed error log to .spannercg/errors.log
- */
-function writeErrorLog(projectPath: string, errors: Array<{ message: string; filePath?: string; severity: string; code?: string }>): void {
-  const cgDir = getCodeGraphDir(projectPath);
-  if (!fs.existsSync(cgDir)) return;
+function ephemeralErrorLogPath(projectPath: string): string {
+  const hash = crypto.createHash('sha256').update(path.resolve(projectPath)).digest('hex').slice(0, 12);
+  return path.join(os.homedir(), '.spannercg', 'logs', `errors-${hash}.log`);
+}
 
-  const logPath = path.join(cgDir, 'errors.log');
+/**
+ * Write detailed error log. For ephemeral/out-of-repo builds, persist under
+ * `~/.spannercg/logs/errors-<hash>.log` (best-effort so an unwritable $HOME
+ * never aborts a publish) without creating files inside the repository.
+ */
+function writeErrorLog(projectPath: string, errors: Array<{ message: string; filePath?: string; severity: string; code?: string }>): string | null {
+  const isEphemeral = hasCodeGraphDirOverride(projectPath);
+  let logPath: string;
+  if (isEphemeral) {
+    logPath = ephemeralErrorLogPath(projectPath);
+  } else {
+    const cgDir = getCodeGraphDir(projectPath);
+    if (!fs.existsSync(cgDir)) return null;
+    logPath = path.join(cgDir, 'errors.log');
+  }
 
   // Group errors by file path
   const errorsByFile = new Map<string, Array<{ message: string; code?: string }>>();
@@ -572,7 +592,43 @@ function writeErrorLog(projectPath: string, errors: Array<{ message: string; fil
     lines.push(err.message);
   }
 
-  fs.writeFileSync(logPath, lines.join('\n') + '\n');
+  try {
+    if (isEphemeral) {
+      fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+    }
+    fs.writeFileSync(logPath, lines.join('\n') + '\n');
+    return isEphemeral ? logPath : '.spannercg/errors.log';
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Create a disposable build scratch directory in `$TMPDIR` (`os.tmpdir()`) and
+ * redirect `getCodeGraphDir(projectPath)` to it for this process. Zero
+ * `.spannercg*` files are ever created inside the user's git working tree —
+ * not even while indexing is in flight or after a crash/SIGKILL.
+ */
+function activateEphemeralScratch(projectPath: string): { scratch: string; cleanup: () => void } {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), `spannercg-scratch-${process.pid}-`));
+  setCodeGraphDirOverride(projectPath, scratch);
+  let cleaned = false;
+  const cleanup = (): void => {
+    if (cleaned) return;
+    cleaned = true;
+    setCodeGraphDirOverride(projectPath, null);
+    try { fs.rmSync(scratch, { recursive: true, force: true }); } catch { /* best-effort */ }
+  };
+  // Clean up on normal exit AND on Ctrl+C / SIGTERM (process.exit() does not
+  // unwind async finallys, while the exit handler catches all graceful exits).
+  process.on('exit', cleanup);
+  const onSignal = (sig: NodeJS.Signals): void => {
+    cleanup();
+    process.exit(sig === 'SIGINT' ? 130 : 143);
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  return { scratch, cleanup };
 }
 
 /**
@@ -1390,23 +1446,10 @@ program
   .option('--no-scip-guard', 'Acknowledge publishing WITHOUT a SCIP artifact over remote codebase knowledge that has compiler-verified coverage (downgrades verified results to best-effort matching)')
   .option('--store-source', 'Store verbatim source code in Spanner to enable remote repo context for agents')
   .option('--no-store-source', 'Do not store verbatim source code in Spanner (symbol-only remote mode)')
-  .option('--ephemeral', 'Index into a disposable workspace (.spannercg-ephemeral-<pid>/) that is DELETED when the command finishes — nothing persists locally. For CI writers publishing to the remote codebase knowledge: the push still transfers only what changed (it compares against the remote), and the runner needs no cached state. Requires no prior init.')
+  .option('--ephemeral', 'Index into a disposable scratch workspace in $TMPDIR (os.tmpdir()) that is DELETED when the command finishes — nothing persists inside the repository. Automatically enabled for env-pinned CI writers (SPANNERCG_SPANNER_*) with no local .spannercg/ workbench. Requires no prior init.')
   .action(async (pathArg: string | undefined, options: { force?: boolean; quiet?: boolean; verbose?: boolean; scip?: string[]; ephemeral?: boolean; scipGuard?: boolean; storeSource?: boolean }) => {
     const projectPath = resolveProjectPath(pathArg);
     if (options.ephemeral === undefined) options.ephemeral = await shouldDefaultEphemeral(projectPath) || undefined;
-    if (options.ephemeral) {
-      // A unique .spannercg-* name rides the existing machinery end to end:
-      // codeGraphDirName() reads SPANNERCG_DIR live, and the `.spannercg-`
-      // prefix rule already makes the scanner, watcher, and sibling processes
-      // skip the directory (#636). Removed by the exit handler below — an
-      // exit handler rather than a finally, so the many process.exit() paths
-      // (which do not unwind async finallys) still clean up.
-      process.env.SPANNERCG_DIR = `.spannercg-ephemeral-${process.pid}`;
-      const scratch = path.join(projectPath, process.env.SPANNERCG_DIR);
-      process.on('exit', () => {
-        try { fs.rmSync(scratch, { recursive: true, force: true }); } catch { /* best-effort */ }
-      });
-    }
     const scipIndexPath = options.scip?.length ? options.scip.map((p) => path.resolve(p)) : undefined;
     for (const p of scipIndexPath ?? []) {
       if (!fs.existsSync(p)) {
@@ -1424,20 +1467,10 @@ program
         process.exit(1);
       }
 
-      const { default: CodeGraph, getDatabasePath } = await loadCodeGraph();
-
-      // Self-bootstrap (init absorbed): a repo that was never initialized
-      // gets its .spannercg/ created here — `index` IS the onboarding
-      // command. Ephemeral mode needs none (fresh unique workspace).
-      if (!options.ephemeral && !isInitialized(projectPath)) {
-        await CodeGraph.init(projectPath, { index: false });
-        info(`Initialized .spannercg/ in ${projectPath}`);
-      }
-
       // Onboarding preflight: bind (machine default from setup), the
       // existing-index gate (sync to update, drop-repo+index to rebuild),
-      // corpus provenance, census nudge. Runs BEFORE recreate() so a
-      // refusal never destroys local state.
+      // corpus provenance, census nudge. Runs BEFORE creating any DB or
+      // scratch directory so a refusal/stop never leaves files behind.
       {
         const verdict = await indexPreflight(projectPath, {
           interactive: process.stdout.isTTY === true && !options.quiet && !options.ephemeral,
@@ -1450,20 +1483,26 @@ program
         process.env.SPANNERCG_STORE_SOURCE = options.storeSource ? '1' : '0';
       }
 
-      // `index` is a FULL re-index — identical to a fresh `init`. RECREATE the
-      // database from scratch (discard .spannercg/spannercg.db + its WAL) rather
-      // than opening the old graph and DELETE-ing every row. The clear-then-index
-      // approach reported "0 nodes" without the clear (#874); the recreate keeps
-      // that fixed AND avoids the failure mode where, on a large or pre-fix
-      // poisoned index, the per-row FTS delete churn wedged the main thread long
-      // enough to trip the liveness watchdog before scanning even began (#1067).
-      // recreate() hands back a fresh, empty instance — no clear() needed. For
-      // fast incremental updates use `sync`.
-      // Ephemeral: the unique workspace name guarantees a fresh start, so a
-      // plain init (no prior state to discard) is the correct entry point.
-      const cg = options.ephemeral
-        ? await CodeGraph.init(projectPath, { index: false })
-        : await CodeGraph.recreate(projectPath);
+      if (options.ephemeral) {
+        activateEphemeralScratch(projectPath);
+      }
+
+      const { default: CodeGraph, getDatabasePath } = await loadCodeGraph();
+
+      // `index` is a FULL re-index — identical to a fresh `init`. For an
+      // existing local workbench, RECREATE the database from scratch (discard
+      // .spannercg/spannercg.db + its WAL) rather than opening and DELETE-ing
+      // every row (#874, #1067). For ephemeral builds (fresh $TMPDIR scratch)
+      // or first-time local onboarding, init directly.
+      let cg: Awaited<ReturnType<typeof CodeGraph.init>>;
+      if (options.ephemeral) {
+        cg = await CodeGraph.init(projectPath, { index: false });
+      } else if (!isInitialized(projectPath)) {
+        cg = await CodeGraph.init(projectPath, { index: false });
+        info(`Initialized .spannercg/ in ${projectPath}`);
+      } else {
+        cg = await CodeGraph.recreate(projectPath);
+      }
 
       // Supervise the indexer: self-terminate if orphaned (parent shim killed)
       // or if the main thread wedges — neither was guarded on this path (#999).
@@ -1526,11 +1565,14 @@ program
         }
 
         // Platforms without native file-watching get the polling fallback
-        // offer here, as the retired `init` used to make it.
-        try {
-          const { offerWatchFallback } = await import('../installer');
-          await offerWatchFallback(clack, projectPath);
-        } catch { /* non-fatal */ }
+        // offer here, as the retired `init` used to make it. Skip in ephemeral
+        // mode so we never prompt to install a watcher for a throwaway scratch.
+        if (!options.ephemeral) {
+          try {
+            const { offerWatchFallback } = await import('../installer');
+            await offerWatchFallback(clack, projectPath);
+          } catch { /* non-fatal */ }
+        }
 
         clack.outro('Done');
         cg.destroy();
@@ -1551,7 +1593,7 @@ program
   .description('Sync changes since last index')
   .option('-q, --quiet', 'Suppress output (for git hooks)')
   .option('--scip <paths...>', 'Re-apply user-supplied SCIP index(es) for the synced files (file or targetroot dir, repeatable)')
-  .option('--ephemeral', 'Stateless incremental sync for CI writers: hydrate a disposable workspace FROM the remote codebase knowledge (scoped batched reads), sync only what changed on disk, push the delta, and delete the workspace. Requires a Spanner backend (machine config from `spannercg setup` + committed repoId, or SPANNERCG_SPANNER_* env); no local .spannercg/ is read or left behind.')
+  .option('--ephemeral', 'Stateless incremental sync for CI writers: hydrate a disposable workspace in $TMPDIR (os.tmpdir()) FROM the remote codebase knowledge (scoped batched reads), sync only what changed on disk, push the delta, and delete the scratch workspace. Requires a Spanner backend (machine config from `spannercg setup` + committed repoId, or SPANNERCG_SPANNER_* env); automatically enabled for env-pinned CI writers with no local .spannercg/.')
   .option('--no-scip-guard', 'Acknowledge publishing WITHOUT a SCIP artifact over remote codebase knowledge that has compiler-verified coverage (downgrades verified results to best-effort matching)')
   .option('--store-source', 'Store verbatim source code in Spanner to enable remote repo context for agents')
   .option('--no-store-source', 'Do not store verbatim source code in Spanner (symbol-only remote mode)')
@@ -1572,12 +1614,7 @@ program
 
     if (options.ephemeral === undefined) options.ephemeral = await shouldDefaultEphemeral(projectPath) || undefined;
     if (options.ephemeral) {
-      // Same disposable-workspace mechanics as `index --ephemeral`.
-      process.env.SPANNERCG_DIR = `.spannercg-ephemeral-${process.pid}`;
-      const scratch = path.join(projectPath, process.env.SPANNERCG_DIR);
-      process.on('exit', () => {
-        try { fs.rmSync(scratch, { recursive: true, force: true }); } catch { /* best-effort */ }
-      });
+      activateEphemeralScratch(projectPath);
     }
 
     try {

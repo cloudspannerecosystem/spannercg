@@ -21,7 +21,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import type CodeGraph from '../index';
-import { findNearestCodeGraphRoot } from '../directory';
+import { findNearestCodeGraphRoot, isInitialized } from '../directory';
 import { watchDisabledReason } from '../sync';
 import { ToolHandler } from './tools';
 import { QueryPool, resolvePoolSize } from './query-pool';
@@ -209,14 +209,18 @@ export class MCPEngine {
         try { this.cg.close(); } catch { /* ignore */ }
         this.cg = null;
       }
-      this.cg = await loadCodeGraph().openForQueries(resolvedRoot);
+      this.cg = isInitialized(resolvedRoot)
+        ? await loadCodeGraph().open(resolvedRoot)
+        : await loadCodeGraph().openForQueries(resolvedRoot);
       this.projectPath = resolvedRoot;
       this.toolHandler.setDefaultCodeGraph(this.cg);
       this.toolHandler.setDefaultOpenFailure(null);
       this.configureRepoRouter(resolvedRoot);
-      this.startWatching();
-      this.catchUpSync();
-      this.maybeStartPool(resolvedRoot);
+      if (!this.cg.isAttached()) {
+        this.startWatching();
+        this.catchUpSync();
+        this.maybeStartPool(resolvedRoot);
+      }
     } catch (err) {
       // Still failing — caller will try again on the next tool call. Keep the
       // PRECISE attach-resolution reason (repo not onboarded / registry
@@ -297,14 +301,22 @@ export class MCPEngine {
 
     this.projectPath = resolvedRoot;
     try {
-      this.cg = await loadCodeGraph().open(resolvedRoot);
+      this.cg = isInitialized(resolvedRoot)
+        ? await loadCodeGraph().open(resolvedRoot)
+        : await loadCodeGraph().openForQueries(resolvedRoot);
       this.toolHandler.setDefaultCodeGraph(this.cg);
+      this.toolHandler.setDefaultOpenFailure(null);
       this.configureRepoRouter(resolvedRoot);
-      this.startWatching();
-      this.catchUpSync();
-      this.maybeStartPool(resolvedRoot);
+      if (!this.cg.isAttached()) {
+        this.startWatching();
+        this.catchUpSync();
+        this.maybeStartPool(resolvedRoot);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (err instanceof Error && err.name === 'AttachResolutionError') {
+        this.toolHandler.setDefaultOpenFailure(msg);
+      }
       process.stderr.write(`[SpannerCG MCP] Failed to open project at ${resolvedRoot}: ${msg}\n`);
     }
   }

@@ -43,6 +43,7 @@ import * as os from 'os';
 import * as path from 'path';
 import {
   getDaemonPidPath,
+  getDaemonRuntimeDir,
   getDaemonSocketCandidates,
   getDaemonSocketPath,
 } from '../src/mcp/daemon-paths';
@@ -78,21 +79,35 @@ function errno(code: string): NodeJS.ErrnoException {
 }
 
 describe('getDaemonSocketCandidates (#997)', () => {
-  it.runIf(POSIX)('returns [in-project, tmpdir] for a normal short path', () => {
-    const root = path.join(os.tmpdir(), 'cg-cand-short');
-    const candidates = getDaemonSocketCandidates(root);
-    expect(candidates).toHaveLength(2);
-    expect(candidates[0]).toBe(path.join(root, '.spannercg', 'daemon.sock'));
-    expect(candidates[1]!.startsWith(os.tmpdir())).toBe(true);
-    expect(path.basename(candidates[1]!)).toMatch(/^spannercg-[0-9a-f]{16}\.sock$/);
+  it.runIf(POSIX)('returns [runtime-dir, tmpdir] outside the repo for a normal short $HOME', () => {
+    const prevHome = process.env.HOME;
+    const shortHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-h-'));
+    tmpDirs.push(shortHome);
+    process.env.HOME = shortHome;
+    try {
+      const root = path.join(os.tmpdir(), 'cg-cand-short');
+      const candidates = getDaemonSocketCandidates(root);
+      expect(candidates).toHaveLength(2);
+      expect(candidates[0]).toBe(path.join(getDaemonRuntimeDir(root), 'daemon.sock'));
+      expect(candidates[0]!.startsWith(root)).toBe(false);
+      expect(candidates[1]!.startsWith(os.tmpdir())).toBe(true);
+      expect(path.basename(candidates[1]!)).toMatch(/^spannercg-[0-9a-f]{16}\.sock$/);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    }
   });
 
-  it.runIf(POSIX)('drops straight to [tmpdir] when the in-project path is too long', () => {
-    // A deep root pushes `.spannercg/daemon.sock` past the POSIX socket limit.
-    const root = path.join('/tmp', 'x'.repeat(120));
-    const candidates = getDaemonSocketCandidates(root);
-    expect(candidates).toHaveLength(1);
-    expect(candidates[0]!.startsWith(os.tmpdir())).toBe(true);
+  it.runIf(POSIX)('drops straight to [tmpdir] when the runtime-dir socket path is too long', () => {
+    const prevHome = process.env.HOME;
+    process.env.HOME = path.join('/tmp', 'x'.repeat(120));
+    try {
+      const root = path.join(os.tmpdir(), 'cg-cand-long-home');
+      const candidates = getDaemonSocketCandidates(root);
+      expect(candidates).toHaveLength(1);
+      expect(candidates[0]!.startsWith(os.tmpdir())).toBe(true);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    }
   });
 
   it.runIf(POSIX)('is deterministic and project-scoped: same root → same tmpdir fallback', () => {
@@ -108,7 +123,7 @@ describe('getDaemonSocketCandidates (#997)', () => {
   it.runIf(!POSIX)('returns a single named pipe on Windows', () => {
     const candidates = getDaemonSocketCandidates('C:/dev/proj');
     expect(candidates).toHaveLength(1);
-    expect(candidates[0]!.startsWith('\\\\.\\pipe\\codegraph-')).toBe(true);
+    expect(candidates[0]!.startsWith('\\\\.\\pipe\\spannercg-')).toBe(true);
   });
 
   it('getDaemonSocketPath returns the preferred candidate (index 0)', () => {
@@ -208,14 +223,16 @@ describe('lock acquisition without hard links (#997)', () => {
   // (macOS ENOTSUP, Linux EPERM, Windows EISDIR — all acquire via the fallback).
   // Here we just guard that the refactored catch block didn't break the normal
   // link path: a clean acquire, and a second caller correctly sees it held.
-  it.runIf(POSIX)('tryAcquireDaemonLock still acquires on a normal FS, and a second caller is told it is taken', () => {
+  it.runIf(POSIX)('tryAcquireDaemonLock still acquires on a normal FS outside the repo, and a second caller is told it is taken', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-lock-'));
     tmpDirs.push(root);
+    tmpDirs.push(getDaemonRuntimeDir(root));
 
     const first = tryAcquireDaemonLock(root);
     expect(first.kind).toBe('acquired');
     const pidPath = getDaemonPidPath(root);
     expect(fs.existsSync(pidPath)).toBe(true);
+    expect(fs.existsSync(path.join(root, '.spannercg'))).toBe(false);
     expect(decodeLockInfo(fs.readFileSync(pidPath, 'utf8'))?.pid).toBe(process.pid);
 
     const second = tryAcquireDaemonLock(root); // link() → EEXIST → taken

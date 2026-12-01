@@ -46,7 +46,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
-import { getDaemonSocketPath } from '../src/mcp/daemon-paths';
+import { getDaemonLogPath, getDaemonPidPath, getDaemonRuntimeDir, getDaemonSocketPath } from '../src/mcp/daemon-paths';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 
@@ -154,14 +154,14 @@ function isAlive(pid: number): boolean {
 
 function readLockPid(root: string): number | null {
   try {
-    const raw = fs.readFileSync(path.join(root, '.spannercg', 'daemon.pid'), 'utf8');
+    const raw = fs.readFileSync(getDaemonPidPath(root), 'utf8');
     const info = JSON.parse(raw);
     return typeof info.pid === 'number' ? info.pid : null;
   } catch { return null; }
 }
 
 function readDaemonLog(root: string): string {
-  try { return fs.readFileSync(path.join(root, '.spannercg', 'daemon.log'), 'utf8'); }
+  try { return fs.readFileSync(getDaemonLogPath(root), 'utf8'); }
   catch { return ''; }
 }
 
@@ -203,6 +203,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     }
     await new Promise((r) => setTimeout(r, 50));
     servers.length = 0;
+    fs.rmSync(getDaemonRuntimeDir(realRoot), { recursive: true, force: true });
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -218,8 +219,11 @@ describe('Shared MCP daemon (issue #411)', () => {
     // The launcher is a PROXY (not the daemon itself) — that's the detach fix.
     await waitFor(() => first.stderr.some((l) => l.includes('Attached to shared daemon')), 8000);
 
-    // A detached daemon came up and recorded itself.
-    await waitFor(() => fs.existsSync(path.join(realRoot, '.spannercg', 'daemon.pid')), 8000);
+    // A detached daemon came up and recorded itself (outside the repo).
+    await waitFor(() => fs.existsSync(getDaemonPidPath(realRoot)), 8000);
+    expect(fs.existsSync(path.join(realRoot, '.spannercg', 'daemon.pid'))).toBe(false);
+    expect(fs.existsSync(path.join(realRoot, '.spannercg', 'daemon.sock'))).toBe(false);
+    expect(fs.existsSync(path.join(realRoot, '.spannercg', 'daemon.log'))).toBe(false);
     await waitFor(() => countListeningLines(realRoot) >= 1, 8000);
     const daemonPid = readLockPid(realRoot);
     expect(daemonPid).toBeTruthy();
@@ -313,14 +317,16 @@ describe('Shared MCP daemon (issue #411)', () => {
     await waitFor(() => findResponse(first.stdout, 1), 10000);
     // Direct mode — no daemon machinery touched.
     expect(first.stderr.some((l) => l.includes('Attached to shared daemon'))).toBe(false);
-    expect(fs.existsSync(path.join(realRoot, '.spannercg', 'daemon.pid'))).toBe(false);
-    expect(fs.existsSync(path.join(realRoot, '.spannercg', 'daemon.log'))).toBe(false);
+    expect(fs.existsSync(getDaemonPidPath(realRoot))).toBe(false);
+    expect(fs.existsSync(getDaemonLogPath(realRoot))).toBe(false);
   }, 20000);
 
   it('clears a stale (dead-pid) lockfile and a fresh daemon takes over', async () => {
     // Plant a lockfile pointing at a definitely-dead pid + the real socket path.
+    const pidPath = getDaemonPidPath(realRoot);
+    fs.mkdirSync(path.dirname(pidPath), { recursive: true });
     fs.writeFileSync(
-      path.join(realRoot, '.spannercg', 'daemon.pid'),
+      pidPath,
       JSON.stringify({
         pid: 999_999,
         version: '0.0.0-fake',
@@ -347,10 +353,15 @@ describe('Shared MCP daemon (issue #411)', () => {
   it('proxy falls back to direct mode on a daemon version mismatch', async () => {
     const net = await import('net');
     const sockPath = getDaemonSocketPath(realRoot);
+    const pidPath = getDaemonPidPath(realRoot);
+    fs.mkdirSync(path.dirname(pidPath), { recursive: true });
+    if (process.platform !== 'win32') {
+      fs.mkdirSync(path.dirname(sockPath), { recursive: true });
+    }
     // Plant a live-pid lockfile so the launcher treats the lock as held, and a
     // mini-server that answers with a mismatched-version hello.
     fs.writeFileSync(
-      path.join(realRoot, '.spannercg', 'daemon.pid'),
+      pidPath,
       JSON.stringify({ pid: process.pid, version: '0.0.0-mismatch', socketPath: sockPath, startedAt: Date.now() }),
     );
     const miniServer = net.createServer((sock) => {
@@ -422,7 +433,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     server.child.stdin.end();
 
     expect(await waitProcessExit(daemonPid, 10000)).toBe(true);
-    expect(fs.existsSync(path.join(realRoot, '.spannercg', 'daemon.pid'))).toBe(false);
+    expect(fs.existsSync(getDaemonPidPath(realRoot))).toBe(false);
   }, 30000);
 
   it('proxy survives the daemon dying mid-session and keeps serving (#662)', async () => {
@@ -446,7 +457,7 @@ describe('Shared MCP daemon (issue #411)', () => {
       // This is the wait that historically flaked — surface WHERE the request
       // died: proxy side (stderr) or daemon side (daemon.log).
       let daemonLog = '<no daemon.log>';
-      try { daemonLog = fs.readFileSync(path.join(realRoot, '.spannercg', 'daemon.log'), 'utf8').split('\n').slice(-25).join('\n'); } catch { /* absent */ }
+      try { daemonLog = fs.readFileSync(getDaemonLogPath(realRoot), 'utf8').split('\n').slice(-25).join('\n'); } catch { /* absent */ }
       throw new Error(
         `${(e as Error).message}\ndaemonAlive=${isAlive(daemonPid)} proxyAlive=${isAlive(server.child.pid!)}\n` +
         `--- proxy stderr tail ---\n${server.stderr.slice(-15).join('')}\n--- daemon.log tail ---\n${daemonLog}`

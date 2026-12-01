@@ -181,11 +181,17 @@ describe('daemon observability for watchdog kills (#1431)', () => {
   it('derives watchdog progressPaths from the project root', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-wd-paths-'));
     try {
+      // Uninitialized / Spanner attach-only roots have no local SQLite DB.
+      expect(watchdogProgressPaths(dir)).toEqual({});
+      expect(watchdogProgressPaths(null)).toEqual({});
+
+      // Initialized local SQLite roots return the DB and its WAL file.
+      fs.mkdirSync(path.join(dir, '.spannercg'), { recursive: true });
+      fs.writeFileSync(path.join(dir, '.spannercg', 'spannercg.db'), '');
       const { progressPaths } = watchdogProgressPaths(dir);
       expect(progressPaths).toHaveLength(2);
       expect(progressPaths![0].endsWith(path.join('.spannercg', 'spannercg.db'))).toBe(true);
       expect(progressPaths![1]).toBe(`${progressPaths![0]}-wal`);
-      expect(watchdogProgressPaths(null)).toEqual({});
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
