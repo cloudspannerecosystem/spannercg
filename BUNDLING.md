@@ -46,7 +46,7 @@ linux/amd64`).
    Releases, symlinks `spannercg` onto PATH. Re-run to upgrade; `--uninstall` to
    remove.
 2. **npm** ([`scripts/npm-shim.js`](scripts/npm-shim.js)) — preserves
-   `npm i -g @google/spannercg`. The main package is a tiny shim; the
+   `npm i -g @google-cloud/spannercg`. The main package is a tiny shim; the
    bundles ship as per-platform `optionalDependencies`
    (`spannercg-<target>` with `os`/`cpu`), so npm installs only the
    matching one. The shim — run by the user's Node — execs the bundle, so the
