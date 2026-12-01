@@ -16,7 +16,7 @@
  *     canonical installer script (single source of truth) so the download /
  *     version-resolution / PATH logic never drifts between first-install and
  *     upgrade.
- *   - **npm** — installed via `npm i -g @google/spannercg`. Upgrading
+ *   - **npm** — installed via `npm i -g @google-cloud/spannercg`. Upgrading
  *     shells out to npm.
  *   - **npx** — ephemeral; nothing to upgrade (next `npx` fetches latest).
  *   - **source** — a git checkout running its own `dist/`; `git pull` + rebuild.
@@ -39,7 +39,7 @@ import { spawnSync } from 'child_process';
 import { ansiColorsEnabled } from '../ui/color';
 
 export const REPO = 'cloudspannerecosystem/spannercg';
-export const NPM_PACKAGE = '@google/spannercg';
+export const NPM_PACKAGE = '@google-cloud/spannercg';
 const RAW_BASE = `https://raw.githubusercontent.com/${REPO}/main`;
 export const INSTALL_SH_URL = `${RAW_BASE}/install.sh`;
 

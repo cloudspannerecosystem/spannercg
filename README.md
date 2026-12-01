@@ -55,7 +55,7 @@ SpannerCG runs on Node.js 22.16 or later (tested on 22, 24, 26).
 2. Install the CLI:
 
    ```bash
-   npm i -g @google/spannercg
+   npm i -g @google-cloud/spannercg
    ```
 
 3. Confirm that it resolves:
@@ -334,7 +334,7 @@ To remove the server from every agent it was installed into:
 spannercg uninstall
 ```
 
-Project graphs and your machine configuration are left untouched. To remove the CLI itself, run `npm uninstall -g @google/spannercg`.
+Project graphs and your machine configuration are left untouched. To remove the CLI itself, run `npm uninstall -g @google-cloud/spannercg`.
 
 ### Run locally with Spanner Omni instead of Cloud Spanner
 

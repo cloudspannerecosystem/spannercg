@@ -89,7 +89,7 @@ To remove the server from every configured agent, run the following command:
 spannercg uninstall
 ```
 
-Project graphs and your machine configuration are left untouched. To remove the CLI itself, run `npm uninstall -g @google/spannercg`.
+Project graphs and your machine configuration are left untouched. To remove the CLI itself, run `npm uninstall -g @google-cloud/spannercg`.
 
 ## Ask questions about a repo
 
