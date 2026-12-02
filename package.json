@@ -1,6 +1,6 @@
 {
   "name": "@google-cloud/spannercg",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "description": "Code intelligence and knowledge graph for any codebase, served from Google Cloud Spanner or local Spanner Omni — shared, compiler-accurate code context for AI agents over MCP.",
   "repository": {
     "type": "git",
