@@ -20,6 +20,8 @@ This plugin connects your AI coding agent (Antigravity, Claude Code, Codex, or a
 
 ## Installation
 
+> **Preview:** Agent plugin packaging is currently in preview. For the standard CLI installation and setup guide, see the [main SpannerCG README](../README.md).
+
 ### Antigravity
 
 ```bash
