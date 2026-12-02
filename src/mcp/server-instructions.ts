@@ -27,55 +27,28 @@
  */
 export const SERVER_INSTRUCTIONS = `# SpannerCG — code intelligence over an indexed knowledge graph
 
-SpannerCG is a SQLite knowledge graph of every symbol, edge, and file in
-the workspace — pre-computed structure you would otherwise re-derive by
-reading files (cached intelligence: thousands of parse/trace decisions you
-don't pay to re-reason each run). Reads are sub-millisecond; the index lags
-writes by ~1s through the file watcher. Reach for it BEFORE *and* while
-writing or editing code — not just for questions: one call returns the
-verbatim source PLUS who calls it and what it affects, so you edit with the
-blast radius in view. More accurate context, in far fewer tokens and
-round-trips than reading files yourself.
-
-## One tool: spannercg_explore — use it instead of reading files
-
-There is a single tool, \`spannercg_explore\`, and it is Read-equivalent. It
-takes either a natural-language question or a bag of symbol/file names and
-returns the **verbatim, line-numbered source** of the relevant symbols
-grouped by file — the same \`<n>\\t<line>\` shape \`Read\` gives you, safe to
-\`Edit\` from — PLUS the call path among them (including dynamic-dispatch hops
-like callbacks, React re-render, and JSX children that grep can't follow) and
-a blast-radius summary of what depends on them.
-
-Whether you're answering "how does X work" or implementing a change (fixing a
-bug, adding a feature), call \`spannercg_explore\` before you Read. ONE call
-usually answers the whole question. SpannerCG IS the pre-built search index —
-so running your own grep + read loop, or delegating the lookup to a separate
-file-reading sub-task/agent, repeats work spannercg already did and costs more
-for the same answer. A direct spannercg answer is typically one to a few
-calls; a grep/read exploration is dozens.
+Use \`spannercg_explore\` BEFORE \`Read\` or \`Grep\` in onboarded repositories (\`spannercg.json\` or \`.spannercg/\`) — both for questions and before editing. It is Read-equivalent: one call returns verbatim, line-numbered source (\`<n>\\t<line>\`, safe to \`Edit\` from) grouped by file, PLUS call paths (including dynamic dispatch like callbacks, React re-render, and JSX children) and blast-radius dependents. Pass \`repo\` to query another repo on the shared instance, or \`spannercg_list_repos\` to list them.
 
 ## How to query
 
-- **Almost any question — "how does X work", architecture, a bug, "what/where is X", or surveying an area** → \`spannercg_explore\` with a natural-language question or the relevant names. ONE capped call returns the verbatim source grouped by file; most often the ONLY call you need.
-- **"How does X reach/become Y? / the flow / the path from X to Y"** → \`spannercg_explore\`, naming the symbols that span the flow (e.g. \`mutateElement renderScene\`) — it surfaces the call path among them, riding dynamic-dispatch hops, and returns their source.
-- **Reading or editing a file/symbol you can name** → put its name or file path in the \`spannercg_explore\` query — it returns that current line-numbered source (safe to \`Edit\` from) with the call path and blast radius attached, so you don't Read it separately. For an overloaded name it returns every matching definition's body in one call.
-- **Need more?** Call \`spannercg_explore\` again with more specific names — treat the source it returns as already Read.
+- **Any code question, bug, or architecture survey** → call \`spannercg_explore\` with a natural-language question or relevant symbol/file names. Usually one call replaces dozens of grep/read round-trips (and avoids spawning a separate file-reading subagent).
+- **Trace a flow ("how does X reach Y?")** → name the endpoint symbols in one \`spannercg_explore\` call (e.g. \`mutateElement renderScene\`); it returns the call path across dynamic-dispatch hops and their source.
+- **Read or edit a named file or symbol** → include its name or path in \`spannercg_explore\` to get current line-numbered source with callers and blast radius attached. Overloaded names return every matching body in one call.
+- **Need more detail?** Call \`spannercg_explore\` again with narrower names; treat returned source as already Read.
 
 ## Anti-patterns
 
-- **Trust spannercg's results — don't re-verify them with grep.** They come from a full AST parse; re-checking with grep is slower, less accurate, and wastes context.
-- **Don't grep or Read first** to find or understand indexed code — ONE \`spannercg_explore\` returns the relevant symbols' source together in a single round-trip. Reach for raw \`Read\`/\`Grep\` only to confirm a specific detail spannercg didn't cover, or for what spannercg doesn't index (configs, docs).
-- **Don't reconstruct a flow by hand** — name the endpoints in one \`spannercg_explore\` and it surfaces the path between them, dynamic-dispatch hops included.
-- **After editing, check the staleness banner.** When a tool response starts with "⚠️ Some files referenced below were edited since the last index sync…", the listed files are pending re-index — Read those specific files for accurate content. Every file NOT in that banner is fresh, so still trust spannercg. A different, rarer banner — "⚠️ SpannerCG auto-sync is DISABLED…" — means live watching stopped entirely (the whole index is frozen, not just a few files); until it's resolved, Read files directly to confirm anything that may have changed.
-- **A file flagged "⚠ changed on disk after the last index sync" drifted from its index** (most common on projects queried via \`projectPath\`, which have no live watcher). SpannerCG never serves a possibly-mis-sliced body from such a file — it either shows the file's full CURRENT source (trust it as a Read) or omits the source with this flag. When the source was omitted, Read that specific file; line numbers referencing it elsewhere in the response may be shifted until that project's next sync. All unflagged files remain trustworthy.
+- **Don't grep or Read first, and don't re-verify results with grep.** The graph comes from full AST/SCIP analysis; re-checking with grep is slower, less accurate, and wastes context. Use raw \`Read\`/\`Grep\` only for unindexed files (configs, docs) or details \`spannercg_explore\` omitted.
+- **Don't reconstruct flows by hand** — pass both endpoints to \`spannercg_explore\`.
+- **Check staleness banners after edits:**
+  - "⚠️ Some files referenced below were edited since the last index sync…" → \`Read\` only the listed files; still trust unflagged files.
+  - "⚠️ SpannerCG auto-sync is DISABLED…" → live watching stopped (whole index is frozen); \`Read\` files directly until resolved.
+  - "⚠ changed on disk after the last index sync" (common with \`projectPath\`) → if full current source is shown, trust it as a Read; if source is omitted, \`Read\` that file directly (line numbers referencing it may have shifted).
 
 ## Limitations
 
-- If a tool reports a project isn't indexed (no \`.spannercg/\`), stop calling spannercg tools for that project for the rest of the session and use your built-in tools there instead. Indexing is the user's decision — mention they can run \`spannercg index\` if it comes up, but don't run it yourself.
-- Index lags file writes by ~1 second.
-- Cross-file resolution is best-effort name matching; ambiguous calls may return multiple candidates.
-- No live correctness validation — that's still the TypeScript compiler / test suite / linter's job. SpannerCG supplements those with structural context they don't have.
+- If a tool reports a project isn't indexed (no \`spannercg.json\` or \`.spannercg/\`), stop calling spannercg for that project for the rest of the session and use built-in tools. Indexing is the user's decision — never run \`spannercg index\` yourself.
+- Local index lags file writes by ~1s; without SCIP, cross-file resolution is best-effort. Use the compiler, tests, and linter for live correctness checks.
 `;
 
 /**
@@ -85,28 +58,15 @@ calls; a grep/read exploration is dozens.
  * index is the bug behind #964: it breaks monorepos where only sub-projects are
  * indexed, and a server that started before `spannercg index` never surfaces the
  * tools afterward). Instead of an "inactive" note, this variant tells the agent
- * spannercg works **per project**: there's no default project to query, so pass
- * a `projectPath` to any project that HAS a `.spannercg/`. The full single-
- * project playbook ({@link SERVER_INSTRUCTIONS}) is sent instead when the root
- * IS indexed, so the common case stays tight.
+ * spannercg works **per project** and across served repos.
  */
-export const SERVER_INSTRUCTIONS_NO_ROOT_INDEX = `# SpannerCG — available (per-project; pass projectPath)
+export const SERVER_INSTRUCTIONS_NO_ROOT_INDEX = `# SpannerCG — available (per-project and cross-repo)
 
-SpannerCG is a SQLite knowledge graph of a codebase's symbols, edges, and
-files: one \`spannercg_explore\` call returns the verbatim, line-numbered source
-of the relevant symbols PLUS the call paths between them and a blast-radius
-summary — replacing a grep + Read loop with one round-trip.
+SpannerCG serves a pre-computed code graph: one \`spannercg_explore\` call returns verbatim, line-numbered source PLUS call paths and blast-radius dependents — replacing a grep + Read loop in one round-trip.
 
-This server started somewhere with no \`.spannercg/\` of its own, so there is no
-default project — but the tools are available and work **per project**:
+This server started outside an indexed root (no \`spannercg.json\` or \`.spannercg/\` here), so there is no default local project — but tools work per project and across your shared instance:
 
-- To query a project that HAS a \`.spannercg/\` index (e.g. a service inside a
-  monorepo, or a second repo), pass its path as \`projectPath\` to
-  \`spannercg_explore\` (and any other spannercg tool). SpannerCG resolves the
-  nearest \`.spannercg/\` at or above that path and answers from it — for as many
-  projects as you like in one session.
-- For a project with no \`.spannercg/\`, use your built-in tools (Read/Grep/Glob)
-  for that project. Indexing is the user's decision — don't run it yourself, but
-  if it comes up they can run \`spannercg index\` in a project to enable spannercg
-  there (a new index is picked up live, no restart).
+- **Another local project or monorepo package** with \`spannercg.json\` or \`.spannercg/\`: pass its path as \`projectPath\` to \`spannercg_explore\`.
+- **Repositories served on your shared instance**: call \`spannercg_list_repos\`, or pass \`repo\` to \`spannercg_explore\`.
+- **Unindexed projects**: use built-in tools (Read/Grep/Glob). Indexing is the user's decision — never run \`spannercg index\` yourself.
 `;
