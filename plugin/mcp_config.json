@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "spannercg": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@google-cloud/spannercg@0.1.17",
+        "serve",
+        "--mcp"
+      ],
+      "tools": {
+        "spannercg_explore": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
