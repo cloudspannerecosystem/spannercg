@@ -630,6 +630,10 @@ export class CodeGraph {
       // Reset BEFORE acquiring the lock: a run that cannot take the lock (or
       // fails before applying the overlay) must never vouch for SCIP.
       this.runCarriedScip = false;
+      if (hasScipInput(options.scipIndexPath)) {
+        const { validateScipInputs } = await import('./extraction/scip-adapter');
+        validateScipInputs(options.scipIndexPath);
+      }
       try {
         this.fileLock.acquire();
       } catch {
@@ -965,6 +969,10 @@ export class CodeGraph {
       // Reset BEFORE acquiring the lock: a lock-contended sync returns early
       // without applying any overlay and must never vouch for SCIP.
       this.runCarriedScip = false;
+      if (hasScipInput(options.scipIndexPath)) {
+        const { validateScipInputs } = await import('./extraction/scip-adapter');
+        validateScipInputs(options.scipIndexPath);
+      }
       try {
         this.fileLock.acquire();
       } catch {
@@ -1059,7 +1067,11 @@ export class CodeGraph {
             const { hashScipInputs } = await import('./extraction/scip-adapter');
             corpusHash = hashScipInputs(options.scipIndexPath!);
             corpusChanged = this.queries.getMetadata('scip_corpus_hash') !== corpusHash;
-          } catch { /* unreadable input — the overlay call below will surface it */ }
+          } catch {
+            // Unreadable input — force entry into applyScipOverlay so the
+            // error surfaces loudly instead of falling through to runCarriedScip = true.
+            corpusChanged = true;
+          }
         }
         if (scipSupplied && (corpusChanged || result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0)) {
           const tScip = Date.now();

@@ -301,6 +301,44 @@ export function collectScipFiles(scipPath: string | string[]): string[] {
 }
 
 /**
+ * Validate user-supplied `--scip` input(s) up front and return the resolved
+ * `.scip` files. Rejects missing paths, directories containing zero `.scip`
+ * files (e.g. a failed build targetroot), and unreadable files so an empty
+ * or broken `--scip` argument can never silently run a 0-doc overlay and
+ * vouch for SCIP coverage.
+ */
+export function validateScipInputs(scipPath: string | string[]): string[] {
+  const inputs = Array.isArray(scipPath) ? scipPath : [scipPath];
+  if (inputs.length === 0) {
+    throw new Error('--scip: at least one .scip file or directory is required');
+  }
+  const resolved: string[] = [];
+  for (const input of inputs) {
+    if (!fs.existsSync(input)) {
+      throw new Error(`--scip: no such file or directory: ${input}`);
+    }
+    let files: string[];
+    try {
+      files = collectScipFiles(input);
+    } catch (err) {
+      throw new Error(`--scip: cannot read ${input}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (files.length === 0) {
+      throw new Error(`--scip: no .scip files found in ${input}`);
+    }
+    for (const f of files) {
+      try {
+        fs.accessSync(f, fs.constants.R_OK);
+      } catch (err) {
+        throw new Error(`--scip: cannot read ${f}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      resolved.push(f);
+    }
+  }
+  return resolved;
+}
+
+/**
  * Content hash of an entire SCIP corpus (every input file's bytes, in the
  * same deterministic order the loader uses). Stored in graph metadata so a
  * sync can tell an artifact-only refresh (regenerated corpus, zero source

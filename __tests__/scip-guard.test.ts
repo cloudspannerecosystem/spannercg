@@ -32,6 +32,7 @@ import {
   isScipGuardError,
   assertScipRunPolicy,
 } from '../src/db/scip-guard';
+import { validateScipInputs } from '../src/extraction/scip-adapter';
 import type { QueryBuilder } from '../src/db/queries';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 
@@ -238,6 +239,46 @@ describe('scip-guard unit rules', () => {
       { source: 'n-t1-fn', target: 'n-callee', kind: 'calls', line: 6, prov: 'heuristic' },
       { source: 'n-t1-fn', target: 'n-callee', kind: 'calls', line: 7, prov: '' },
     ]);
+  });
+
+  it('validateScipInputs rejects missing paths, empty dirs, and unreadable files while accepting nested .scip dirs', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scip-validate-'));
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    const missing = path.join(root, 'does-not-exist.scip');
+    expect(() => validateScipInputs(missing)).toThrow(/no such file or directory/);
+    expect(() => validateScipInputs([])).toThrow(/at least one \.scip/);
+
+    const emptyDir = path.join(root, 'empty');
+    fs.mkdirSync(emptyDir);
+    expect(() => validateScipInputs(emptyDir)).toThrow(/no \.scip files found/);
+
+    const nonScipDir = path.join(root, 'only-txt');
+    fs.mkdirSync(nonScipDir);
+    fs.writeFileSync(path.join(nonScipDir, 'README.txt'), 'not scip');
+    expect(() => validateScipInputs(nonScipDir)).toThrow(/no \.scip files found/);
+
+    const nestedDir = path.join(root, 'targetroot');
+    fs.mkdirSync(path.join(nestedDir, 'sub'), { recursive: true });
+    const nestedScip = path.join(nestedDir, 'sub', 'index.scip');
+    fs.writeFileSync(nestedScip, Buffer.from([]));
+
+    expect(validateScipInputs(nestedDir)).toEqual([nestedScip]);
+    expect(validateScipInputs(nestedScip)).toEqual([nestedScip]);
+    // Multi-input: one valid artifact + one empty targetroot must still fail.
+    expect(() => validateScipInputs([nestedScip, emptyDir])).toThrow(/no \.scip files found/);
+
+    // Unreadable file check (skip under root, where chmod 000 remains readable).
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const unreadable = path.join(root, 'unreadable.scip');
+      fs.writeFileSync(unreadable, Buffer.from([]));
+      fs.chmodSync(unreadable, 0o000);
+      try {
+        expect(() => validateScipInputs(unreadable)).toThrow(/cannot read/);
+      } finally {
+        fs.chmodSync(unreadable, 0o600);
+      }
+    }
   });
 });
 
@@ -467,5 +508,59 @@ describe('scip-guard real lifecycle', () => {
         else process.env[k] = v;
       }
     }
+  }, 30_000);
+
+  it('rejects empty --scip dirs and missing artifacts on 0-change sync/indexAll without vouching for SCIP', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scip-empty-input-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'a.ts'), A_V1);
+    fs.writeFileSync(path.join(dir, 'b.ts'), B_V1);
+    const scip = writeScip(dir);
+    const emptyDir = path.join(dir, 'empty-targetroot');
+    fs.mkdirSync(emptyDir);
+
+    const cg = await CodeGraph.init(dir, { index: false });
+    cleanups.push(() => cg.destroy());
+    await cg.indexAll({ scipIndexPath: scip });
+
+    const internal = cg as unknown as {
+      runCarriedScip: boolean;
+      spannerStore: { scipCoverageExists(): Promise<boolean> } | null;
+    };
+    expect(internal.runCarriedScip).toBe(true);
+
+    // 0-file-change sync with an empty targetroot dir must reject and clear runCarriedScip.
+    await expect(cg.sync({ scipIndexPath: emptyDir })).rejects.toThrow(/no \.scip files found/);
+    expect(internal.runCarriedScip).toBe(false);
+
+    // Restore runCarriedScip, then verify missing path on 0-change sync also rejects and clears it.
+    await cg.sync({ scipIndexPath: scip });
+    expect(internal.runCarriedScip).toBe(true);
+    await expect(cg.sync({ scipIndexPath: path.join(dir, 'missing.scip') })).rejects.toThrow(/no such file or directory/);
+    expect(internal.runCarriedScip).toBe(false);
+
+    // Pushing after a rejected --scip sync must be refused by the guard.
+    const savedEnv = {
+      SPANNERCG_SPANNER_BACKEND: process.env.SPANNERCG_SPANNER_BACKEND,
+      SPANNERCG_SPANNER_DATABASE: process.env.SPANNERCG_SPANNER_DATABASE,
+      SPANNERCG_SPANNER_ENDPOINT: process.env.SPANNERCG_SPANNER_ENDPOINT,
+    };
+    process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
+    process.env.SPANNERCG_SPANNER_DATABASE = 'cg-unit-mock';
+    process.env.SPANNERCG_SPANNER_ENDPOINT = '127.0.0.1:15000';
+    internal.spannerStore = { scipCoverageExists: async () => true };
+    try {
+      await expect(cg.pushToSpanner()).rejects.toThrow(ScipGuardError);
+    } finally {
+      internal.spannerStore = null;
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+
+    // Same guarantee on indexAll({ scipIndexPath: emptyDir }).
+    await expect(cg.indexAll({ scipIndexPath: emptyDir })).rejects.toThrow(/no \.scip files found/);
+    expect(internal.runCarriedScip).toBe(false);
   }, 30_000);
 });

@@ -1457,9 +1457,12 @@ program
     const projectPath = resolveProjectPath(pathArg);
     if (options.ephemeral === undefined) options.ephemeral = await shouldDefaultEphemeral(projectPath) || undefined;
     const scipIndexPath = options.scip?.length ? options.scip.map((p) => path.resolve(p)) : undefined;
-    for (const p of scipIndexPath ?? []) {
-      if (!fs.existsSync(p)) {
-        error(`--scip: no such file or directory: ${p}`);
+    if (scipIndexPath) {
+      try {
+        const { validateScipInputs } = await import('../extraction/scip-adapter');
+        validateScipInputs(scipIndexPath);
+      } catch (err) {
+        error(err instanceof Error ? err.message : String(err));
         process.exit(1);
       }
     }
@@ -1611,9 +1614,12 @@ program
       process.env.SPANNERCG_STORE_SOURCE = options.storeSource ? '1' : '0';
     }
     const scipIndexPath = options.scip?.length ? options.scip.map((p) => path.resolve(p)) : undefined;
-    for (const p of scipIndexPath ?? []) {
-      if (!fs.existsSync(p)) {
-        error(`--scip: no such file or directory: ${p}`);
+    if (scipIndexPath) {
+      try {
+        const { validateScipInputs } = await import('../extraction/scip-adapter');
+        validateScipInputs(scipIndexPath);
+      } catch (err) {
+        error(err instanceof Error ? err.message : String(err));
         process.exit(1);
       }
     }
