@@ -2864,6 +2864,57 @@ export class QueryBuilder {
     return { rebound, dirtyFiles: [...dirty].sort(), deleted };
   }
 
+  /**
+   * Return the subset of `filePaths` whose indexed `files` row does not
+   * currently carry a non-empty `scip_doc_hash` stamp. Scoped in SQL via
+   * `json_each` against the `files(path)` primary key so `applyScipOverlay`
+   * identifies newly-covered or degraded files in one query.
+   */
+  getUncoveredFiles(filePaths: readonly string[]): string[] {
+    if (filePaths.length === 0) return [];
+    try {
+      const rows = this.db
+        .prepare(
+          "SELECT path FROM files WHERE path IN (SELECT value FROM json_each(?)) AND (scip_doc_hash IS NULL OR scip_doc_hash = '')"
+        )
+        .all(JSON.stringify(filePaths)) as Array<{ path: string }>;
+      return rows.map((r) => r.path);
+    } catch {
+      return []; // pre-migration schema without scip_doc_hash
+    }
+  }
+
+  /**
+   * Purge resolver-derived edges sourced in the given SCIP-covered files,
+   * restoring the partition invariant: covered files carry no heuristic
+   * name-matcher edges because the SCIP overlay is their sole cross-file
+   * resolver (matching `deleteUnresolvedByFile`, which keeps `imports` /
+   * `exports` for the import-resolver). Structural edges (`contains`,
+   * `exports`), `imports`, `scip` edges, and synthesized bridges
+   * (`synthesizedBy`) are untouched.
+   *
+   * Executed as ONE set-based statement (`json_each`) rather than one DELETE
+   * per file: during a fresh `index --scip` every covered file is uncovered
+   * pre-overlay, and per-file DELETEs hit SQLite plan instability inside the
+   * `indexAll` window (O(files × edges)). A single set-based statement bounds
+   * worst-case cost to one pass regardless of planner choice.
+   */
+  deleteResolverEdgesFromFiles(filePaths: readonly string[]): number {
+    if (filePaths.length === 0) return 0;
+    const result = this.db
+      .prepare(`
+        DELETE FROM edges
+        WHERE provenance IS NULL
+          AND metadata IS NOT NULL
+          AND kind NOT IN ('contains', 'imports', 'exports')
+          AND json_extract(metadata, '$.resolvedBy') IS NOT NULL
+          AND json_extract(metadata, '$.synthesizedBy') IS NULL
+          AND source IN (SELECT n.id FROM nodes n WHERE n.file_path IN (SELECT value FROM json_each(?)))
+      `)
+      .run(JSON.stringify(filePaths));
+    return Number(result.changes ?? 0);
+  }
+
   getNodeNamesByFiles(filePaths: string[]): string[] {
     if (filePaths.length === 0) return [];
     const names = new Set<string>();

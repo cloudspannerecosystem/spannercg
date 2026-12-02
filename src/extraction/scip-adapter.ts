@@ -867,6 +867,24 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
     }
   }
 
+  const consumeTargets = [...new Set(coveredFiles)];
+
+  // Restore the partition invariant before inserting SCIP edges: if a covered
+  // file was previously synced without SCIP (plain sync, file watcher, or
+  // newly covered unchanged file), its pre-overlay `scip_doc_hash` is empty
+  // and it may carry stale resolver edges alongside our fresh SCIP edges
+  // (which `INSERT OR IGNORE` won't replace). Purge those in one batch for
+  // only the uncovered subset — deletes nothing on a fresh `index --scip` (no
+  // resolver edges exist yet) or healthy `sync --scip`, and never touches
+  // partially hydrated stamped files in `sync --ephemeral`.
+  const purgeTargets = queries.getUncoveredFiles(consumeTargets);
+  if (purgeTargets.length > 0) {
+    const rawDbPurge = (queries as unknown as { db: { transaction(fn: () => void): () => void } }).db;
+    rawDbPurge.transaction(() => {
+      queries.deleteResolverEdgesFromFiles(purgeTargets);
+    })();
+  }
+
   // Canonical order before insert: run-to-run byte stability of the graph.
   edges.sort((a, b) =>
     a.kind < b.kind ? -1 : a.kind > b.kind ? 1 :
@@ -889,7 +907,6 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
   // prints every ~10% on large corpora: this loop is where a missing
   // unresolved_refs index once ground for hours with zero output.
   const tConsume = Date.now();
-  const consumeTargets = [...new Set(coveredFiles)];
   const consumeStep = Math.max(1, Math.floor(consumeTargets.length / 10));
   const rawDbConsume = (queries as unknown as { db: { transaction(fn: () => void): () => void } }).db;
   rawDbConsume.transaction(() => {

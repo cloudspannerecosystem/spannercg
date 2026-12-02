@@ -43,6 +43,7 @@ import { formatSpannerBackendLabel } from './db/connection-profile';
 import { SpannerBackendError } from './errors';
 import { resolveAttachBackend, resolveWriterTarget, resolveWriterTargetSync, resolveRegistryTarget, AttachResolutionError } from './db/attach-resolver';
 import { pushGraphToSpanner, PushResult, openOrCreateSpannerStore } from './db/spanner-push';
+import { assertScipRunPolicy, ScipGuardError, isScipGuardError } from './db/scip-guard';
 import { tlog } from './ui/timing-log';
 import { BatchingStore } from './db/batching-store';
 import {
@@ -191,6 +192,8 @@ export class CodeGraph {
   private spannerStore: SpannerStore | null = null;
   /** Attach mode only: whether the §7 memory mirror is serving reads. */
   private mirrorEngaged = false;
+  /** Whether the most recent `indexAll()`/`sync()` on this instance supplied a `--scip` artifact. */
+  private runCarriedScip = false;
 
   // Mutex for preventing concurrent indexing operations (in-process)
   private indexMutex = new Mutex();
@@ -619,6 +622,9 @@ export class CodeGraph {
       };
     }
     return this.indexMutex.withLock(async () => {
+      this.runCarriedScip = Array.isArray(options.scipIndexPath)
+        ? options.scipIndexPath.length > 0
+        : Boolean(options.scipIndexPath);
       try {
         this.fileLock.acquire();
       } catch {
@@ -947,6 +953,9 @@ export class CodeGraph {
       throw new Error('This project is ATTACHED to the remote codebase knowledge (read-only). Indexing runs from a writer clone (one with a .spannercg/ directory); this clone only serves reads.');
     }
     return this.indexMutex.withLock(async () => {
+      this.runCarriedScip = Array.isArray(options.scipIndexPath)
+        ? options.scipIndexPath.length > 0
+        : Boolean(options.scipIndexPath);
       try {
         this.fileLock.acquire();
       } catch {
@@ -1022,6 +1031,17 @@ export class CodeGraph {
         // files) must ALSO re-apply the overlay: the corpus hash in metadata
         // is the tell (task #25). Without it, `sync --scip` with a fresh
         // artifact silently did nothing.
+        if (!options.scipIndexPath && (result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0)) {
+          // A SCIP-less sync that re-extracted or removed files invalidates
+          // the corpus-hash memo so a subsequent `sync --scip` with the SAME
+          // artifact re-applies the overlay instead of skipping it as a no-op.
+          // No-op syncs (0 file changes) keep the stamp untouched.
+          try {
+            if (this.queries.getMetadata('scip_corpus_hash')) {
+              this.queries.setMetadata('scip_corpus_hash', '');
+            }
+          } catch { /* advisory */ }
+        }
         let corpusChanged = false;
         let corpusHash: string | null = null;
         if (options.scipIndexPath) {
@@ -2284,23 +2304,13 @@ export class CodeGraph {
       tlog(`[push-timing] graph store open: ${Date.now() - tOpen}ms`);
     }
     const raw = this.db.getDb() as unknown as { prepare(sql: string): { all(...a: unknown[]): unknown[] } };
-    // Task #37, CLI side (both paths): if the REMOTE graph carries SCIP
-    // coverage and THIS run has none, pushing would silently replace
-    // compiler-verified rows with heuristic ones — refuse unless --no-scip
-    // acknowledges the downgrade. (The registry's artifact_policy enforces
-    // the same thing post-first-artifact; this catches the plain-spanner
-    // user and the pre-policy window.)
-    const localHasScip = (raw.prepare('SELECT 1 FROM files WHERE scip_doc_hash IS NOT NULL LIMIT 1').all()).length > 0;
-    if (!localHasScip && !opts?.noScip) {
-      const remoteCovered = await this.spannerStore!.scipCoverageExists().catch(() => false);
-      if (remoteCovered) {
-        throw new Error(
-          `Refusing to update: the remote codebase knowledge was built with compiler-verified data (SCIP), and this run has none — ` +
-          `updating would silently downgrade verified results to best-effort matching. Re-run with --scip <artifact>, ` +
-          `or pass --no-scip-guard to accept the downgrade.`
-        );
-      }
-    }
+    // Run-level SCIP guard: if the remote graph carries compiler-verified
+    // coverage and THIS run did not supply `--scip`, refuse unless
+    // `--no-scip-guard` acknowledges the downgrade for this run.
+    await assertScipRunPolicy(this.spannerStore, {
+      scipSupplied: this.runCarriedScip,
+      acknowledged: opts?.noScip,
+    });
     const regCfg = resolveRegistryTarget(this.projectRoot);
     if (!regCfg) {
       // No registry target (env pin with no repo identity): the original
@@ -2332,7 +2342,6 @@ export class CodeGraph {
       const tEnsure = Date.now();
       await regStore.ensureRepo(regCfg.repoId, { graphDatabase: cfg.database });
       tlog(`[push-timing] ensure repo: ${Date.now() - tEnsure}ms`);
-      const artifactCarried = (raw.prepare('SELECT 1 FROM files WHERE scip_doc_hash IS NOT NULL LIMIT 1').all()).length > 0;
       const tAncestry = Date.now();
       const targetSha = gitHead(this.projectRoot);
       // F16 restored at the layer that HAS git topology (the registry cannot
@@ -2362,10 +2371,14 @@ export class CodeGraph {
       }
       tlog(`[push-timing] head-sha + ancestry check: ${Date.now() - tAncestry}ms`);
       const tClaim = Date.now();
+      // `--no-scip-guard` acts as a one-run override of `artifact_policy =
+      // 'required'` at claim time; commitPoint receives `this.runCarriedScip`,
+      // so the repo's policy stays `'required'` for future runs and only flips
+      // `'optional' -> 'required'` when a real `--scip` artifact was supplied.
       const claim = await ledger.claim({
         repoId: regCfg.repoId, jobId: newJobId(),
         kind: 'index',
-        targetSha, artifactCarried,
+        targetSha, artifactCarried: this.runCarriedScip || Boolean(opts?.noScip),
       });
       tlog(`[push-timing] registry claim: ${Date.now() - tClaim}ms`);
       if (!claim.claimed) {
@@ -2375,10 +2388,10 @@ export class CodeGraph {
             `wait for it, or if it is known-dead its heartbeat will expire and the next run takes over.`
           );
         }
-        throw new Error(
+        throw new ScipGuardError(
           `Repo '${regCfg.repoId}' is artifact-configured (a SCIP-carrying index completed before), but this run has no ` +
-          `SCIP coverage — publishing would silently downgrade the remote codebase knowledge. Re-run with --scip, or explicitly relax ` +
-          `the repo's artifact policy in the registry.`
+          `SCIP coverage — publishing would silently downgrade the remote codebase knowledge. Re-run with --scip, ` +
+          `or pass --no-scip-guard to accept the downgrade for this run.`
         );
       }
       handle = claim.handle;
@@ -2505,7 +2518,7 @@ export class CodeGraph {
 
       await testSeam('before-commit', this.projectRoot);
       const tCommit = Date.now();
-      const committed = await ledger.commitPoint(handle, { targetSha, artifactCarried });
+      const committed = await ledger.commitPoint(handle, { targetSha, artifactCarried: this.runCarriedScip });
       tlog(`[push-timing] registry commit point: ${Date.now() - tCommit}ms`);
       if (!committed) {
         // Taken over while finishing: the successor owns the repo; our data
@@ -2597,6 +2610,8 @@ export class CodeGraph {
     removeDirectory(this.projectRoot);
   }
 }
+
+export { ScipGuardError, isScipGuardError };
 
 // Default export
 export default CodeGraph;
