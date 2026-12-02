@@ -25,6 +25,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { CodeGraph } from '../src';
+import { getCodeGraphDir } from '../src/directory';
+import { FileLock } from '../src/utils';
 import {
   ScipGuardError,
   isScipGuardError,
@@ -413,5 +415,57 @@ describe('scip-guard real lifecycle', () => {
     await refCg.indexAll({ scipIndexPath: refScip });
 
     expect(dumpGraph(cg)).toEqual(dumpGraph(refCg));
+  }, 30_000);
+
+  it('does not vouch for SCIP when sync() or indexAll() is skipped due to file-lock contention', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scip-lock-race-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'a.ts'), A_V1);
+    fs.writeFileSync(path.join(dir, 'b.ts'), B_V1);
+    const scip = writeScip(dir);
+
+    const cg = await CodeGraph.init(dir, { index: false });
+    cleanups.push(() => cg.destroy());
+    await cg.indexAll({ scipIndexPath: scip });
+
+    const internal = cg as unknown as {
+      runCarriedScip: boolean;
+      spannerStore: { scipCoverageExists(): Promise<boolean> } | null;
+    };
+    expect(internal.runCarriedScip).toBe(true);
+
+    const holder = new FileLock(path.join(getCodeGraphDir(dir), 'spannercg.lock'));
+    holder.acquire();
+    const savedEnv = {
+      SPANNERCG_SPANNER_BACKEND: process.env.SPANNERCG_SPANNER_BACKEND,
+      SPANNERCG_SPANNER_DATABASE: process.env.SPANNERCG_SPANNER_DATABASE,
+      SPANNERCG_SPANNER_ENDPOINT: process.env.SPANNERCG_SPANNER_ENDPOINT,
+    };
+    try {
+      // Lock-skipped sync({ scipIndexPath }) must reset runCarriedScip to false
+      // even though --scip was passed and the prior indexAll carried SCIP.
+      const skippedSync = await cg.sync({ scipIndexPath: scip });
+      expect(skippedSync.filesChecked).toBe(0);
+      expect(internal.runCarriedScip).toBe(false);
+
+      // Pushing after a lock-skipped --scip run must be refused by the guard.
+      process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
+      process.env.SPANNERCG_SPANNER_DATABASE = 'cg-unit-mock';
+      process.env.SPANNERCG_SPANNER_ENDPOINT = '127.0.0.1:15000';
+      internal.spannerStore = { scipCoverageExists: async () => true };
+      await expect(cg.pushToSpanner()).rejects.toThrow(ScipGuardError);
+
+      // Same fail-safe guarantee on lock-skipped indexAll({ scipIndexPath }).
+      const skippedIndex = await cg.indexAll({ scipIndexPath: scip });
+      expect(skippedIndex.success).toBe(false);
+      expect(internal.runCarriedScip).toBe(false);
+    } finally {
+      holder.release();
+      internal.spannerStore = null;
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   }, 30_000);
 });

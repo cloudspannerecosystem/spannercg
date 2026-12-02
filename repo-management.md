@@ -210,7 +210,7 @@ Syncing updates a repo's graph after changes merge. Only the changed files trans
    └  Done
    ```
 
-**Note:** If you sync without `--scip` over a graph that has compiler-verified coverage, the command warns you first, because the synced files would downgrade to best-effort matching. Pass `--no-scip-guard` to acknowledge this in scripts.
+**Note:** If you sync without `--scip` over a graph that has compiler-verified coverage, the command refuses to publish and exits with code 1, because the synced files would downgrade to best-effort matching. Pass `--no-scip-guard` to accept the downgrade for that run (on repos whose registry policy requires SCIP, the requirement stays in place for later runs).
 
 ### Sync from CI
 
@@ -392,7 +392,7 @@ It was never indexed, or it was dropped. Change to its checkout and follow [Onbo
 | `--yes` | `census`, `drop-repo` | Accept the recommended answer without prompts, for CI. |
 | `--scip PATH` | `index`, `sync` | Apply a CI-built SCIP artifact. Repeat once per compiler toolchain, or pass a directory that holds all the artifacts. |
 | `--verbose` | `index`, `sync` | Per-stage timing breakdown, for diagnosing a slow run. |
-| `--no-scip-guard` | `index`, `sync` | Publish without SCIP over a graph that has compiler-verified coverage. |
+| `--no-scip-guard` | `index`, `sync` | Publish without SCIP over a graph that has compiler-verified coverage (one-run override). |
 | `--json` | `status`, `repos` | Machine-readable output. |
 | `--repo NAME` | `status` | One repo's details, no checkout needed. |
 | `--port N`, `--html [FILE]` | `status` | Dashboard port; one-time HTML snapshot. |

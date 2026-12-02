@@ -47,7 +47,7 @@ export async function assertScipRunPolicy(
 
   throw new ScipGuardError(
     'Refusing to update: the remote codebase knowledge was built with compiler-verified data (SCIP), ' +
-    'and this run has no --scip artifact — updating would silently downgrade verified results to best-effort matching. ' +
+    'and this run did not apply a --scip artifact — updating would silently downgrade verified results to best-effort matching. ' +
     'Re-run with --scip <artifact>, or pass --no-scip-guard to accept the downgrade for this run.'
   );
 }

@@ -159,6 +159,11 @@ export interface IndexOptions {
   scipIndexPath?: string | string[];
 }
 
+/** Whether an `IndexOptions['scipIndexPath']` carries at least one artifact path. */
+function hasScipInput(p: IndexOptions['scipIndexPath']): p is string | string[] {
+  return Array.isArray(p) ? p.length > 0 : Boolean(p);
+}
+
 /**
  * Main SpannerCG class
  *
@@ -622,9 +627,9 @@ export class CodeGraph {
       };
     }
     return this.indexMutex.withLock(async () => {
-      this.runCarriedScip = Array.isArray(options.scipIndexPath)
-        ? options.scipIndexPath.length > 0
-        : Boolean(options.scipIndexPath);
+      // Reset BEFORE acquiring the lock: a run that cannot take the lock (or
+      // fails before applying the overlay) must never vouch for SCIP.
+      this.runCarriedScip = false;
       try {
         this.fileLock.acquire();
       } catch {
@@ -739,20 +744,24 @@ export class CodeGraph {
         // SCIP overlay before resolution: compiler-resolved edges land first
         // and consume covered files' refs, so the heuristic name-matcher only
         // runs where the compiler had no answer.
-        if (result.success && result.filesIndexed > 0 && options.scipIndexPath) {
+        const scipSupplied = hasScipInput(options.scipIndexPath);
+        if (result.success && result.filesIndexed > 0 && scipSupplied) {
           const tScip = Date.now();
           const { applyScipOverlay, hashScipInputs } = await import('./extraction/scip-adapter');
           options.onProgress?.({ phase: 'applying-scip', current: 0, total: 0 });
-          const scipStats = await applyScipOverlay(this.queries, options.scipIndexPath, this.projectRoot,
+          const scipStats = await applyScipOverlay(this.queries, options.scipIndexPath!, this.projectRoot,
             (current, total) => options.onProgress?.({ phase: 'applying-scip', current, total }));
           // Stamp the corpus hash so the next sync can tell an artifact-only
           // refresh from a no-op (see the sync-path gate below).
-          try { this.queries.setMetadata('scip_corpus_hash', hashScipInputs(options.scipIndexPath)); } catch { /* advisory */ }
+          try { this.queries.setMetadata('scip_corpus_hash', hashScipInputs(options.scipIndexPath!)); } catch { /* advisory */ }
           console.log(
             `SCIP overlay: ${scipStats.edges} edges over ${scipStats.coveredFiles}/${scipStats.documents} documents ` +
             `(${Object.entries(scipStats.byKind).map(([k, v]) => `${k}:${v}`).join(' ')}) — ` +
             `${scipStats.refsConsumed} refs consumed, ${scipStats.unmatchedTargets} external/unmatched targets in ${Date.now() - tScip}ms`
           );
+        }
+        if (result.success) {
+          this.runCarriedScip = scipSupplied;
         }
 
         // Resolve references to create call/import/extends edges
@@ -953,9 +962,9 @@ export class CodeGraph {
       throw new Error('This project is ATTACHED to the remote codebase knowledge (read-only). Indexing runs from a writer clone (one with a .spannercg/ directory); this clone only serves reads.');
     }
     return this.indexMutex.withLock(async () => {
-      this.runCarriedScip = Array.isArray(options.scipIndexPath)
-        ? options.scipIndexPath.length > 0
-        : Boolean(options.scipIndexPath);
+      // Reset BEFORE acquiring the lock: a lock-contended sync returns early
+      // without applying any overlay and must never vouch for SCIP.
+      this.runCarriedScip = false;
       try {
         this.fileLock.acquire();
       } catch {
@@ -1031,7 +1040,8 @@ export class CodeGraph {
         // files) must ALSO re-apply the overlay: the corpus hash in metadata
         // is the tell (task #25). Without it, `sync --scip` with a fresh
         // artifact silently did nothing.
-        if (!options.scipIndexPath && (result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0)) {
+        const scipSupplied = hasScipInput(options.scipIndexPath);
+        if (!scipSupplied && (result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0)) {
           // A SCIP-less sync that re-extracted or removed files invalidates
           // the corpus-hash memo so a subsequent `sync --scip` with the SAME
           // artifact re-applies the overlay instead of skipping it as a no-op.
@@ -1044,18 +1054,18 @@ export class CodeGraph {
         }
         let corpusChanged = false;
         let corpusHash: string | null = null;
-        if (options.scipIndexPath) {
+        if (scipSupplied) {
           try {
             const { hashScipInputs } = await import('./extraction/scip-adapter');
-            corpusHash = hashScipInputs(options.scipIndexPath);
+            corpusHash = hashScipInputs(options.scipIndexPath!);
             corpusChanged = this.queries.getMetadata('scip_corpus_hash') !== corpusHash;
           } catch { /* unreadable input — the overlay call below will surface it */ }
         }
-        if (options.scipIndexPath && (corpusChanged || result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0)) {
+        if (scipSupplied && (corpusChanged || result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0)) {
           const tScip = Date.now();
           const { applyScipOverlay } = await import('./extraction/scip-adapter');
           options.onProgress?.({ phase: 'applying-scip', current: 0, total: 0 });
-          const scipStats = await applyScipOverlay(this.queries, options.scipIndexPath, this.projectRoot,
+          const scipStats = await applyScipOverlay(this.queries, options.scipIndexPath!, this.projectRoot,
             (current, total) => options.onProgress?.({ phase: 'applying-scip', current, total }));
           // Marker-last: stamp the corpus hash only after the overlay fully
           // applied. A death mid-overlay must leave the stamp stale so the
@@ -1069,6 +1079,7 @@ export class CodeGraph {
             `${scipStats.refsConsumed} refs consumed in ${Date.now() - tScip}ms`
           );
         }
+        this.runCarriedScip = scipSupplied;
 
         // Resolve references if files were updated
         const filesChanged = result.filesAdded > 0 || result.filesModified > 0;
