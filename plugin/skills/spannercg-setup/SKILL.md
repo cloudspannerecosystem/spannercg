@@ -3,10 +3,9 @@ name: spannercg-setup
 description: >-
   Walk the user through one-time SpannerCG setup for this machine: check Node.js
   and Google Cloud credentials, connect to a shared Google Cloud Spanner
-  instance (or local Spanner Omni container), and verify live connection via
-  `spannercg_list_repos`. Use whenever a SpannerCG tool reports the machine is
-  not configured or connected, or when the user asks to set up, connect, or
-  reconfigure SpannerCG.
+  instance, and verify live connection via `spannercg_list_repos`. Use whenever
+  a SpannerCG tool reports the machine is not configured or connected, or when
+  the user asks to set up, connect, or reconfigure SpannerCG.
 license: MIT
 ---
 
@@ -51,7 +50,7 @@ Ask the user which backend they are connecting to (unless they already told you)
    Ask the user for:
    - **Google Cloud project ID**
    - **Spanner instance ID**
-   - **Registry database name** (optional — defaults to `codegraph-registry`)
+   - **Registry database name** *(leave unset by default — only needed if your platform team provisioned the SpannerCG catalog database under a custom name instead of the default `codegraph-registry`, for example when sharing an existing instance or running multiple isolated catalogs)*
 
    Do not guess the Spanner instance ID if the user has not provided it.
 
@@ -60,11 +59,12 @@ Ask the user which backend they are connecting to (unless they already told you)
    ```bash
    npx -y @google-cloud/spannercg@0.1.17 connect \
      --project "<PROJECT_ID>" \
-     --instance "<INSTANCE_ID>" \
-     --registry-db "<REGISTRY_DB>"
+     --instance "<INSTANCE_ID>"
    ```
 
-   Omit `--registry-db` if using the default (`codegraph-registry`). Passing `--project` and `--instance` runs non-interactively: it verifies read access against the Spanner registry, writes `~/.config/spannercg/config.json` (coordinates only, never credentials), and leaves your agent's plugin configuration untouched.
+   By default, omit `--registry-db` — SpannerCG uses the default catalog database (`codegraph-registry`) automatically. Only append `--registry-db "<REGISTRY_DB>"` when the platform team configured a custom catalog database name on the instance.
+
+   Passing `--project` and `--instance` runs non-interactively: it verifies read access against the Spanner registry, writes `~/.config/spannercg/config.json` (coordinates only, never credentials), and leaves your agent's plugin configuration untouched.
 
    - **Sandboxed agents (such as Codex):** if the sandbox blocks writing to `~/.config/spannercg/config.json`, give the user the exact command above to run once in their own terminal.
    - **Permission errors:** if `connect` reports `PERMISSION_DENIED`, tell the user to request `roles/spanner.databaseReader` on the Spanner instance from their platform team.

@@ -1,7 +1,7 @@
 {
   "name": "spannercg",
   "version": "0.1.17",
-  "description": "Shared code graph on Cloud Spanner or local Spanner Omni: verbatim source, call paths, and blast radius in one call.",
+  "description": "Shared code graph on Cloud Spanner: verbatim source, call paths, and blast radius in one call.",
   "contextFileName": "SPANNERCG.md",
   "mcpServers": {
     "spannercg": {

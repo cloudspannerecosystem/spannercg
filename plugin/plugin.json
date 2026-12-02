@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "spannercg",
   "version": "0.1.17",
-  "description": "Shared code graph on Cloud Spanner or local Spanner Omni: verbatim source, call paths, and blast radius in one call.",
+  "description": "Shared code graph on Cloud Spanner: verbatim source, call paths, and blast radius in one call.",
   "author": {
     "name": "The SpannerCG Authors",
     "url": "https://github.com/cloudspannerecosystem/spannercg"

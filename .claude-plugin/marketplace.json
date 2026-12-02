@@ -4,13 +4,13 @@
     "name": "The SpannerCG Authors"
   },
   "metadata": {
-    "description": "Shared code intelligence and knowledge graph served from Google Cloud Spanner or local Spanner Omni."
+    "description": "Shared code intelligence and knowledge graph served from Google Cloud Spanner."
   },
   "plugins": [
     {
       "name": "spannercg",
       "source": "./plugin",
-      "description": "Shared code graph on Cloud Spanner or local Spanner Omni: verbatim source, call paths, and blast radius in one call.",
+      "description": "Shared code graph on Cloud Spanner: verbatim source, call paths, and blast radius in one call.",
       "category": "development",
       "homepage": "https://github.com/cloudspannerecosystem/spannercg#readme",
       "repository": "https://github.com/cloudspannerecosystem/spannercg",
