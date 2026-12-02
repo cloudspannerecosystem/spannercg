@@ -30,9 +30,61 @@ You don't call these tools yourself. The agent picks them up automatically after
 
 ## Configure your agents
 
-`spannercg connect` offers to configure your agents at the end. If you accepted, skip to [Verify your setup](#verify-your-setup).
+You can configure your agents either by installing the **SpannerCG plugin** (recommended for Antigravity, Claude Code, Codex, and team-wide rollouts) or via the **CLI installer** (`spannercg install`, recommended for Cursor, opencode, Hermes Agent, Kiro, or one-shot setup across multiple agents).
 
-### Install the MCP server into your agents
+### Install as an agent plugin (recommended)
+
+Installing the plugin bundles the SpannerCG MCP server, usage skills (`spannercg` and `spannercg-setup`), and conditional agent rules as one toggleable unit managed by your agent — without editing your personal config files.
+
+- **Antigravity:**
+
+  ```bash
+  agy plugin install https://github.com/cloudspannerecosystem/spannercg/plugin
+  ```
+
+- **Claude Code:**
+
+  ```bash
+  claude plugin marketplace add cloudspannerecosystem/spannercg
+  claude plugin install spannercg@spannercg
+  ```
+
+  When running as a Claude Code plugin, tools are namespaced under `mcp__plugin_spannercg_spannercg__*`. To avoid first-use approval prompts, add `"mcp__plugin_spannercg_spannercg__*"` to `permissions.allow` in `~/.claude/settings.json` (or `.claude/settings.json`).
+
+- **Codex:**
+
+  ```bash
+  codex plugin marketplace add cloudspannerecosystem/spannercg
+  codex plugin add spannercg@spannercg
+  ```
+
+After installing, ask your agent to **"Set up SpannerCG"** (or invoke `/spannercg-setup` in Antigravity or `/spannercg:spannercg-setup` in Claude Code) to check your `gcloud` credentials and connect to your team's Spanner instance. In sandboxed agents like Codex, run `npx -y @google-cloud/spannercg connect` once in your terminal instead. SpannerCG hot-reloads `~/.config/spannercg/config.json` automatically — no agent restart needed.
+
+> **Avoid duplicate servers:** if you previously configured SpannerCG with `spannercg install`, run `spannercg uninstall` before installing the plugin so the agent doesn't launch two SpannerCG servers.
+
+#### Roll out automatically across a team repo (Claude Code)
+
+Platform teams that commit `spannercg.json` can also commit a `.claude/settings.json` snippet so every engineer who opens and trusts the repository gets the plugin wired up automatically:
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "spannercg": {
+      "source": {
+        "source": "github",
+        "repo": "cloudspannerecosystem/spannercg"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "spannercg@spannercg": true
+  }
+}
+```
+
+### Install via the CLI (Cursor, other agents, or multi-agent setup)
+
+`spannercg connect` offers to configure your agents at the end. If you accepted, skip to [Verify your setup](#verify-your-setup).
 
 1. Run the installer:
 

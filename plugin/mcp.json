@@ -6,7 +6,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@google-cloud/spannercg@0.1.17",
+        "@google-cloud/spannercg@0.1.18",
         "serve",
         "--mcp"
       ]

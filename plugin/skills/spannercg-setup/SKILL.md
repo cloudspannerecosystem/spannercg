@@ -57,7 +57,7 @@ Ask the user which backend they are connecting to (unless they already told you)
 3. **Save and verify the connection:**
 
    ```bash
-   npx -y @google-cloud/spannercg@0.1.17 connect \
+   npx -y @google-cloud/spannercg@0.1.18 connect \
      --project "<PROJECT_ID>" \
      --instance "<INSTANCE_ID>"
    ```
@@ -81,7 +81,7 @@ Ask the user which backend they are connecting to (unless they already told you)
 2. Save the local Omni profile:
 
    ```bash
-   npx -y @google-cloud/spannercg@0.1.17 setup --backend omni --reconfigure
+   npx -y @google-cloud/spannercg@0.1.18 setup --backend omni --reconfigure
    ```
 
    Pass `--endpoint <host:port>` if using a port other than `localhost:15000`.
