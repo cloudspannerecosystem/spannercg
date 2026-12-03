@@ -54,7 +54,7 @@
     "fast-wrap-ansi": "^0.2.0",
     "ignore": "^7.0.5",
     "jsonc-parser": "^3.3.1",
-    "picomatch": "^4.0.3",
+    "picomatch": "^4.0.7",
     "sisteransi": "^1.0.5",
     "tree-sitter-wasms": "^0.1.11",
     "web-tree-sitter": "^0.25.3"
@@ -62,7 +62,7 @@
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.0",
     "@types/node": "^20.19.30",
-    "@types/picomatch": "^4.0.2",
+    "@types/picomatch": "^4.0.3",
     "@vitest/coverage-v8": "^2.1.9",
     "typescript": "^5.0.0",
     "vitest": "^2.1.9"
