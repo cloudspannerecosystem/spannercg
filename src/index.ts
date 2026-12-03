@@ -609,6 +609,18 @@ export class CodeGraph {
     return this.projectRoot;
   }
 
+  /**
+   * Drop the cached `scip_corpus_hash` memo so a later `sync --scip` with the
+   * same artifact re-applies the overlay instead of skipping it as a no-op.
+   */
+  private dropScipCorpusMemo(): void {
+    try {
+      if (this.queries.getMetadata('scip_corpus_hash')) {
+        this.queries.setMetadata('scip_corpus_hash', '');
+      }
+    } catch { /* advisory */ }
+  }
+
   // ===========================================================================
   // Indexing
   // ===========================================================================
@@ -686,6 +698,10 @@ export class CodeGraph {
         // marker behind, so `spannercg status` can tell a truncated index
         // from a completed one instead of silently serving partial results.
         try { this.queries.setMetadata('index_state', 'indexing'); } catch { /* metadata is advisory */ }
+        // Same marker-first discipline for the SCIP corpus memo: a full index
+        // re-derives every file it stores, so drop `scip_corpus_hash` up front;
+        // only a fully-applied overlay below stamps it again.
+        this.dropScipCorpusMemo();
         // Segment vocabulary starts empty and is repopulated by the node write
         // path as every file (re-)indexes below — so a full index is also the
         // orphan-cleanup pass for names deleted since the last one.
@@ -1014,6 +1030,16 @@ export class CodeGraph {
 
         const result = await this.orchestrator.sync(options.onProgress, options.paths);
 
+        // Marker-first SCIP memo invalidation: ANY sync that re-extracted or
+        // removed files (with or without --scip) drops `scip_corpus_hash`
+        // before anything else can fail, so an interrupted run (Ctrl-C, crash,
+        // overlay error) never leaves a stamp vouching for SCIP edges it has
+        // already invalidated. A `--scip` run re-stamps it marker-last after
+        // its overlay fully applies; no-op syncs keep the stamp untouched.
+        if (result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0) {
+          this.dropScipCorpusMemo();
+        }
+
         // Fold the store phase's WAL BEFORE the post-store reads below
         // (resolution reads on the main thread) — same rationale as
         // indexAll's fold between store and resolution.
@@ -1049,17 +1075,6 @@ export class CodeGraph {
         // is the tell (task #25). Without it, `sync --scip` with a fresh
         // artifact silently did nothing.
         const scipSupplied = hasScipInput(options.scipIndexPath);
-        if (!scipSupplied && (result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0)) {
-          // A SCIP-less sync that re-extracted or removed files invalidates
-          // the corpus-hash memo so a subsequent `sync --scip` with the SAME
-          // artifact re-applies the overlay instead of skipping it as a no-op.
-          // No-op syncs (0 file changes) keep the stamp untouched.
-          try {
-            if (this.queries.getMetadata('scip_corpus_hash')) {
-              this.queries.setMetadata('scip_corpus_hash', '');
-            }
-          } catch { /* advisory */ }
-        }
         let corpusChanged = false;
         let corpusHash: string | null = null;
         if (scipSupplied) {
@@ -2327,11 +2342,19 @@ export class CodeGraph {
       tlog(`[push-timing] graph store open: ${Date.now() - tOpen}ms`);
     }
     const raw = this.db.getDb() as unknown as { prepare(sql: string): { all(...a: unknown[]): unknown[] } };
+    // Vouch for SCIP only if this instance's last run applied an artifact AND
+    // the local corpus memo is still intact: any other local writer (e.g. the
+    // MCP daemon's watcher or git-hook `sync --quiet`) that re-extracted files
+    // since then has cleared it.
+    let carriedScip = this.runCarriedScip;
+    if (carriedScip) {
+      try { carriedScip = Boolean(this.queries.getMetadata('scip_corpus_hash')); } catch { carriedScip = false; }
+    }
     // Run-level SCIP guard: if the remote graph carries compiler-verified
     // coverage and THIS run did not supply `--scip`, refuse unless
     // `--no-scip-guard` acknowledges the downgrade for this run.
     await assertScipRunPolicy(this.spannerStore, {
-      scipSupplied: this.runCarriedScip,
+      scipSupplied: carriedScip,
       acknowledged: opts?.noScip,
     });
     const regCfg = resolveRegistryTarget(this.projectRoot);
@@ -2395,13 +2418,13 @@ export class CodeGraph {
       tlog(`[push-timing] head-sha + ancestry check: ${Date.now() - tAncestry}ms`);
       const tClaim = Date.now();
       // `--no-scip-guard` acts as a one-run override of `artifact_policy =
-      // 'required'` at claim time; commitPoint receives `this.runCarriedScip`,
+      // 'required'` at claim time; commitPoint receives `carriedScip`,
       // so the repo's policy stays `'required'` for future runs and only flips
       // `'optional' -> 'required'` when a real `--scip` artifact was supplied.
       const claim = await ledger.claim({
         repoId: regCfg.repoId, jobId: newJobId(),
         kind: 'index',
-        targetSha, artifactCarried: this.runCarriedScip || Boolean(opts?.noScip),
+        targetSha, artifactCarried: carriedScip || Boolean(opts?.noScip),
       });
       tlog(`[push-timing] registry claim: ${Date.now() - tClaim}ms`);
       if (!claim.claimed) {
@@ -2541,7 +2564,7 @@ export class CodeGraph {
 
       await testSeam('before-commit', this.projectRoot);
       const tCommit = Date.now();
-      const committed = await ledger.commitPoint(handle, { targetSha, artifactCarried: this.runCarriedScip });
+      const committed = await ledger.commitPoint(handle, { targetSha, artifactCarried: carriedScip });
       tlog(`[push-timing] registry commit point: ${Date.now() - tCommit}ms`);
       if (!committed) {
         // Taken over while finishing: the successor owns the repo; our data
@@ -2605,7 +2628,9 @@ export class CodeGraph {
    * Clear all data from the graph
    */
   clear(): void {
+    this.runCarriedScip = false;
     this.queries.clear();
+    this.dropScipCorpusMemo();
   }
 
   /**

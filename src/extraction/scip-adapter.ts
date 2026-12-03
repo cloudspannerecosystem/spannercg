@@ -326,13 +326,20 @@ export function validateScipInputs(scipPath: string | string[]): string[] {
     if (files.length === 0) {
       throw new Error(`--scip: no .scip files found in ${input}`);
     }
+    let bytes = 0;
     for (const f of files) {
       try {
         fs.accessSync(f, fs.constants.R_OK);
+        bytes += fs.statSync(f).size;
       } catch (err) {
         throw new Error(`--scip: cannot read ${f}: ${err instanceof Error ? err.message : String(err)}`);
       }
       resolved.push(f);
+    }
+    if (bytes === 0) {
+      // A truncated/never-written artifact (build died after creating the
+      // file) decodes to zero documents — same failure class as an empty dir.
+      throw new Error(`--scip: no SCIP data in ${input} (every .scip file is empty)`);
     }
   }
   return resolved;

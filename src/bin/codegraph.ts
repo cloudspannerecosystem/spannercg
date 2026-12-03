@@ -1576,14 +1576,14 @@ program
         // Platforms without native file-watching get the polling fallback
         // offer here, as the retired `init` used to make it. Skip in ephemeral
         // mode so we never prompt to install a watcher for a throwaway scratch.
-        if (!options.ephemeral) {
+        if (!options.ephemeral && !process.exitCode) {
           try {
             const { offerWatchFallback } = await import('../installer');
             await offerWatchFallback(clack, projectPath);
           } catch { /* non-fatal */ }
         }
 
-        clack.outro('Done');
+        if (!process.exitCode) clack.outro('Done');
         cg.destroy();
       } finally {
         supervision.stop();

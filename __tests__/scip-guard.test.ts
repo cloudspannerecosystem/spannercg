@@ -261,17 +261,30 @@ describe('scip-guard unit rules', () => {
     const nestedDir = path.join(root, 'targetroot');
     fs.mkdirSync(path.join(nestedDir, 'sub'), { recursive: true });
     const nestedScip = path.join(nestedDir, 'sub', 'index.scip');
-    fs.writeFileSync(nestedScip, Buffer.from([]));
+    fs.writeFileSync(nestedScip, Buffer.from([0x0a, 0x00]));
 
     expect(validateScipInputs(nestedDir)).toEqual([nestedScip]);
     expect(validateScipInputs(nestedScip)).toEqual([nestedScip]);
     // Multi-input: one valid artifact + one empty targetroot must still fail.
     expect(() => validateScipInputs([nestedScip, emptyDir])).toThrow(/no \.scip files found/);
 
+    // 0-byte artifacts (build died after creating the file) carry no SCIP data:
+    // rejected as a direct input and as a dir holding only empty .scip files,
+    // but tolerated next to a non-empty sibling inside one targetroot.
+    const zeroByte = path.join(root, 'truncated.scip');
+    fs.writeFileSync(zeroByte, Buffer.alloc(0));
+    expect(() => validateScipInputs(zeroByte)).toThrow(/no SCIP data/);
+    const zeroDir = path.join(root, 'zero-only');
+    fs.mkdirSync(zeroDir);
+    fs.writeFileSync(path.join(zeroDir, 'a.scip'), Buffer.alloc(0));
+    expect(() => validateScipInputs(zeroDir)).toThrow(/no SCIP data/);
+    fs.writeFileSync(path.join(nestedDir, 'empty-module.scip'), Buffer.alloc(0));
+    expect(validateScipInputs(nestedDir)).toHaveLength(2);
+
     // Unreadable file check (skip under root, where chmod 000 remains readable).
     if (typeof process.getuid === 'function' && process.getuid() !== 0) {
       const unreadable = path.join(root, 'unreadable.scip');
-      fs.writeFileSync(unreadable, Buffer.from([]));
+      fs.writeFileSync(unreadable, Buffer.from([0x0a, 0x00]));
       fs.chmodSync(unreadable, 0o000);
       try {
         expect(() => validateScipInputs(unreadable)).toThrow(/cannot read/);
@@ -562,5 +575,140 @@ describe('scip-guard real lifecycle', () => {
     // Same guarantee on indexAll({ scipIndexPath: emptyDir }).
     await expect(cg.indexAll({ scipIndexPath: emptyDir })).rejects.toThrow(/no \.scip files found/);
     expect(internal.runCarriedScip).toBe(false);
+  }, 30_000);
+
+  // ---------------------------------------------------------------------------
+  // Corpus-memo invariant: `scip_corpus_hash == H` must imply every current
+  // file's SCIP edges reflect H — a no-op `sync --scip H` vouches on it.
+  // ---------------------------------------------------------------------------
+  const AMBIG = {
+    alpha: 'export const tag = 1;\nexport function run(): void {}\n',
+    zeta: 'export function run(): void {}\n',
+    caller: ["import { tag } from './alpha';", 'export function drive(): number {', '  run();', '  return tag;', '}', ''].join('\n'),
+  };
+  function writeAmbiguousFixture(dir: string): string {
+    fs.writeFileSync(path.join(dir, 'alpha.ts'), AMBIG.alpha);
+    fs.writeFileSync(path.join(dir, 'zeta.ts'), AMBIG.zeta);
+    fs.writeFileSync(path.join(dir, 'caller.ts'), AMBIG.caller);
+    const p = path.join(dir, 'index.scip');
+    fs.writeFileSync(p, scipIndex([
+      document('zeta.ts', [occurrence(0, 'scip-x npm t 1 `zeta.ts`/run().', 1)]),
+      document('caller.ts', [occurrence(1, 'scip-x npm t 1 `caller.ts`/drive().', 1), occurrence(2, 'scip-x npm t 1 `zeta.ts`/run().')]),
+    ]));
+    return p;
+  }
+  function editCaller(dir: string, suffix: string): void {
+    const f = path.join(dir, 'caller.ts');
+    fs.writeFileSync(f, AMBIG.caller + suffix);
+    touchFuture(f, 2000);
+  }
+  function callerCalls(cg: CodeGraph): Array<{ tgt: string; prov: string }> {
+    return dumpGraph(cg).edges
+      .map((e) => JSON.parse(e) as { src: string; tgt: string; kind: string; prov: string })
+      .filter((e) => e.src.startsWith('caller.ts:') && e.kind === 'calls')
+      .map((e) => ({ tgt: e.tgt.split(':')[0]!, prov: e.prov }));
+  }
+  async function expectPushRefused(cg: CodeGraph): Promise<void> {
+    const internal = cg as unknown as { spannerStore: { scipCoverageExists(): Promise<boolean> } | null };
+    const keys = ['SPANNERCG_SPANNER_BACKEND', 'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_SPANNER_ENDPOINT'] as const;
+    const saved = keys.map((k) => process.env[k]);
+    process.env.SPANNERCG_SPANNER_BACKEND = 'omni';
+    process.env.SPANNERCG_SPANNER_DATABASE = 'cg-unit-mock';
+    process.env.SPANNERCG_SPANNER_ENDPOINT = '127.0.0.1:15000';
+    internal.spannerStore = { scipCoverageExists: async () => true };
+    try {
+      await expect(cg.pushToSpanner()).rejects.toThrow(ScipGuardError);
+    } finally {
+      internal.spannerStore = null;
+      keys.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; });
+    }
+  }
+
+  it('an interrupted `sync --scip` drops the corpus stamp first, so a same-artifact retry re-applies the overlay', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scip-interrupt-'));
+    const refDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scip-interrupt-ref-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    cleanups.push(() => fs.rmSync(refDir, { recursive: true, force: true }));
+    const scip = writeAmbiguousFixture(dir);
+    const cg = await CodeGraph.init(dir, { index: false });
+    cleanups.push(() => cg.destroy());
+    await cg.indexAll({ scipIndexPath: scip });
+    const q = (cg as unknown as { queries: QueryBuilder }).queries;
+    const internal = cg as unknown as { runCarriedScip: boolean };
+
+    // Ctrl-C / CI cancel right as the overlay starts: caller.ts is already
+    // re-extracted, its SCIP edges gone, its refs pending.
+    editCaller(dir, '// edit\n');
+    await expect(cg.sync({
+      scipIndexPath: scip,
+      onProgress: (p) => { if (p.phase === 'applying-scip') throw new Error('simulated interrupt'); },
+    })).rejects.toThrow('simulated interrupt');
+    expect(q.getMetadata('scip_corpus_hash')).toBe('');
+    expect(internal.runCarriedScip).toBe(false);
+
+    // Retry with the SAME artifact and no further source change: must not
+    // skip the overlay (the orphan sweep would otherwise name-match the
+    // pending refs to the WRONG `run()` and the push would vouch for it).
+    await cg.sync({ scipIndexPath: scip });
+    expect(internal.runCarriedScip).toBe(true);
+    expect(q.getUncoveredFiles(['caller.ts', 'zeta.ts'])).toEqual([]);
+    expect(callerCalls(cg)).toEqual([{ tgt: 'zeta.ts', prov: 'scip' }]);
+
+    const refScip = writeAmbiguousFixture(refDir);
+    editCaller(refDir, '// edit\n');
+    const refCg = await CodeGraph.init(refDir, { index: false });
+    cleanups.push(() => refCg.destroy());
+    await refCg.indexAll({ scipIndexPath: refScip });
+    expect(dumpGraph(cg)).toEqual(dumpGraph(refCg));
+  }, 30_000);
+
+  it('a plain indexAll() over a SCIP-built graph drops the corpus stamp, so `sync --scip` with the same artifact re-applies', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scip-reindex-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const scip = writeAmbiguousFixture(dir);
+    const first = await CodeGraph.init(dir, { index: false });
+    await first.indexAll({ scipIndexPath: scip });
+    first.destroy();
+
+    const cg = await CodeGraph.open(dir);
+    cleanups.push(() => cg.destroy());
+    const q = (cg as unknown as { queries: QueryBuilder }).queries;
+
+    // (a) library re-index after an edit: caller.ts re-extracted heuristically.
+    editCaller(dir, '// edit\n');
+    await cg.indexAll();
+    expect(q.getMetadata('scip_corpus_hash')).toBe('');
+    await cg.sync({ scipIndexPath: scip });
+    expect(q.getUncoveredFiles(['caller.ts', 'zeta.ts'])).toEqual([]);
+    expect(callerCalls(cg)).toEqual([{ tgt: 'zeta.ts', prov: 'scip' }]);
+
+    // (b) clear() + indexAll(): every SCIP edge is gone.
+    cg.clear();
+    expect(q.getMetadata('scip_corpus_hash')).toBe('');
+    await cg.indexAll();
+    expect(q.getMetadata('scip_corpus_hash')).toBe('');
+    await cg.sync({ scipIndexPath: scip });
+    expect(q.getUncoveredFiles(['caller.ts', 'zeta.ts'])).toEqual([]);
+    expect(callerCalls(cg)).toEqual([{ tgt: 'zeta.ts', prov: 'scip' }]);
+  }, 30_000);
+
+  it('does not vouch at push time when another local writer re-extracted files after the `--scip` run', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scip-xwriter-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const scip = writeAmbiguousFixture(dir);
+    const first = await CodeGraph.init(dir, { index: false });
+    await first.indexAll({ scipIndexPath: scip });
+    first.destroy();
+
+    const cli = await CodeGraph.open(dir);     // `spannercg sync --scip` process
+    const watcher = await CodeGraph.open(dir); // MCP daemon watcher / git-hook `sync --quiet`
+    cleanups.push(() => cli.destroy());
+    cleanups.push(() => watcher.destroy());
+    await cli.sync({ scipIndexPath: scip });
+    expect((cli as unknown as { runCarriedScip: boolean }).runCarriedScip).toBe(true);
+
+    editCaller(dir, '// edit\n');
+    await watcher.sync(); // re-extracts caller.ts heuristically, clears the memo
+    await expectPushRefused(cli);
   }, 30_000);
 });
