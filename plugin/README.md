@@ -19,8 +19,6 @@ This plugin connects your AI coding agent (Antigravity, Claude Code, Codex, or a
 
 ## Installation
 
-> **Preview:** Agent plugin packaging is currently in preview. For the standard CLI installation and setup guide, see the [main SpannerCG README](../README.md).
-
 ### Antigravity
 
 ```bash
@@ -45,12 +43,12 @@ codex plugin add spannercg@spannercg
 
 ## One-time setup
 
-After installing the plugin, ask your agent to **"Set up SpannerCG"** (or invoke `/spannercg-setup`). It will verify your credentials and connect this machine to your team's Spanner instance.
+After installing the plugin, ask your agent to **"Set up SpannerCG"** (or invoke `/spannercg-setup` in Antigravity or `/spannercg:spannercg-setup` in Claude Code). It will verify your credentials and connect this machine to your team's Spanner instance.
 
 You can also run setup directly from your terminal (recommended in sandboxed environments like Codex):
 
 ```bash
-npx -y @google-cloud/spannercg@0.1.17 connect
+npx -y @google-cloud/spannercg@0.1.18 connect
 ```
 
 SpannerCG hot-reloads `~/.config/spannercg/config.json` automatically — no agent restart is required after connecting.

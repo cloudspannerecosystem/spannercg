@@ -1,6 +1,6 @@
 {
   "name": "spannercg",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "description": "Shared code graph on Cloud Spanner: verbatim source, call paths, and blast radius in one call.",
   "author": {
     "name": "The SpannerCG Authors",
