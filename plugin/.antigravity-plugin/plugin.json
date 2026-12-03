@@ -1,0 +1,26 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "spannercg",
+  "displayName": "SpannerCG",
+  "version": "0.1.18",
+  "description": "Shared code graph on Cloud Spanner: verbatim source, call paths, and blast radius in one call.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "How does a request reach the database in this repository?",
+    "Which repositories are available on our SpannerCG instance?",
+    "Set up SpannerCG to connect to my team's Spanner instance"
+  ],
+  "author": {
+    "name": "The SpannerCG Authors",
+    "url": "https://github.com/cloudspannerecosystem/spannercg"
+  },
+  "homepage": "https://github.com/cloudspannerecosystem/spannercg#readme",
+  "repository": "https://github.com/cloudspannerecosystem/spannercg",
+  "license": "MIT",
+  "keywords": [
+    "spanner",
+    "code-graph",
+    "code-intelligence",
+    "mcp"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "name": "spannercg",
+  "owner": {
+    "name": "The SpannerCG Authors"
+  },
+  "metadata": {
+    "description": "Shared code intelligence and knowledge graph served from Google Cloud Spanner."
+  },
+  "plugins": [
+    {
+      "name": "spannercg",
+      "source": "./plugin",
+      "description": "Shared code graph on Cloud Spanner: verbatim source, call paths, and blast radius in one call.",
+      "category": "development",
+      "homepage": "https://github.com/cloudspannerecosystem/spannercg#readme",
+      "repository": "https://github.com/cloudspannerecosystem/spannercg",
+      "license": "MIT",
+      "keywords": [
+        "spanner",
+        "code-graph",
+        "code-intelligence",
+        "mcp"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "spannercg",
+  "version": "0.1.18",
+  "description": "Shared code graph on Cloud Spanner: verbatim source, call paths, and blast radius in one call.",
+  "contextFileName": "SPANNERCG.md",
+  "mcpServers": {
+    "spannercg": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@google-cloud/spannercg@0.1.18",
+        "serve",
+        "--mcp"
+      ]
+    }
+  }
+}

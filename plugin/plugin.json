@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "spannercg",
+  "version": "0.1.18",
+  "description": "Shared code graph on Cloud Spanner: verbatim source, call paths, and blast radius in one call.",
+  "author": {
+    "name": "The SpannerCG Authors",
+    "url": "https://github.com/cloudspannerecosystem/spannercg"
+  },
+  "homepage": "https://github.com/cloudspannerecosystem/spannercg#readme",
+  "repository": "https://github.com/cloudspannerecosystem/spannercg",
+  "license": "MIT",
+  "keywords": [
+    "spanner",
+    "code-graph",
+    "code-intelligence",
+    "mcp"
+  ]
+}

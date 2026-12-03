@@ -1,6 +1,6 @@
 {
   "name": "@google-cloud/spannercg",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "description": "Code intelligence and knowledge graph for any codebase, served from Google Cloud Spanner or local Spanner Omni — shared, compiler-accurate code context for AI agents over MCP.",
   "repository": {
     "type": "git",
@@ -30,6 +30,7 @@
     "test:watch": "vitest",
     "test:eval": "vitest run __tests__/evaluation/",
     "eval": "npm run build && npx tsx __tests__/evaluation/runner.ts",
+    "sync:plugin-version": "node scripts/sync-plugin-version.mjs",
     "clean": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true})\""
   },
   "keywords": [

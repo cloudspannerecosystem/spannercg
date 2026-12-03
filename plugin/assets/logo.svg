@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="SpannerCG">
+  <defs>
+    <linearGradient id="scg-bg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A73E8"/>
+      <stop offset="100%" stop-color="#0F4C81"/>
+    </linearGradient>
+    <linearGradient id="scg-accent" x1="36" y1="36" x2="92" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7AE7FF"/>
+      <stop offset="100%" stop-color="#34A853"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded hexagonal badge with ~10% transparent padding -->
+  <rect x="14" y="14" width="100" height="100" rx="22" fill="url(#scg-bg)"/>
+  <!-- Graph edges connecting outer nodes to central hub -->
+  <g stroke="url(#scg-accent)" stroke-width="5.5" stroke-linecap="round">
+    <line x1="64" y1="34" x2="64" y2="64"/>
+    <line x1="38" y1="49" x2="64" y2="64"/>
+    <line x1="90" y1="49" x2="64" y2="64"/>
+    <line x1="38" y1="79" x2="64" y2="64"/>
+    <line x1="90" y1="79" x2="64" y2="64"/>
+    <line x1="64" y1="94" x2="64" y2="64"/>
+  </g>
+  <!-- Outer hexagonal ring edges -->
+  <polygon points="64,34 90,49 90,79 64,94 38,79 38,49" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="3"/>
+  <!-- Outer graph nodes -->
+  <g fill="#FFFFFF">
+    <circle cx="64" cy="34" r="7.5"/>
+    <circle cx="90" cy="49" r="7.5"/>
+    <circle cx="90" cy="79" r="7.5"/>
+    <circle cx="64" cy="94" r="7.5"/>
+    <circle cx="38" cy="79" r="7.5"/>
+    <circle cx="38" cy="49" r="7.5"/>
+  </g>
+  <!-- Central Spanner code-graph hub -->
+  <circle cx="64" cy="64" r="12" fill="#FFFFFF"/>
+  <circle cx="64" cy="64" r="6" fill="#1A73E8"/>
+</svg>
