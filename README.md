@@ -9,7 +9,7 @@
 - [The two roles](#the-two-roles)
 - [Get started](#get-started)
   - [Install as an agent plugin (recommended for engineers)](#install-as-an-agent-plugin-recommended-for-engineers)
-  - [Install the CLI (platform team, Cursor, and other agents)](#install-the-cli-platform-team-cursor-and-other-agents)
+  - [Install the CLI (platform team and other coding agents)](#install-the-cli-platform-team-and-other-coding-agents)
   - [Connect as an individual engineer](#connect-as-an-individual-engineer)
   - [Onboard repos as the platform team](#onboard-repos-as-the-platform-team)
   - [Configure your agents](#configure-your-agents)
@@ -33,11 +33,11 @@ SpannerCG serves one shared code graph to a whole team. Which commands you run d
 
 ## Get started
 
-Every step is one command plus what you should see. SpannerCG runs on Node.js 22.16 or later (tested on 22, 24, 26).
+Every step is one command plus what you should see. SpannerCG runs on Node.js 22.16 or later.
 
 ### Install as an agent plugin (recommended for engineers)
 
-If your platform team already runs a shared SpannerCG instance, install SpannerCG directly as a plugin in **Antigravity**, **Claude Code**, or **Codex** — no global `npm i -g` and no editing of personal agent config files:
+If your platform team already runs a shared SpannerCG instance, install SpannerCG directly as a plugin in **Antigravity**, **Claude Code**, or **Codex**:
 
 - **Antigravity:**
 
@@ -63,11 +63,11 @@ After installing, open your agent and ask it to **"Set up SpannerCG"** (or invok
 
 For Claude Code tool permissions and team-wide automatic repo setup, see [Use SpannerCG with your AI agent](using-spannercg.md#install-as-an-agent-plugin-recommended).
 
-**Using Cursor, opencode, Kiro, or onboarding repos as the platform team?** Use the CLI installation below instead.
+**Using other coding agents, or onboarding repos as the platform team?** Use the CLI installation below instead.
 
-### Install the CLI (platform team, Cursor, and other agents)
+### Install the CLI (platform team and other coding agents)
 
-Platform teams onboarding repositories (`setup`, `census`, `index`, `sync`) — as well as engineers using **Cursor**, **opencode**, **Hermes Agent**, **Kiro**, or who prefer one command to configure all detected agents at once — should install the CLI globally:
+Platform teams onboarding repositories (`setup`, `census`, `index`, `sync`) — as well as engineers using other coding agents — should install the CLI globally:
 
 1. Check your Node.js version:
 

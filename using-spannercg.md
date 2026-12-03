@@ -30,11 +30,11 @@ You don't call these tools yourself. The agent picks them up automatically after
 
 ## Configure your agents
 
-You can configure your agents either by installing the **SpannerCG plugin** (recommended for Antigravity, Claude Code, Codex, and team-wide rollouts) or via the **CLI installer** (`spannercg install`, recommended for Cursor, opencode, Hermes Agent, Kiro, or one-shot setup across multiple agents).
+You can configure your agents either by installing the **SpannerCG plugin** (recommended for Antigravity, Claude Code, Codex, and team-wide rollouts) or via the **CLI installer** (`spannercg install`, for other coding agents).
 
 ### Install as an agent plugin (recommended)
 
-Installing the plugin bundles the SpannerCG MCP server, usage skills (`spannercg` and `spannercg-setup`), and conditional agent rules as one toggleable unit managed by your agent — without editing your personal config files.
+Installing the plugin bundles the SpannerCG MCP server, usage skills (`spannercg` and `spannercg-setup`), and conditional agent rules as one toggleable unit managed by your agent.
 
 - **Antigravity:**
 
@@ -82,7 +82,7 @@ Platform teams that commit `spannercg.json` can also commit a `.claude/settings.
 }
 ```
 
-### Install via the CLI (Cursor, other agents, or multi-agent setup)
+### Install via the CLI (other coding agents)
 
 `spannercg connect` offers to configure your agents at the end. If you accepted, skip to [Verify your setup](#verify-your-setup).
 
