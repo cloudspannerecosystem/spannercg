@@ -717,6 +717,7 @@ async function pushToSpannerIfConfigured(
         if (target) msg = classifySpannerError(err, target.cfg);
       } catch { /* fall back to the raw message */ }
     }
+    const { isScipGuardError } = await import('../db/scip-guard');
     if (opts?.ephemeral) {
       // Ephemeral is the CI-writer mode: the local graph is deleted on exit,
       // so the push IS the deliverable — a soft warn here reported success
@@ -724,6 +725,11 @@ async function pushToSpannerIfConfigured(
       clack.log.error(
         `Spanner push failed — the ephemeral workspace is discarded on exit, so the graph was NOT persisted anywhere: ${msg}`
       );
+      process.exitCode = 1;
+    } else if (isScipGuardError(err)) {
+      // SCIP downgrade refusals are deliberate policy gates, never transient
+      // network hiccups — fail every command (including `sync`) with exit 1.
+      clack.log.error(msg);
       process.exitCode = 1;
     } else if (opts?.hardFail) {
       // `index` is the onboarding/rebuild command: the remote codebase
@@ -1451,9 +1457,12 @@ program
     const projectPath = resolveProjectPath(pathArg);
     if (options.ephemeral === undefined) options.ephemeral = await shouldDefaultEphemeral(projectPath) || undefined;
     const scipIndexPath = options.scip?.length ? options.scip.map((p) => path.resolve(p)) : undefined;
-    for (const p of scipIndexPath ?? []) {
-      if (!fs.existsSync(p)) {
-        error(`--scip: no such file or directory: ${p}`);
+    if (scipIndexPath) {
+      try {
+        const { validateScipInputs } = await import('../extraction/scip-adapter');
+        validateScipInputs(scipIndexPath);
+      } catch (err) {
+        error(err instanceof Error ? err.message : String(err));
         process.exit(1);
       }
     }
@@ -1520,7 +1529,7 @@ program
           // the command loudly (unlike the interactive soft-warn).
           if (options.ephemeral && cg.hasSpannerBackend() && !cg.isAttached()) {
             try {
-              await cg.pushToSpanner({ storeSource: options.storeSource });
+              await cg.pushToSpanner({ noScip: options.scipGuard === false, storeSource: options.storeSource });
             } catch (err) {
               const { authErrorHint } = await import('../db/spanner-preflight');
               error(`Spanner push failed: ${authErrorHint(err) ?? (err instanceof Error ? err.message : String(err))}`);
@@ -1567,14 +1576,14 @@ program
         // Platforms without native file-watching get the polling fallback
         // offer here, as the retired `init` used to make it. Skip in ephemeral
         // mode so we never prompt to install a watcher for a throwaway scratch.
-        if (!options.ephemeral) {
+        if (!options.ephemeral && !process.exitCode) {
           try {
             const { offerWatchFallback } = await import('../installer');
             await offerWatchFallback(clack, projectPath);
           } catch { /* non-fatal */ }
         }
 
-        clack.outro('Done');
+        if (!process.exitCode) clack.outro('Done');
         cg.destroy();
       } finally {
         supervision.stop();
@@ -1605,9 +1614,12 @@ program
       process.env.SPANNERCG_STORE_SOURCE = options.storeSource ? '1' : '0';
     }
     const scipIndexPath = options.scip?.length ? options.scip.map((p) => path.resolve(p)) : undefined;
-    for (const p of scipIndexPath ?? []) {
-      if (!fs.existsSync(p)) {
-        error(`--scip: no such file or directory: ${p}`);
+    if (scipIndexPath) {
+      try {
+        const { validateScipInputs } = await import('../extraction/scip-adapter');
+        validateScipInputs(scipIndexPath);
+      } catch (err) {
+        error(err instanceof Error ? err.message : String(err));
         process.exit(1);
       }
     }
@@ -1643,6 +1655,21 @@ program
         const eCg = await CodeGraph.init(projectPath, { index: false });
         try {
           const store = SpannerStore.open(cfg);
+          const { assertScipRunPolicy, isScipGuardError } = await import('../db/scip-guard');
+          try {
+            await assertScipRunPolicy(store, {
+              scipSupplied: Boolean(scipIndexPath?.length),
+              acknowledged: options.scipGuard === false,
+            });
+          } catch (err) {
+            await store.close().catch(() => undefined);
+            if (isScipGuardError(err)) {
+              eCg.destroy();
+              error(err.message);
+              process.exit(1);
+            }
+            throw err;
+          }
           const queries = (eCg as unknown as { queries: import('../db/queries').QueryBuilder }).queries;
           let h;
           try {
@@ -1674,8 +1701,13 @@ program
           await hydrateDirtyFilesForPush({ queries, store });
           await store.close().catch(() => undefined);
           try {
-            await eCg.pushToSpanner({ storeSource: options.storeSource });
+            await eCg.pushToSpanner({ noScip: options.scipGuard === false, storeSource: options.storeSource });
           } catch (err) {
+            if (isScipGuardError(err)) {
+              eCg.destroy();
+              error(err.message);
+              process.exit(1);
+            }
             const { authErrorHint } = await import('../db/spanner-preflight');
             error(`Spanner push failed: ${authErrorHint(err) ?? (err instanceof Error ? err.message : String(err))}`);
             process.exit(1);
@@ -1722,7 +1754,7 @@ program
 
       await pushToSpannerIfConfigured(clack, cg, { noScip: options.scipGuard === false, storeSource: options.storeSource, projectPath });
 
-      clack.outro('Done');
+      if (!process.exitCode) clack.outro('Done');
       cg.destroy();
     } catch (err) {
       if (!options.quiet) {

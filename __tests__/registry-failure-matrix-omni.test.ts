@@ -450,25 +450,134 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     await convergedOracle();
   }, 240_000);
 
-  it('#37: artifact-less push over a SCIP-covered graph is refused', async (ctx) => {
+  it('#37: artifact-less sync over a SCIP-covered graph is refused (exit 1) even with stale local stamps', async (ctx) => {
     await requireOrSkipOmni(ctx);
-    // Fake remote coverage: stamp one file's scip_doc_hash out-of-band.
+    // Stamp remote m0.ts AND a stale local stamp on m1.ts so the old
+    // `localHasScip` proxy would have silently bypassed the guard.
     const mod = loadSpannerModule();
     const client = loadSpannerClient(mod, 'default', OMNI_ENDPOINT);
     const gdb = client.instance('default').database(graphDb);
-    await gdb.runTransactionAsync(async (txn) => {
-      txn.update('files', { path: 'm0.ts', scip_doc_hash: 'deadbeef' });
-      await txn.commit();
-    });
-    const refused = await runCli();
-    expect(refused.out).toMatch(/SCIP coverage|downgrade/); // soft-warn refusal
-    const acked = await runCli({}, ['sync', '--no-scip-guard']);
-    expect(acked.code, acked.out).toBe(0); // acknowledged: proceeds (and
-    // re-pushes m0.ts, whose remote fingerprint the stamp perturbed)
-    await gdb.close();
-    client.close();
+    const { createDatabase } = await import('../src/db/sqlite-adapter');
+    const setLocalStamp = (filePath: string, hash: string | null) => {
+      const { db } = createDatabase(path.join(dir, '.spannercg', 'spannercg.db'));
+      try {
+        db.prepare('UPDATE files SET scip_doc_hash = ? WHERE path = ?').run(hash, filePath);
+      } finally {
+        db.close();
+      }
+    };
+    try {
+      await gdb.runTransactionAsync(async (txn) => {
+        txn.update('files', { path: 'm0.ts', scip_doc_hash: 'deadbeef' });
+        await txn.commit();
+      });
+      setLocalStamp('m1.ts', 'stale-local-stamp');
+
+      const refused = await runCli();
+      expect(refused.code, refused.out).toBe(1);
+      expect(refused.out).toMatch(/SCIP|downgrade/);
+      expect(refused.out).toMatch(/--no-scip-guard/);
+
+      const acked = await runCli({}, ['sync', '--no-scip-guard']);
+      expect(acked.code, acked.out).toBe(0); // acknowledged: proceeds
+    } finally {
+      // Clear synthetic m1.ts stamp on both sides so convergedOracle stays clean.
+      setLocalStamp('m1.ts', null);
+      await gdb.runTransactionAsync(async (txn) => {
+        txn.update('files', { path: 'm1.ts', scip_doc_hash: null });
+        await txn.commit();
+      }).catch(() => undefined);
+      await gdb.close();
+      client.close();
+    }
     await convergedOracle();
   }, 120_000);
+
+  it('#37b: sync --ephemeral fails fast before hydration (exit 1) and forwards --no-scip-guard', async (ctx) => {
+    await requireOrSkipOmni(ctx);
+    const mod = loadSpannerModule();
+    const client = loadSpannerClient(mod, 'default', OMNI_ENDPOINT);
+    const gdb = client.instance('default').database(graphDb);
+    const m0Path = path.join(dir, 'm0.ts');
+    const origM0 = fs.readFileSync(m0Path, 'utf8');
+    try {
+      // Stamp TWO files remotely so m1.ts would keep a hydrated stamp while m0.ts
+      // is modified on disk (reproduces the stale-stamp bypass in --ephemeral).
+      await gdb.runTransactionAsync(async (txn) => {
+        txn.update('files', { path: 'm0.ts', scip_doc_hash: 'deadbeef' });
+        txn.update('files', { path: 'm1.ts', scip_doc_hash: 'cafebabe' });
+        await txn.commit();
+      });
+      fs.writeFileSync(m0Path, `${origM0}\n// ephemeral scip guard touch\n`);
+      const future = new Date(Date.now() + 2000);
+      fs.utimesSync(m0Path, future, future);
+
+      const refused = await runCli({}, ['sync', '--ephemeral']);
+      expect(refused.code, refused.out).toBe(1);
+      expect(refused.out).not.toMatch(/Hydrated from Spanner/); // proves fail-fast before hydration
+      expect(refused.out).toMatch(/--no-scip-guard/);
+
+      // Remote m0.ts must remain untouched after refusal.
+      const [afterRefusal] = await gdb.run({
+        sql: "SELECT scip_doc_hash FROM files WHERE path = 'm0.ts'",
+        json: true,
+      });
+      expect((afterRefusal as Array<{ scip_doc_hash: string | null }>)[0]?.scip_doc_hash).toBe('deadbeef');
+
+      // Forwarding --no-scip-guard allows the ephemeral sync to succeed.
+      const acked = await runCli({}, ['sync', '--ephemeral', '--no-scip-guard']);
+      expect(acked.code, acked.out).toBe(0);
+      const [afterAck] = await gdb.run({
+        sql: "SELECT scip_doc_hash FROM files WHERE path = 'm0.ts'",
+        json: true,
+      });
+      expect((afterAck as Array<{ scip_doc_hash: string | null }>)[0]?.scip_doc_hash ?? null).toBeNull();
+    } finally {
+      // Clear synthetic m1.ts stamp so local + remote converge cleanly.
+      await gdb.runTransactionAsync(async (txn) => {
+        txn.update('files', { path: 'm1.ts', scip_doc_hash: null });
+        await txn.commit();
+      }).catch(() => undefined);
+      await gdb.close();
+      client.close();
+    }
+    await convergedOracle();
+  }, 180_000);
+
+  it('#37c: artifact_policy=required allows --no-scip-guard for one run and stays required', async (ctx) => {
+    await requireOrSkipOmni(ctx);
+    const mod = loadSpannerModule();
+    const client = loadSpannerClient(mod, 'default', OMNI_ENDPOINT);
+    const rdb = client.instance('default').database(regDb);
+    try {
+      await rdb.runTransactionAsync(async (txn) => {
+        txn.update('repos', { repo_id: REPO, artifact_policy: 'required' });
+        await txn.commit();
+      });
+
+      const refused = await runCli();
+      expect(refused.code, refused.out).toBe(1);
+      expect(refused.out).toMatch(/--no-scip-guard/);
+
+      const acked = await runCli({}, ['sync', '--no-scip-guard']);
+      expect(acked.code, acked.out).toBe(0);
+
+      const [rows] = await rdb.run({
+        sql: 'SELECT artifact_policy FROM repos WHERE repo_id = @r',
+        params: { r: REPO },
+        json: true,
+      });
+      expect((rows as Array<{ artifact_policy: string }>)[0]?.artifact_policy).toBe('required');
+    } finally {
+      await rdb.runTransactionAsync(async (txn) => {
+        txn.update('repos', { repo_id: REPO, artifact_policy: 'optional' });
+        await txn.commit();
+      }).catch(() => undefined);
+      await rdb.close();
+      client.close();
+    }
+    await convergedOracle();
+  }, 180_000);
 
   it('F11: purge removes one repo bottom-up, neighbors untouched', async (ctx) => {
     await requireOrSkipOmni(ctx);

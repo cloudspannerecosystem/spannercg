@@ -301,6 +301,51 @@ export function collectScipFiles(scipPath: string | string[]): string[] {
 }
 
 /**
+ * Validate user-supplied `--scip` input(s) up front and return the resolved
+ * `.scip` files. Rejects missing paths, directories containing zero `.scip`
+ * files (e.g. a failed build targetroot), and unreadable files so an empty
+ * or broken `--scip` argument can never silently run a 0-doc overlay and
+ * vouch for SCIP coverage.
+ */
+export function validateScipInputs(scipPath: string | string[]): string[] {
+  const inputs = Array.isArray(scipPath) ? scipPath : [scipPath];
+  if (inputs.length === 0) {
+    throw new Error('--scip: at least one .scip file or directory is required');
+  }
+  const resolved: string[] = [];
+  for (const input of inputs) {
+    if (!fs.existsSync(input)) {
+      throw new Error(`--scip: no such file or directory: ${input}`);
+    }
+    let files: string[];
+    try {
+      files = collectScipFiles(input);
+    } catch (err) {
+      throw new Error(`--scip: cannot read ${input}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (files.length === 0) {
+      throw new Error(`--scip: no .scip files found in ${input}`);
+    }
+    let bytes = 0;
+    for (const f of files) {
+      try {
+        fs.accessSync(f, fs.constants.R_OK);
+        bytes += fs.statSync(f).size;
+      } catch (err) {
+        throw new Error(`--scip: cannot read ${f}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      resolved.push(f);
+    }
+    if (bytes === 0) {
+      // A truncated/never-written artifact (build died after creating the
+      // file) decodes to zero documents — same failure class as an empty dir.
+      throw new Error(`--scip: no SCIP data in ${input} (every .scip file is empty)`);
+    }
+  }
+  return resolved;
+}
+
+/**
  * Content hash of an entire SCIP corpus (every input file's bytes, in the
  * same deterministic order the loader uses). Stored in graph metadata so a
  * sync can tell an artifact-only refresh (regenerated corpus, zero source
@@ -867,6 +912,24 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
     }
   }
 
+  const consumeTargets = [...new Set(coveredFiles)];
+
+  // Restore the partition invariant before inserting SCIP edges: if a covered
+  // file was previously synced without SCIP (plain sync, file watcher, or
+  // newly covered unchanged file), its pre-overlay `scip_doc_hash` is empty
+  // and it may carry stale resolver edges alongside our fresh SCIP edges
+  // (which `INSERT OR IGNORE` won't replace). Purge those in one batch for
+  // only the uncovered subset — deletes nothing on a fresh `index --scip` (no
+  // resolver edges exist yet) or healthy `sync --scip`, and never touches
+  // partially hydrated stamped files in `sync --ephemeral`.
+  const purgeTargets = queries.getUncoveredFiles(consumeTargets);
+  if (purgeTargets.length > 0) {
+    const rawDbPurge = (queries as unknown as { db: { transaction(fn: () => void): () => void } }).db;
+    rawDbPurge.transaction(() => {
+      queries.deleteResolverEdgesFromFiles(purgeTargets);
+    })();
+  }
+
   // Canonical order before insert: run-to-run byte stability of the graph.
   edges.sort((a, b) =>
     a.kind < b.kind ? -1 : a.kind > b.kind ? 1 :
@@ -889,7 +952,6 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
   // prints every ~10% on large corpora: this loop is where a missing
   // unresolved_refs index once ground for hours with zero output.
   const tConsume = Date.now();
-  const consumeTargets = [...new Set(coveredFiles)];
   const consumeStep = Math.max(1, Math.floor(consumeTargets.length / 10));
   const rawDbConsume = (queries as unknown as { db: { transaction(fn: () => void): () => void } }).db;
   rawDbConsume.transaction(() => {
