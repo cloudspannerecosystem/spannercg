@@ -664,18 +664,9 @@ async function shouldDefaultNoLocalState(projectPath: string): Promise<boolean> 
 
 async function resolveNoLocalState(
   projectPath: string,
-  options: { localState?: boolean; ephemeral?: boolean; quiet?: boolean },
+  options: { localState?: boolean; ephemeral?: boolean },
 ): Promise<boolean> {
-  if (options.ephemeral) {
-    if (!options.quiet) {
-      console.error(
-        chalk.yellow(getGlyphs().warn) +
-          ' `--ephemeral` is deprecated and will be removed in a future release; use `--no-local-state` instead.'
-      );
-    }
-    return true;
-  }
-  if (options.localState === false) return true;
+  if (options.ephemeral || options.localState === false) return true;
   return shouldDefaultNoLocalState(projectPath);
 }
 

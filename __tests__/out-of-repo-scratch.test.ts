@@ -242,7 +242,7 @@ describe('out-of-repo ephemeral scratch directory', () => {
     expect(fs.readdirSync(childTmp).filter((f) => f.startsWith('spannercg-scratch-'))).toEqual([]);
   }, 60_000);
 
-  it('deprecated --ephemeral alias behaves like --no-local-state, warns on stderr, and stays quiet under --quiet', () => {
+  it('deprecated --ephemeral alias behaves identically to --no-local-state without extra stderr warnings', () => {
     const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-eph-alias-'));
     const childTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-eph-alias-tmp-'));
     const childHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-eph-alias-home-'));
@@ -259,7 +259,6 @@ describe('out-of-repo ephemeral scratch directory', () => {
       TEMP: childTmp,
     });
 
-    // Without --quiet: emits deprecation warning on stderr AND routes into --no-local-state path.
     for (const cmd of ['index', 'sync'] as const) {
       let stderr = '';
       let exitCode = 0;
@@ -275,27 +274,9 @@ describe('out-of-repo ephemeral scratch directory', () => {
         stderr = typeof e.stderr === 'string' ? e.stderr : (e.stderr?.toString('utf8') ?? '');
       }
       expect(exitCode).toBe(1);
-      expect(stderr).toMatch(/`--ephemeral` is deprecated.*`--no-local-state`/);
+      expect(stderr).not.toMatch(/deprecated/i);
       expect(stderr).toMatch(new RegExp(`${cmd} --no-local-state needs a Spanner backend`));
     }
-
-    // With --quiet: suppresses deprecation warning while still engaging --no-local-state.
-    let quietStderr = '';
-    let quietExit = 0;
-    try {
-      execFileSync(process.execPath, [CLI, 'index', '--ephemeral', '--quiet', repoDir], {
-        env,
-        stdio: 'pipe',
-        timeout: 30_000,
-      });
-    } catch (err: unknown) {
-      const e = err as { status?: number; stderr?: Buffer | string };
-      quietExit = e.status ?? -1;
-      quietStderr = typeof e.stderr === 'string' ? e.stderr : (e.stderr?.toString('utf8') ?? '');
-    }
-    expect(quietExit).toBe(1);
-    expect(quietStderr).not.toMatch(/deprecated/i);
-    expect(quietStderr).toMatch(/index --no-local-state needs a Spanner backend/);
     expect(fs.readdirSync(repoDir)).toEqual(['a.ts']);
   }, 60_000);
 
