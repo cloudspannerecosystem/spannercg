@@ -43,12 +43,6 @@ export interface SpannerBackendConfig {
   instance: string;
   /** Database id for this repo's graph. */
   database: string;
-  /** Writer behavior: 'ephemeral' (stateless CI writer — disposable scratch
-   * hydrated from the shared index) or 'local' (persistent .spannercg/
-   * workbench). Set by code paths that know their mode; never configured
-   * per-repo. */
-  writerMode?: 'ephemeral' | 'local';
-
   /** Local Spanner Omni endpoint (host:port on loopback, e.g. localhost:15000).
    *  Plaintext, credential-free; for local single-machine Omni only. */
   endpoint?: string;

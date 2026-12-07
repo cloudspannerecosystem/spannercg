@@ -46,7 +46,7 @@ try {
   (require('node:module') as { enableCompileCache?: () => void }).enableCompileCache?.();
 } catch { /* cache is best-effort */ }
 
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { CANCEL as SETUP_CANCEL, type Prompter as SetupPrompter } from '../setup/prompter';
 import * as crypto from 'crypto';
 import * as os from 'os';
@@ -646,12 +646,13 @@ function activateEphemeralScratch(projectPath: string): { scratch: string; clean
  * The stateless default (task #25, user-approved after the level-2 perf
  * validation): an ENV-PINNED backend (`SPANNERCG_SPANNER_*` — the CI-writer
  * signature) with NO initialized local .spannercg/ defaults index/sync to
- * the ephemeral stateless mode, no flag needed. A repo with a local
- * workbench keeps it. Machine-config coordinates alone never trigger this —
- * an engineer's connected machine inside a fresh clone must not silently
- * become a stateless writer. The --ephemeral flag wins over everything.
+ * `--no-local-state` mode, no flag needed. A repo with a local workbench
+ * keeps it. Machine-config coordinates alone never trigger this — an
+ * engineer's connected machine inside a fresh clone must not silently become
+ * a stateless writer. Explicit `--no-local-state` (or deprecated `--ephemeral`)
+ * wins over everything.
  */
-async function shouldDefaultEphemeral(projectPath: string): Promise<boolean> {
+async function shouldDefaultNoLocalState(projectPath: string): Promise<boolean> {
   try {
     if (isInitialized(projectPath)) return false;
     const { envSpannerBackendConfig } = await import('../db/spanner-config');
@@ -661,10 +662,18 @@ async function shouldDefaultEphemeral(projectPath: string): Promise<boolean> {
   }
 }
 
+async function resolveNoLocalState(
+  projectPath: string,
+  options: { localState?: boolean; ephemeral?: boolean },
+): Promise<boolean> {
+  if (options.ephemeral || options.localState === false) return true;
+  return shouldDefaultNoLocalState(projectPath);
+}
+
 async function pushToSpannerIfConfigured(
   clack: typeof import('@clack/prompts'),
   cg: { hasSpannerBackend(): boolean; isAttached(): boolean; pushToSpanner(o?: { noScip?: boolean; storeSource?: boolean }): Promise<{ filesPushed: number; filesDeleted: number; unchanged: number; edgesRestored: number; registry?: { filesPushed: number; filesRemoved: number; defRows: number; refRows: number; unchanged: number } }> },
-  opts?: { ephemeral?: boolean; noScip?: boolean; storeSource?: boolean; hardFail?: boolean; projectPath?: string },
+  opts?: { noLocalState?: boolean; noScip?: boolean; storeSource?: boolean; hardFail?: boolean; projectPath?: string },
 ): Promise<void> {
   if (!cg.hasSpannerBackend() || cg.isAttached()) return;
   try {
@@ -718,12 +727,12 @@ async function pushToSpannerIfConfigured(
       } catch { /* fall back to the raw message */ }
     }
     const { isScipGuardError } = await import('../db/scip-guard');
-    if (opts?.ephemeral) {
-      // Ephemeral is the CI-writer mode: the local graph is deleted on exit,
-      // so the push IS the deliverable — a soft warn here reported success
-      // while nothing persisted anywhere (observed on intellij-community).
+    if (opts?.noLocalState) {
+      // `--no-local-state` is the CI-writer mode: the temporary scratch
+      // workspace is deleted on exit, so the push IS the deliverable — a soft
+      // warn here reported success while nothing persisted anywhere.
       clack.log.error(
-        `Spanner push failed — the ephemeral workspace is discarded on exit, so the graph was NOT persisted anywhere: ${msg}`
+        `Spanner push failed — running with --no-local-state discards the temporary scratch workspace on exit, so the graph was NOT persisted anywhere: ${msg}`
       );
       process.exitCode = 1;
     } else if (isScipGuardError(err)) {
@@ -1242,14 +1251,14 @@ program
 
         const result = await executeDropRepo({
           reg,
-          openGraph: graphOpener({ ...fromConnectionProfile(profile), database: 'placeholder', writerMode: 'local' }),
+          openGraph: graphOpener({ ...fromConnectionProfile(profile), database: 'placeholder' }),
           // The drop-verification (zombie-burn) loop compensates for Spanner
           // Omni's lazy DropDatabase, which can resurrect old storage on a
           // same-name create. Real Cloud Spanner drops durably, so the
           // verification (and its extra create/drop admin churn) is confined
           // strictly to `profile.backend === 'omni'`.
           createGraph: profile.backend === 'omni'
-            ? graphCreator({ ...fromConnectionProfile(profile), database: 'placeholder', writerMode: 'local' })
+            ? graphCreator({ ...fromConnectionProfile(profile), database: 'placeholder' })
             : undefined,
           plan,
           unbindRoot: projectPath,
@@ -1452,10 +1461,11 @@ program
   .option('--no-scip-guard', 'Acknowledge publishing WITHOUT a SCIP artifact over remote codebase knowledge that has compiler-verified coverage (downgrades verified results to best-effort matching)')
   .option('--store-source', 'Store verbatim source code in Spanner to enable remote repo context for agents')
   .option('--no-store-source', 'Do not store verbatim source code in Spanner (symbol-only remote mode)')
-  .option('--ephemeral', 'Index into a disposable scratch workspace in $TMPDIR (os.tmpdir()) that is DELETED when the command finishes — nothing persists inside the repository. Automatically enabled for env-pinned CI writers (SPANNERCG_SPANNER_*) with no local .spannercg/ workbench. Requires no prior init.')
-  .action(async (pathArg: string | undefined, options: { force?: boolean; quiet?: boolean; verbose?: boolean; scip?: string[]; ephemeral?: boolean; scipGuard?: boolean; storeSource?: boolean }) => {
+  .option('--no-local-state', 'Do not create or persist a local .spannercg/ directory in the repository; index using a disposable scratch workspace in $TMPDIR (os.tmpdir(), deleted on exit) and publish to Spanner. Requires a Spanner backend; automatically enabled for env-pinned CI writers (SPANNERCG_SPANNER_*) with no local .spannercg/. Requires no prior init.')
+  .addOption(new Option('--ephemeral', 'Deprecated alias for --no-local-state').hideHelp())
+  .action(async (pathArg: string | undefined, options: { force?: boolean; quiet?: boolean; verbose?: boolean; scip?: string[]; localState?: boolean; ephemeral?: boolean; scipGuard?: boolean; storeSource?: boolean }) => {
     const projectPath = resolveProjectPath(pathArg);
-    if (options.ephemeral === undefined) options.ephemeral = await shouldDefaultEphemeral(projectPath) || undefined;
+    const noLocalState = await resolveNoLocalState(projectPath, options);
     const scipIndexPath = options.scip?.length ? options.scip.map((p) => path.resolve(p)) : undefined;
     if (scipIndexPath) {
       try {
@@ -1476,13 +1486,21 @@ program
         process.exit(1);
       }
 
+      if (noLocalState) {
+        const { resolveWriterTargetSync } = await import('../db/attach-resolver');
+        if (!resolveWriterTargetSync(projectPath)) {
+          error('index --no-local-state needs a Spanner backend (`spannercg setup` on this machine + a committed repoId / SPANNERCG_REGISTRY_REPO_ID, or SPANNERCG_SPANNER_* env) — with no local .spannercg/ and no remote backend, nothing would be persisted.');
+          process.exit(1);
+        }
+      }
+
       // Onboarding preflight: bind (machine default from setup), the
       // existing-index gate (sync to update, drop-repo+index to rebuild),
       // corpus provenance, census nudge. Runs BEFORE creating any DB or
       // scratch directory so a refusal/stop never leaves files behind.
       {
         const verdict = await indexPreflight(projectPath, {
-          interactive: process.stdout.isTTY === true && !options.quiet && !options.ephemeral,
+          interactive: process.stdout.isTTY === true && !options.quiet && !noLocalState,
           storeSourceFlag: options.storeSource,
         });
         if (verdict === 'refused') { process.exitCode = 1; return; }
@@ -1492,7 +1510,7 @@ program
         process.env.SPANNERCG_STORE_SOURCE = options.storeSource ? '1' : '0';
       }
 
-      if (options.ephemeral) {
+      if (noLocalState) {
         activateEphemeralScratch(projectPath);
       }
 
@@ -1501,10 +1519,10 @@ program
       // `index` is a FULL re-index — identical to a fresh `init`. For an
       // existing local workbench, RECREATE the database from scratch (discard
       // .spannercg/spannercg.db + its WAL) rather than opening and DELETE-ing
-      // every row (#874, #1067). For ephemeral builds (fresh $TMPDIR scratch)
-      // or first-time local onboarding, init directly.
+      // every row (#874, #1067). For `--no-local-state` builds (fresh $TMPDIR
+      // scratch) or first-time local onboarding, init directly.
       let cg: Awaited<ReturnType<typeof CodeGraph.init>>;
-      if (options.ephemeral) {
+      if (noLocalState) {
         cg = await CodeGraph.init(projectPath, { index: false });
       } else if (!isInitialized(projectPath)) {
         cg = await CodeGraph.init(projectPath, { index: false });
@@ -1524,10 +1542,10 @@ program
           // Quiet mode: no UI, just run against the freshly-recreated graph.
           const result = await cg.indexAll({ scipIndexPath });
           if (!result.success) process.exit(1);
-          // Ephemeral is the CI-writer mode: the local graph is deleted on
-          // exit, so the push IS the deliverable — a push failure must fail
-          // the command loudly (unlike the interactive soft-warn).
-          if (options.ephemeral && cg.hasSpannerBackend() && !cg.isAttached()) {
+          // `--no-local-state` is the CI-writer mode: the scratch workspace is
+          // deleted on exit, so the push IS the deliverable — a push failure
+          // must fail the command loudly (unlike the interactive soft-warn).
+          if (noLocalState && cg.hasSpannerBackend() && !cg.isAttached()) {
             try {
               await cg.pushToSpanner({ noScip: options.scipGuard === false, storeSource: options.storeSource });
             } catch (err) {
@@ -1560,7 +1578,7 @@ program
         const result = await renderIndex();
 
         printIndexResult(clack, result, projectPath);
-        await pushToSpannerIfConfigured(clack, cg, { ephemeral: options.ephemeral, noScip: options.scipGuard === false, storeSource: options.storeSource, hardFail: true, projectPath });
+        await pushToSpannerIfConfigured(clack, cg, { noLocalState, noScip: options.scipGuard === false, storeSource: options.storeSource, hardFail: true, projectPath });
 
         // Empty graph at a git super-repo → likely `.gitignore`d child repos;
         // name them and offer to opt in instead of a silent 0-node result (#1156).
@@ -1574,9 +1592,10 @@ program
         }
 
         // Platforms without native file-watching get the polling fallback
-        // offer here, as the retired `init` used to make it. Skip in ephemeral
-        // mode so we never prompt to install a watcher for a throwaway scratch.
-        if (!options.ephemeral && !process.exitCode) {
+        // offer here, as the retired `init` used to make it. Skip in
+        // `--no-local-state` mode so we never prompt to install a watcher for
+        // a throwaway scratch.
+        if (!noLocalState && !process.exitCode) {
           try {
             const { offerWatchFallback } = await import('../installer');
             await offerWatchFallback(clack, projectPath);
@@ -1602,12 +1621,13 @@ program
   .description('Sync changes since last index')
   .option('-q, --quiet', 'Suppress output (for git hooks)')
   .option('--scip <paths...>', 'Re-apply user-supplied SCIP index(es) for the synced files (file or targetroot dir, repeatable)')
-  .option('--ephemeral', 'Stateless incremental sync for CI writers: hydrate a disposable workspace in $TMPDIR (os.tmpdir()) FROM the remote codebase knowledge (scoped batched reads), sync only what changed on disk, push the delta, and delete the scratch workspace. Requires a Spanner backend (machine config from `spannercg setup` + committed repoId, or SPANNERCG_SPANNER_* env); automatically enabled for env-pinned CI writers with no local .spannercg/.')
+  .option('--no-local-state', 'Sync without a local .spannercg/ directory: hydrate a disposable scratch workspace in $TMPDIR (os.tmpdir()) from the remote codebase knowledge (scoped batched reads), sync only what changed on disk, push the delta, and delete the scratch workspace. Requires a Spanner backend (machine config from `spannercg setup` + committed repoId, or SPANNERCG_SPANNER_* env); automatically enabled for env-pinned CI writers with no local .spannercg/.')
+  .addOption(new Option('--ephemeral', 'Deprecated alias for --no-local-state').hideHelp())
   .option('--no-scip-guard', 'Acknowledge publishing WITHOUT a SCIP artifact over remote codebase knowledge that has compiler-verified coverage (downgrades verified results to best-effort matching)')
   .option('--store-source', 'Store verbatim source code in Spanner to enable remote repo context for agents')
   .option('--no-store-source', 'Do not store verbatim source code in Spanner (symbol-only remote mode)')
   .option('-v, --verbose', 'Show per-stage engineering timings ([push-timing] lines)')
-  .action(async (pathArg: string | undefined, options: { quiet?: boolean; scip?: string[]; ephemeral?: boolean; scipGuard?: boolean; storeSource?: boolean; verbose?: boolean }) => {
+  .action(async (pathArg: string | undefined, options: { quiet?: boolean; scip?: string[]; localState?: boolean; ephemeral?: boolean; scipGuard?: boolean; storeSource?: boolean; verbose?: boolean }) => {
     const projectPath = resolveProjectPath(pathArg);
     if (options.verbose) process.env.SPANNERCG_VERBOSE = '1';
     if (options.storeSource !== undefined) {
@@ -1624,13 +1644,10 @@ program
       }
     }
 
-    if (options.ephemeral === undefined) options.ephemeral = await shouldDefaultEphemeral(projectPath) || undefined;
-    if (options.ephemeral) {
-      activateEphemeralScratch(projectPath);
-    }
+    const noLocalState = await resolveNoLocalState(projectPath, options);
 
     try {
-      if (!options.ephemeral && !isInitialized(projectPath)) {
+      if (!noLocalState && !isInitialized(projectPath)) {
         if (!options.quiet) {
           error(`SpannerCG not initialized in ${projectPath}`);
         }
@@ -1639,16 +1656,17 @@ program
 
       const { default: CodeGraph } = await loadCodeGraph();
 
-      if (options.ephemeral) {
+      if (noLocalState) {
         // Stateless incremental (task #25 level 2): fresh scratch, hydrate
         // from the shared index, sync, push, exit — the exit handler above
         // removes the workspace.
         const { resolveWriterTarget } = await import('../db/attach-resolver');
         const target = await resolveWriterTarget(projectPath);
         if (!target) {
-          error('sync --ephemeral needs a Spanner backend (`spannercg setup` on this machine + a committed repoId, or SPANNERCG_SPANNER_* env) — the remote codebase knowledge IS the state being synced.');
+          error('sync --no-local-state needs a Spanner backend (`spannercg setup` on this machine + a committed repoId, or SPANNERCG_SPANNER_* env) — the remote codebase knowledge IS the state being synced.');
           process.exit(1);
         }
+        activateEphemeralScratch(projectPath);
         const cfg = target.cfg;
         const { SpannerStore } = await import('../db/spanner-store');
         const { hydrateScratchFromRemote } = await import('../db/spanner-hydrate');

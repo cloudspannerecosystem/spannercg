@@ -188,6 +188,143 @@ describe('out-of-repo ephemeral scratch directory', () => {
     expect(stderr).toMatch(/SpannerCG not initialized/i);
     expect(fs.readdirSync(repoDir).sort()).toEqual(['a.ts', 'spannercg.json']);
   }, 60_000);
+
+  it('index/sync --help advertise --no-local-state and hide deprecated --ephemeral', () => {
+    const env = cleanSpannerEnv({});
+    for (const cmd of ['index', 'sync']) {
+      const help = execFileSync(process.execPath, [CLI, cmd, '--help'], {
+        env,
+        encoding: 'utf8',
+        timeout: 30_000,
+      });
+      expect(help).toContain('--no-local-state');
+      expect(help).not.toContain('--ephemeral');
+    }
+  }, 60_000);
+
+  it('index/sync --no-local-state fail fast when no Spanner backend is configured and leave no files behind', () => {
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-nls-nobackend-'));
+    const childTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-nls-tmp-'));
+    const childHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-nls-home-'));
+    cleanupDirs.push(repoDir, childTmp, childHome);
+
+    fs.writeFileSync(path.join(repoDir, 'a.ts'), 'export const x = 1;\n');
+    const env = cleanSpannerEnv({
+      HOME: childHome,
+      USERPROFILE: childHome,
+      XDG_CONFIG_HOME: childHome,
+      APPDATA: childHome,
+      TMPDIR: childTmp,
+      TMP: childTmp,
+      TEMP: childTmp,
+    });
+
+    for (const cmd of ['index', 'sync'] as const) {
+      let stderr = '';
+      let exitCode = 0;
+      try {
+        execFileSync(process.execPath, [CLI, cmd, '--no-local-state', repoDir], {
+          env,
+          stdio: 'pipe',
+          timeout: 30_000,
+        });
+      } catch (err: unknown) {
+        const e = err as { status?: number; stderr?: Buffer | string };
+        exitCode = e.status ?? -1;
+        stderr = typeof e.stderr === 'string' ? e.stderr : (e.stderr?.toString('utf8') ?? '');
+      }
+      expect(exitCode).toBe(1);
+      expect(stderr).toMatch(new RegExp(`${cmd} --no-local-state needs a Spanner backend`));
+      expect(stderr).not.toMatch(/deprecated/i);
+    }
+
+    expect(fs.readdirSync(repoDir)).toEqual(['a.ts']);
+    expect(fs.readdirSync(childTmp).filter((f) => f.startsWith('spannercg-scratch-'))).toEqual([]);
+  }, 60_000);
+
+  it('deprecated --ephemeral alias behaves identically to --no-local-state without extra stderr warnings', () => {
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-eph-alias-'));
+    const childTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-eph-alias-tmp-'));
+    const childHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-eph-alias-home-'));
+    cleanupDirs.push(repoDir, childTmp, childHome);
+
+    fs.writeFileSync(path.join(repoDir, 'a.ts'), 'export const x = 1;\n');
+    const env = cleanSpannerEnv({
+      HOME: childHome,
+      USERPROFILE: childHome,
+      XDG_CONFIG_HOME: childHome,
+      APPDATA: childHome,
+      TMPDIR: childTmp,
+      TMP: childTmp,
+      TEMP: childTmp,
+    });
+
+    for (const cmd of ['index', 'sync'] as const) {
+      let stderr = '';
+      let exitCode = 0;
+      try {
+        execFileSync(process.execPath, [CLI, cmd, '--ephemeral', repoDir], {
+          env,
+          stdio: 'pipe',
+          timeout: 30_000,
+        });
+      } catch (err: unknown) {
+        const e = err as { status?: number; stderr?: Buffer | string };
+        exitCode = e.status ?? -1;
+        stderr = typeof e.stderr === 'string' ? e.stderr : (e.stderr?.toString('utf8') ?? '');
+      }
+      expect(exitCode).toBe(1);
+      expect(stderr).not.toMatch(/deprecated/i);
+      expect(stderr).toMatch(new RegExp(`${cmd} --no-local-state needs a Spanner backend`));
+    }
+    expect(fs.readdirSync(repoDir)).toEqual(['a.ts']);
+  }, 60_000);
+
+  it('explicit index --no-local-state with machine config uses $TMPDIR scratch without creating .spannercg/', () => {
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-nls-machine-'));
+    const childTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-nls-machine-tmp-'));
+    const childHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-nls-machine-home-'));
+    cleanupDirs.push(repoDir, childTmp, childHome);
+
+    fs.writeFileSync(path.join(repoDir, 'a.ts'), 'export const answer = 42;\n');
+    writeRepoId(repoDir, 'acme/no-local-state-test');
+    writeConnectionProfile(
+      { backend: 'omni', endpoint: '127.0.0.1:1' },
+      { registryDatabase: 'codegraph-registry' },
+      { XDG_CONFIG_HOME: childHome, APPDATA: childHome },
+    );
+
+    const env = cleanSpannerEnv({
+      HOME: childHome,
+      USERPROFILE: childHome,
+      XDG_CONFIG_HOME: childHome,
+      APPDATA: childHome,
+      TMPDIR: childTmp,
+      TMP: childTmp,
+      TEMP: childTmp,
+      SPANNERCG_SKIP_SPANNER_PREFLIGHT: '1',
+    });
+
+    // Machine config alone does NOT default to no-local-state; passing --no-local-state
+    // explicitly must keep SQLite in $TMPDIR, reach the push stage, and leave zero .spannercg/.
+    let stderr = '';
+    let exitCode = 0;
+    try {
+      execFileSync(process.execPath, [CLI, 'index', '--no-local-state', '--quiet', repoDir], {
+        env,
+        stdio: 'pipe',
+        timeout: 60_000,
+      });
+    } catch (err: unknown) {
+      const e = err as { status?: number; stderr?: Buffer | string };
+      exitCode = e.status ?? -1;
+      stderr = typeof e.stderr === 'string' ? e.stderr : (e.stderr?.toString('utf8') ?? '');
+    }
+    expect(exitCode).toBe(1);
+    expect(stderr).toMatch(/Spanner push failed/i);
+    expect(fs.readdirSync(repoDir).sort()).toEqual(['a.ts', 'spannercg.json']);
+    expect(fs.readdirSync(childTmp).filter((f) => f.startsWith('spannercg-scratch-'))).toEqual([]);
+  }, 90_000);
 });
 
 describe('out-of-repo daemon runtime files', () => {

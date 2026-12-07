@@ -14,7 +14,7 @@
  *  1. Derivation-aware push fingerprints: an unchanged repo pushes nothing;
  *     an ARTIFACT-ONLY refresh (regenerated corpus, byte-identical sources)
  *     re-pushes exactly the covered file whose document changed.
- *  2. `index --ephemeral`: the CLI indexes into a disposable workspace,
+ *  2. `index --no-local-state`: the CLI indexes into a disposable workspace,
  *     pushes, and leaves zero local state; a remote reader sees the graph.
  *
  * Config model: the repo commits NO cloud coordinates (spannercg.json may
@@ -139,7 +139,7 @@ describeOmni('stateless writer against local Omni (integration)', () => {
     }
   }, 120_000);
 
-  it('index --ephemeral: pushes to Spanner and leaves zero local state', async () => {
+  it('index --no-local-state: pushes to Spanner and leaves zero local state', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-eph-it-'));
     const dbName = `cg-it-ephemer-${process.pid % 10000}`;
     let store: SpannerStore | null = null;
@@ -150,7 +150,7 @@ describeOmni('stateless writer against local Omni (integration)', () => {
       // is pinned to its target database purely via SPANNERCG_SPANNER_* env.
 
       const cli = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
-      execFileSync(process.execPath, [cli, 'index', '--ephemeral', '--quiet', dir], {
+      execFileSync(process.execPath, [cli, 'index', '--no-local-state', '--quiet', dir], {
         env: childEnv({
           SPANNERCG_SPANNER_BACKEND: 'omni',
           SPANNERCG_SPANNER_DATABASE: dbName,
@@ -211,7 +211,7 @@ describeOmni('level 2: stateless incremental sync (integration)', () => {
       fs.rmSync(path.join(dir, 'c.ts'));
 
       const cli = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
-      // NO --ephemeral flag: the stateless default must engage on its own
+      // NO --no-local-state flag: the stateless default must engage on its own
       // (SPANNERCG_SPANNER_* env pin + no local .spannercg = CI-runner
       // signature under the machine-config model).
       execFileSync(process.execPath, [cli, 'sync', '--quiet', dir], {
