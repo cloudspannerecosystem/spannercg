@@ -493,7 +493,7 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     await convergedOracle();
   }, 120_000);
 
-  it('#37b: sync --ephemeral fails fast before hydration (exit 1) and forwards --no-scip-guard', async (ctx) => {
+  it('#37b: sync --no-local-state fails fast before hydration (exit 1) and forwards --no-scip-guard', async (ctx) => {
     await requireOrSkipOmni(ctx);
     const mod = loadSpannerModule();
     const client = loadSpannerClient(mod, 'default', OMNI_ENDPOINT);
@@ -502,17 +502,17 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
     const origM0 = fs.readFileSync(m0Path, 'utf8');
     try {
       // Stamp TWO files remotely so m1.ts would keep a hydrated stamp while m0.ts
-      // is modified on disk (reproduces the stale-stamp bypass in --ephemeral).
+      // is modified on disk (reproduces the stale-stamp bypass in --no-local-state).
       await gdb.runTransactionAsync(async (txn) => {
         txn.update('files', { path: 'm0.ts', scip_doc_hash: 'deadbeef' });
         txn.update('files', { path: 'm1.ts', scip_doc_hash: 'cafebabe' });
         await txn.commit();
       });
-      fs.writeFileSync(m0Path, `${origM0}\n// ephemeral scip guard touch\n`);
+      fs.writeFileSync(m0Path, `${origM0}\n// no-local-state scip guard touch\n`);
       const future = new Date(Date.now() + 2000);
       fs.utimesSync(m0Path, future, future);
 
-      const refused = await runCli({}, ['sync', '--ephemeral']);
+      const refused = await runCli({}, ['sync', '--no-local-state']);
       expect(refused.code, refused.out).toBe(1);
       expect(refused.out).not.toMatch(/Hydrated from Spanner/); // proves fail-fast before hydration
       expect(refused.out).toMatch(/--no-scip-guard/);
@@ -524,8 +524,8 @@ describeOmni('failure-domain matrix (real process kills, local Omni)', () => {
       });
       expect((afterRefusal as Array<{ scip_doc_hash: string | null }>)[0]?.scip_doc_hash).toBe('deadbeef');
 
-      // Forwarding --no-scip-guard allows the ephemeral sync to succeed.
-      const acked = await runCli({}, ['sync', '--ephemeral', '--no-scip-guard']);
+      // Forwarding --no-scip-guard allows the --no-local-state sync to succeed.
+      const acked = await runCli({}, ['sync', '--no-local-state', '--no-scip-guard']);
       expect(acked.code, acked.out).toBe(0);
       const [afterAck] = await gdb.run({
         sql: "SELECT scip_doc_hash FROM files WHERE path = 'm0.ts'",

@@ -221,7 +221,7 @@ Most teams run sync as a CI job on every merge to the main branch, so the graph 
 spannercg sync --scip SCIP_FILE
 ```
 
-First-time onboarding works from CI the same way: run `spannercg census --yes` to apply the recommended excludes without prompts, then `spannercg index --scip SCIP_FILE`. The runner needs no machine config: set the `SPANNERCG_SPANNER_*` and `SPANNERCG_REGISTRY_*` environment variables to point the job at the instance. See the [command reference](#command-reference).
+First-time onboarding works from CI the same way: run `spannercg census --yes` to apply the recommended excludes without prompts, then `spannercg index --scip SCIP_FILE`. The runner needs no machine config: set the `SPANNERCG_SPANNER_*` and `SPANNERCG_REGISTRY_*` environment variables to point the job at the instance (env-pinned runs with no `.spannercg/` automatically run with `--no-local-state`, and you can pass `--no-local-state` explicitly on any configured machine to avoid leaving `.spannercg/` in the repo). See the [command reference](#command-reference).
 
 ## Drop a repo
 
@@ -393,6 +393,7 @@ It was never indexed, or it was dropped. Change to its checkout and follow [Onbo
 | `--scip PATH` | `index`, `sync` | Apply a CI-built SCIP artifact. Repeat once per compiler toolchain, or pass a directory that holds all the artifacts. |
 | `--verbose` | `index`, `sync` | Per-stage timing breakdown, for diagnosing a slow run. |
 | `--no-scip-guard` | `index`, `sync` | Publish without SCIP over a graph that has compiler-verified coverage (one-run override). |
+| `--no-local-state` | `index`, `sync` | Index or sync using a temporary scratch workspace in `$TMPDIR` (deleted on exit) without creating or persisting `.spannercg/` in the repo; requires a Spanner backend. Enabled automatically for env-pinned CI writers (`SPANNERCG_SPANNER_*`) with no local `.spannercg/`. |
 | `--json` | `status`, `repos` | Machine-readable output. |
 | `--repo NAME` | `status` | One repo's details, no checkout needed. |
 | `--port N`, `--html [FILE]` | `status` | Dashboard port; one-time HTML snapshot. |
