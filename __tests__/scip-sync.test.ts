@@ -107,6 +107,58 @@ function mutate(dir: string): string {
 }
 
 describe('sync --scip', () => {
+  it.each([
+    ['changed', 'b.rs'],
+    ['added', 'b.rs'],
+    ['changed with a crate-relative SCIP path', 'src/b.rs'],
+  ])('hydrates a Rust macro call during stateless sync (%s)', async (mode, caller) => {
+    const { hydrateScratchFromRemote } = await import('../src/db/spanner-hydrate');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scip-macro-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'a.rs'), 'pub fn target() -> u32 { 7 }\npub fn other() -> u32 { 8 }\n');
+    fs.mkdirSync(path.dirname(path.join(dir, caller)), { recursive: true });
+    if (mode !== 'added') fs.writeFileSync(path.join(dir, caller), '// no calls yet\n');
+    const seed = await CodeGraph.init(dir, { index: false });
+    await seed.indexAll({});
+    const remote = (seed as unknown as { queries: QueryBuilder }).queries;
+    const files = remote.getAllFiles();
+    const targets = remote.getNodesByFile('a.rs');
+    seed.destroy();
+    fs.rmSync(path.join(dir, '.spannercg'), { recursive: true, force: true });
+
+    const target = 'rust-analyzer cargo demo 1 a/target().';
+    const other = 'rust-analyzer cargo demo 1 a/other().';
+    const scip = path.join(dir, 'index.scip');
+    fs.writeFileSync(scip, index([
+      document('a.rs', [occurrence(0, target, 1), occurrence(1, other, 1)]),
+      document('b.rs', [occurrence(0, target), occurrence(1, other)]),
+    ]));
+    fs.writeFileSync(path.join(dir, caller),
+      'pub fn in_macro() -> String { format!("{}", crate::a::target()) }\npub fn plain() -> u32 { crate::a::other() }\n');
+
+    const cg = await CodeGraph.init(dir, { index: false });
+    cleanups.push(() => cg.destroy());
+    const queries = (cg as unknown as { queries: QueryBuilder }).queries;
+    const empty = { rows: 0, firstRowMs: 0, procMs: 0 };
+    const store = {
+      getAllFiles: async () => files,
+      getIncomingEdgesForFiles: async () => [],
+      getFailedRefsByTails: async () => [],
+      streamNodesByFilePaths: async () => empty,
+      streamVerifiedOverridesBySourceIds: async () => empty,
+      streamNodesByNames: async (names: string[], sink: (nodes: typeof targets) => void) => {
+        const nodes = targets.filter(n => names.includes(n.name));
+        sink(nodes);
+        return { ...empty, rows: nodes.length };
+      },
+    } as unknown as import('../src/db/spanner-store').SpannerStore;
+    await hydrateScratchFromRemote({ queries, store, projectRoot: dir, scipIndexPath: [scip] });
+    await cg.sync({ scipIndexPath: [scip] });
+    const edges = dumpGraph(cg).edges.map(e => JSON.parse(e));
+    expect(edges).toContainEqual(expect.objectContaining({ src: `${caller}:plain`, tgt: 'a.rs:other', kind: 'calls', prov: 'scip' }));
+    expect(edges).toContainEqual(expect.objectContaining({ src: `${caller}:in_macro`, tgt: 'a.rs:target', kind: 'calls', prov: 'scip' }));
+  });
+
   it('golden oracle: sync result equals a from-scratch index of the same tree', async () => {
     const { dir, cg } = await project();
     cleanups.push(() => { cg.destroy(); fs.rmSync(dir, { recursive: true, force: true }); });

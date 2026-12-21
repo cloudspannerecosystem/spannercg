@@ -126,6 +126,7 @@ export async function hydrateScratchFromRemote(opts: {
   queries: QueryBuilder;
   store: SpannerStore;
   projectRoot: string;
+  scipIndexPath?: string | string[];
 }): Promise<HydrateResult> {
   const { queries, store, projectRoot } = opts;
 
@@ -315,6 +316,31 @@ export async function hydrateScratchFromRemote(opts: {
         }
       }
     } catch { /* unparseable file — sync will surface it */ }
+  }
+
+  // Tree-sitter misses calls inside Rust macros. Pull those candidates before
+  // the SCIP overlay tries to bind them to definitions in unchanged files.
+  if (opts.scipIndexPath && inventory.length > 0 && parseTargets.length > 0) {
+    const { loadScipDocuments, parseSymbolName } = await import('../extraction/scip-adapter');
+    // Indexers can emit crate-relative paths. Include every path suffix here;
+    // the overlay decides whether a suffix uniquely identifies a file.
+    const paths = new Set<string>();
+    for (const file of parseTargets) {
+      const lower = file.toLowerCase();
+      paths.add(lower);
+      for (let i = lower.indexOf('/'); i >= 0; i = lower.indexOf('/', i + 1)) {
+        paths.add(lower.slice(i + 1));
+      }
+    }
+    const docs = loadScipDocuments(opts.scipIndexPath, (rel) =>
+      paths.has(rel.replace(/\\/g, '/').toLowerCase()));
+    for (const doc of docs) {
+      for (const occ of doc.occurrences) {
+        if ((occ.roles & 1) !== 0 || occ.line < 0) continue;
+        const parsed = parseSymbolName(occ.symbol);
+        if (parsed) referenced.add(parsed.name);
+      }
+    }
   }
 
   // ── Launch the name-driven reads. ──
