@@ -879,6 +879,21 @@ export class ReferenceResolver {
       return null;
     }
 
+    // Self::f() inside a Rattle method names a sibling on the same owner.
+    // Do not fall back to a namesake on another type or infer a specialization.
+    if (ref.language === 'rattle' && ref.referenceKind === 'calls' && ref.referenceName.startsWith('Self::')) {
+      const caller = this.queries.getNodeById(ref.fromNodeId);
+      if (caller?.kind !== 'method') return null;
+      const member = ref.referenceName.slice('Self::'.length);
+      const qualified = caller.qualifiedName.slice(0, -caller.name.length) + member;
+      const methods = this.context.getNodesByQualifiedName(qualified).filter(n =>
+        n.filePath === caller.filePath && n.kind === 'method' && n.name === member
+      );
+      return methods.length === 1
+        ? { original: ref, targetNodeId: methods[0]!.id, confidence: 0.9, resolvedBy: 'qualified-name' }
+        : null;
+    }
+
     // CFML component paths in inheritance (#1152): `extends="coldbox.system.web.
     // Controller"` names the supertype by its dot-separated path (or `extends=
     // "../base"` by relative file path) — the graph indexes the class under its
@@ -2436,6 +2451,8 @@ export class ReferenceResolver {
     if (!result) return result;
     const tgt = this.getLanguageFromNodeId(result.targetNodeId);
     if (!tgt || !ref.language) return result;
+    // Matching names alone cannot bridge Rattle and other languages.
+    if (tgt !== ref.language && (tgt === 'rattle' || ref.language === 'rattle')) return null;
     if ((ref.referenceKind === 'references' || ref.referenceKind === 'function_ref') && !sameLanguageFamily(tgt, ref.language)) return null;
     if (ref.referenceKind === 'imports' && crossesKnownFamily(tgt, ref.language)) return null;
     return result;

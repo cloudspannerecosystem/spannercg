@@ -46,6 +46,7 @@ const EXTENSION_RESOLUTION: Record<string, string[]> = {
   python: ['.py', '/__init__.py'],
   go: ['.go'],
   rust: ['.rs', '/mod.rs'],
+  rattle: ['.rt'],
   java: ['.java'],
   c: ['.h', '.c'],
   cpp: ['.h', '.hpp', '.hxx', '.cpp', '.cc', '.cxx'],
@@ -1478,7 +1479,7 @@ export function resolveViaImport(
   // `self::sub::Item` / `super::m::func` to a file, then find the leaf symbol in
   // it. Disambiguates common-name `pub use self::read::read` re-exports that
   // name-matching would land on the wrong same-named symbol.
-  if (ref.language === 'rust' && ref.referenceName.includes('::')) {
+  if ((ref.language === 'rust' || ref.language === 'rattle') && ref.referenceName.includes('::')) {
     const rustResult = resolveRustPathReference(ref, context);
     if (rustResult) return rustResult;
   }
@@ -1827,7 +1828,59 @@ function resolveRustPathReference(
   const leaf = segments[segments.length - 1]!;
   const modSegs = segments.slice(0, -1);
 
-  const file = resolveRustModuleFile(modSegs, ref.filePath, context);
+  // An inline Rattle module owns its items even if a file shares its
+  // name. Resolve the anchor first so a child cannot shadow a crate path.
+  const anchored = modSegs[0] === 'self' || modSegs[0] === 'crate';
+  const prefix = modSegs[anchored ? 1 : 0];
+  let inlineFile: string | null = null;
+  if (ref.language === 'rattle' && prefix) {
+    const modules = context.getNodesByQualifiedName(prefix).filter(
+      n => n.language === 'rattle' && n.kind === 'module' && n.decorators?.includes('inline')
+    );
+    if (modules.length) {
+      const owner = modSegs[0] === 'crate' ? resolveRustModuleFile(['crate'], ref, context) : ref.filePath;
+      if (modules.some(n => n.filePath === owner)) inlineFile = owner;
+    }
+  }
+  const file = inlineFile ?? resolveRustModuleFile(modSegs, ref, context);
+  if (ref.language === 'rattle') {
+    // Match the exact scope and namespace. An impl can share the type's name.
+    if (file) {
+      const name = inlineFile ? segments.slice(anchored ? 1 : 0).join('::') : leaf;
+      const items = context.getNodesInFile(file).filter(n => n.qualifiedName === name);
+      let matches: typeof items;
+      if (ref.referenceKind === 'implements' || ref.referenceKind === 'extends') {
+        matches = items.filter(n => n.kind === 'interface');
+      } else if (ref.referenceKind === 'instantiates') {
+        matches = items.filter(n => n.kind === 'struct');
+      } else if (ref.referenceKind === 'calls') {
+        // A braced struct may share its name with a function. Only look
+        // for a tuple or unit constructor when no function has that name.
+        matches = items.filter(n => n.kind === 'function');
+        // A const or static in the value namespace makes this an indirect call.
+        if (!matches.length && !items.some(n => n.kind === 'constant' || n.kind === 'variable')) {
+          matches = items.filter(n => n.kind === 'struct' && !n.decorators?.includes('braced'));
+        }
+      } else {
+        matches = items.filter(n => ['function', 'struct', 'enum', 'interface', 'type_alias', 'constant', 'variable', 'module'].includes(n.kind));
+      }
+      if (matches.length !== 1) return null;
+      return { original: ref, targetNodeId: matches[0]!.id, confidence: 0.9, resolvedBy: 'import' };
+    }
+    // For m::Type::f(), Type can be an imported type rather than a module.
+    // Require the full owner name and a single matching method in m.
+    if (ref.referenceKind === 'calls' && modSegs.length > 1) {
+      const ownerFile = resolveRustModuleFile(modSegs.slice(0, -1), ref, context);
+      if (!ownerFile) return null;
+      const qualified = segments.slice(-2).join('::');
+      const methods = context.getNodesInFile(ownerFile).filter(
+        n => n.kind === 'method' && n.qualifiedName === qualified
+      );
+      if (methods.length !== 1) return null;
+      return { original: ref, targetNodeId: methods[0]!.id, confidence: 0.9, resolvedBy: 'import' };
+    }
+  }
+
   if (!file || file === ref.filePath) return null;
 
   const target = context.getNodesInFile(file).find(
@@ -1849,14 +1902,14 @@ function resolveRustPathReference(
   return null;
 }
 
-/** The crate-root directory (holds `lib.rs`/`main.rs`), walking up from a file. */
-function rustCrateRootDir(fromFileAbs: string, context: ResolutionContext): string | null {
+/** The crate root holds lib or main with the language's standard extension. */
+function rustCrateRootDir(fromFileAbs: string, context: ResolutionContext, ext: '.rs' | '.rt'): string | null {
   const projectRoot = context.getProjectRoot();
   const toRel = (p: string) => path.relative(projectRoot, p).replace(/\\/g, '/');
   let dir = path.dirname(fromFileAbs);
   for (let i = 0; i < 64; i++) {
-    if (context.fileExists(toRel(path.join(dir, 'lib.rs'))) ||
-        context.fileExists(toRel(path.join(dir, 'main.rs')))) {
+    if (context.fileExists(toRel(path.join(dir, 'lib' + ext))) ||
+        context.fileExists(toRel(path.join(dir, 'main' + ext)))) {
       return dir;
     }
     const parent = path.dirname(dir);
@@ -1867,31 +1920,35 @@ function rustCrateRootDir(fromFileAbs: string, context: ResolutionContext): stri
 }
 
 /** Directory under which the current file's module declares its SUBMODULES. */
-function rustSelfModuleDir(fromFileAbs: string): string {
-  const base = path.basename(fromFileAbs);
-  const dir = path.dirname(fromFileAbs);
-  // mod.rs / lib.rs / main.rs own their directory; `foo.rs`'s submodules live in `foo/`.
-  if (base === 'mod.rs' || base === 'lib.rs' || base === 'main.rs') return dir;
-  return path.join(dir, base.replace(/\.rs$/, ''));
+function rustSelfModuleDir(fromFileAbs: string, ext: '.rs' | '.rt'): string {
+  const { dir, base, name } = path.parse(fromFileAbs);
+  if ((ext === '.rs' && base === 'mod.rs') || base === 'lib' + ext || base === 'main' + ext) return dir;
+  // A custom Rattle extension also declares children under its file stem.
+  // Preserve Rust's existing lookup for projects with custom mappings.
+  return path.join(dir, ext === '.rt' ? name : path.basename(fromFileAbs, ext));
 }
 
 /**
  * Resolve a Rust module path (segments WITHOUT the leaf symbol) to the file of
  * the last module segment — `crate::a::b` → `<crate>/a/b.rs` (or `.../b/mod.rs`).
- * Anchors on `crate` / `self` / `super`; a bare path is tried crate-relative.
+ * Anchors on `crate` / `self` / `super`. Bare paths start at the current module.
  */
 function resolveRustModuleFile(
   segments: string[],
-  fromFile: string,
+  ref: UnresolvedRef,
   context: ResolutionContext
 ): string | null {
   if (segments.length === 0) return null;
+  const fromFile = ref.filePath;
+  // A project can map a custom file extension to Rust or Rattle. Its
+  // imports still use the language's normal crate and module filenames.
+  const ext = ref.language === 'rattle' ? '.rt' : '.rs';
   const projectRoot = context.getProjectRoot();
   const fromAbs = path.join(projectRoot, fromFile);
   const toRel = (p: string) => path.relative(projectRoot, p).replace(/\\/g, '/');
 
-  // Walk a sequence of module segments down from `startDir`, mapping each to a
-  // `<seg>.rs` or `<seg>/mod.rs` file. Returns the leaf module's file, or null
+  // Walk module segments within the same language. Only Rust uses mod.rs.
+  // Returns the leaf module's file, or null
   // if `startDir` is null or any segment has no file on disk.
   const resolveUnder = (startDir: string | null, rest: string[]): string | null => {
     if (!startDir) return null;
@@ -1899,10 +1956,10 @@ function resolveRustModuleFile(
     let targetFile: string | null = null;
     for (const seg of rest) {
       if (seg === 'self' || seg === 'crate' || seg === 'super') continue;
-      const asFile = toRel(path.join(dir, seg + '.rs'));
+      const asFile = toRel(path.join(dir, seg + ext));
       const asMod = toRel(path.join(dir, seg, 'mod.rs'));
       if (context.fileExists(asFile)) targetFile = asFile;
-      else if (context.fileExists(asMod)) targetFile = asMod;
+      else if (ext === '.rs' && context.fileExists(asMod)) targetFile = asMod;
       else return null;
       dir = path.join(dir, seg);
     }
@@ -1911,27 +1968,35 @@ function resolveRustModuleFile(
 
   const first = segments[0]!;
   if (first === 'crate') {
-    return resolveUnder(rustCrateRootDir(fromAbs, context), segments.slice(1));
+    const root = rustCrateRootDir(fromAbs, context, ext);
+    if (root && ext === '.rt' && segments.length === 1) {
+      // A root file refers to itself. From a submodule require a unique root.
+      const files = ['lib.rt', 'main.rt'].map(name => toRel(path.join(root, name)))
+        .filter(file => context.fileExists(file));
+      if (files.includes(fromFile)) return fromFile;
+      return files.length === 1 ? files[0]! : null;
+    }
+    return resolveUnder(root, segments.slice(1));
   }
   if (first === 'self') {
-    return resolveUnder(rustSelfModuleDir(fromAbs), segments.slice(1));
+    if (ext === '.rt' && segments.length === 1) return fromFile;
+    return resolveUnder(rustSelfModuleDir(fromAbs, ext), segments.slice(1));
   }
   if (first === 'super') {
     let supers = 0;
     while (segments[supers] === 'super') supers++;
-    let dir: string | null = rustSelfModuleDir(fromAbs);
+    let dir: string | null = rustSelfModuleDir(fromAbs, ext);
     for (let s = 0; s < supers && dir; s++) dir = path.dirname(dir);
     return resolveUnder(dir, segments.slice(supers));
   }
   // Bare path. In expression position (`submodule::item()` — the router-assembly
   // and general cross-module-call pattern) the prefix is a SUBMODULE of the
   // current module, i.e. 2018 `self::`-relative — so try self-relative FIRST.
-  // Fall back to crate-relative for 2015-edition / crate-root items. External
-  // crate paths (`serde::de::Error`) miss both and fall through to name-matching.
-  return (
-    resolveUnder(rustSelfModuleDir(fromAbs), segments) ??
-    resolveUnder(rustCrateRootDir(fromAbs, context), segments)
-  );
+  // Rust 2015 also tries the crate root. Doing so for Rattle could bind
+  // a local inline module to a same-named file beside lib.rt.
+  const local = resolveUnder(rustSelfModuleDir(fromAbs, ext), segments);
+  if (local || ext === '.rt') return local;
+  return resolveUnder(rustCrateRootDir(fromAbs, context, ext), segments);
 }
 
 /**
