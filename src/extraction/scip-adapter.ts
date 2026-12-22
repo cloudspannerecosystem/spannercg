@@ -375,6 +375,25 @@ export function loadScipDocuments(
   return docs;
 }
 
+/**
+ * Every document of the corpus by relative_path, hashed but not decoded. The
+ * same document wins as in loadScipDocuments (the later input), and docHash is
+ * the same value, so a caller can tell which files' documents changed for the
+ * price of hashing. Decode a `slice` with decodeScipDocSlice.
+ */
+export function hashScipDocuments(scipPath: string | string[]): Map<string, { docHash: string; slice: Buffer }> {
+  const slices = new Map<string, Buffer>();
+  for (const f of collectScipFiles(scipPath)) {
+    const buf = fs.readFileSync(f);
+    for (const b of indexScipBoundaries(f, buf)) slices.set(b.relPath, buf.subarray(b.offset, b.offset + b.length));
+  }
+  const out = new Map<string, { docHash: string; slice: Buffer }>();
+  for (const [relPath, slice] of slices) {
+    out.set(relPath, { docHash: createHash('sha256').update(slice).digest('hex'), slice });
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // SCIP symbol descriptors → names
 // ---------------------------------------------------------------------------
@@ -501,6 +520,58 @@ export function createFileNodes(
     cached = nodes.length > 0 ? nodes : null;
     nodesByFile.set(relPath, cached);
     return cached;
+  };
+}
+
+/**
+ * The coverage rule for a document whose path is not a project path: the one
+ * file whose path ends with it, else none.
+ *
+ * In-memory suffix index for coverage MISSES: the SQL fallback
+ * (path LIKE '%/' || ?) FULL-SCANS the files table once per uncovered
+ * document — measured 533s at 193K files with ~4.5K uncovered docs, and
+ * the entirety of the "flat ~272s decode window" at 84K files. Built in
+ * one pass (~20MB at mega scale). Underscores are matched LITERALLY here:
+ * the first version diverted any `_`-bearing path to SQL to preserve
+ * LIKE's `_`-as-wildcard semantics, but real relative paths carry literal
+ * underscores by the thousand (IntelliJ: 4,696 of 13,934 misses, e.g.
+ * generated `_AgslLexer.java` — × 40ms/LIKE-scan = the entire remaining
+ * 192s coverage segment). LIKE's wildcard reading was itself wrong for
+ * paths: it could bind a doc to a near-miss file or manufacture false
+ * ambiguity. Only `%` (never a real path character) still falls back.
+ */
+export function createSuffixIndex(
+  listPaths: () => string[],
+  findBySql: (relPath: string) => string | null | undefined
+): (relPath: string) => string | null | undefined {
+  let byBase: Map<string, string[]> | null = null;
+  return (relPath: string): string | null | undefined => {
+    const norm = relPath.replace(/\\/g, '/');
+    if (norm.includes('%')) return findBySql(norm);
+    if (!byBase) {
+      byBase = new Map();
+      for (const p of listPaths()) {
+        const base = p.slice(p.lastIndexOf('/') + 1).toLowerCase();
+        let list = byBase.get(base);
+        if (!list) byBase.set(base, (list = []));
+        list.push(p);
+      }
+    }
+    const base = norm.slice(norm.lastIndexOf('/') + 1).toLowerCase();
+    const bucket = byBase.get(base);
+    if (!bucket) return null;
+    const lower = norm.toLowerCase();
+    const matches = bucket.filter((p) => {
+      const pl = p.toLowerCase();
+      return pl === lower || pl.endsWith('/' + lower);
+    });
+    if (matches.length === 1) return matches[0];
+    // >=2 matches: SQL LIKE is ASCII-case-insensitive too, so its match
+    // count is also >=2 and its unique-rule answers null — no SQL round
+    // trip needed. (The prior "defer ambiguity to SQL" branch full-scanned
+    // per common-basename miss: 184s of tier-5's overlay at IJ, where
+    // uncovered test fixtures share names like Main.java by the hundred.)
+    return null;
   };
 }
 
@@ -660,6 +731,28 @@ export function bindScipDoc(doc: ScipDocument, ctx: ScipBindCtx): ScipDocBindRes
 }
 
 /**
+ * The names of the nodes bindScipDoc looks up as edge TARGETS for `doc`. A
+ * stateless sync pulls these before the overlay runs: a target that is not in
+ * its scratch database cannot be bound.
+ */
+export function scipTargetNames(doc: ScipDocument): Set<string> {
+  const names = new Set<string>();
+  const add = (symbol: string | null): void => {
+    const parsed = symbol ? parseSymbolName(symbol) : null;
+    if (!parsed) return;
+    if (parsed.shape === 'method' && parsed.name === '<init>') add(ownerTypeSymbol(symbol!));
+    else names.add(parsed.name);
+  };
+  for (const occ of doc.occurrences) {
+    if ((occ.roles & 1) === 0 && occ.line >= 0) add(occ.symbol);
+  }
+  for (const sym of doc.symbols) {
+    for (const rel of sym.relationships) if (rel.isImplementation) add(rel.symbol);
+  }
+  return names;
+}
+
+/**
  * Apply a SCIP index as an edge overlay. MUST run after extraction and
  * BEFORE the resolution phase: covered files' unresolved refs are consumed
  * here, which is exactly what makes SCIP their sole cross-file resolver.
@@ -667,51 +760,12 @@ export function bindScipDoc(doc: ScipDocument, ctx: ScipBindCtx): ScipDocBindRes
 export async function applyScipOverlay(queries: QueryBuilder, scipPath: string | string[], _projectRoot?: string, onDoc?: (current: number, total: number) => void): Promise<ScipOverlayStats> {
   // Per-file node cache — shared factory (createFileNodes): the SAME lookup
   // (and cache) backs the load-time keep predicate and the apply below.
-  // In-memory suffix index for coverage MISSES: the SQL fallback
-  // (path LIKE '%/' || ?) FULL-SCANS the files table once per uncovered
-  // document — measured 533s at 193K files with ~4.5K uncovered docs, and
-  // the entirety of the "flat ~272s decode window" at 84K files. Built in
-  // one pass (~20MB at mega scale). Underscores are matched LITERALLY here:
-  // the first version diverted any `_`-bearing path to SQL to preserve
-  // LIKE's `_`-as-wildcard semantics, but real relative paths carry literal
-  // underscores by the thousand (IntelliJ: 4,696 of 13,934 misses, e.g.
-  // generated `_AgslLexer.java` — × 40ms/LIKE-scan = the entire remaining
-  // 192s coverage segment). LIKE's wildcard reading was itself wrong for
-  // paths: it could bind a doc to a near-miss file or manufacture false
-  // ambiguity. Only `%` (never a real path character) still falls back.
-  const suffixIndex = (() => {
-    let byBase: Map<string, string[]> | null = null;
-    return (relPath: string): string | null | undefined => {
-      const norm = relPath.replace(/\\/g, '/');
-      if (norm.includes('%')) return queries.findFileBySuffix?.(norm);
-      if (!byBase) {
-        byBase = new Map();
-        const rows = (queries as unknown as { db: { prepare(sql: string): { all(): unknown[] } } }).db
-          .prepare('SELECT path FROM files').all() as Array<{ path: string }>;
-        for (const r of rows) {
-          const base = r.path.slice(r.path.lastIndexOf('/') + 1).toLowerCase();
-          let list = byBase.get(base);
-          if (!list) byBase.set(base, (list = []));
-          list.push(r.path);
-        }
-      }
-      const base = norm.slice(norm.lastIndexOf('/') + 1).toLowerCase();
-      const bucket = byBase.get(base);
-      if (!bucket) return null;
-      const lower = norm.toLowerCase();
-      const matches = bucket.filter((p) => {
-        const pl = p.toLowerCase();
-        return pl === lower || pl.endsWith('/' + lower);
-      });
-      if (matches.length === 1) return matches[0];
-      // >=2 matches: SQL LIKE is ASCII-case-insensitive too, so its match
-      // count is also >=2 and its unique-rule answers null — no SQL round
-      // trip needed. (The prior "defer ambiguity to SQL" branch full-scanned
-      // per common-basename miss: 184s of tier-5's overlay at IJ, where
-      // uncovered test fixtures share names like Main.java by the hundred.)
-      return null;
-    };
-  })();
+  // In-memory suffix lookup for coverage MISSES (see createSuffixIndex).
+  const suffixIndex = createSuffixIndex(
+    () => ((queries as unknown as { db: { prepare(sql: string): { all(): unknown[] } } }).db
+      .prepare('SELECT path FROM files').all() as Array<{ path: string }>).map((r) => r.path),
+    (p) => queries.findFileBySuffix?.(p)
+  );
   const fileNodes = createFileNodes(
     (p) => queries.getNodesByFile(p),
     suffixIndex

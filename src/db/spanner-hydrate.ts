@@ -23,7 +23,19 @@
  *      now define;
  *   5. bridge-family rows (implementers of changed-file supertypes, their
  *      method sets) + the scip-verified override edges SOURCED from the
- *      pulled nodes, for the sync-scoped bridge re-synthesis.
+ *      pulled nodes, for the sync-scoped bridge re-synthesis;
+ *   6. ALL rows of the unchanged files the push will replace anyway, because
+ *      the supplied SCIP artifact holds a new document for them.
+ *
+ * The invariant behind 6: the push REPLACES a file's remote rows with the
+ * scratch's copy, so it must never replace a file the scratch holds only part
+ * of. A file is replaced when its push fingerprint (content ∥ extractor version
+ * ∥ SCIP document) moves or when the sync re-binds one of its edges:
+ *   - new content, or rows from another extractor version → the sync
+ *     re-extracts the file, so its rows are complete by construction;
+ *   - only a new SCIP document → pulled whole here (6), before the overlay
+ *     runs: it attributes a reference to the innermost node it can see;
+ *   - re-bound → known only after the sync: hydrateDirtyFilesForPush.
  *
  * Everything is a handful of batched reads scoped to the changed set — never
  * the whole graph (pulling everything would cost as much as re-indexing). The
@@ -62,12 +74,18 @@ import * as path from 'path';
 import { createHash } from 'crypto';
 import type { QueryBuilder } from './queries';
 import type { SpannerStore } from './spanner-store';
+import { extractorVersion } from './spanner-push';
 import type { Node, Edge, UnresolvedReference } from '../types';
 
 export interface HydrateResult {
   inventory: number;
+  /** Files the sync re-extracts: new content, or rows from another extractor version. */
   changed: string[];
   removed: string[];
+  /** Unchanged files with a new SCIP document, pulled whole. */
+  rescipped: string[];
+  /** Names whose failed retry rows were pulled, from every file. */
+  retryNames: string[];
   pulledNodes: number;
   pulledEdges: number;
   pulledRefs: number;
@@ -122,10 +140,67 @@ interface ReadTiming {
   procMs: number;    // summed client-side processing (convert + scratch write)
 }
 
+type FailedRefRow = Parameters<QueryBuilder['insertFailedRefRow']>[0];
+
+/**
+ * Pull every remote row the push deletes when it replaces `files`: their nodes,
+ * the edges they own, the edges other files own INTO them, and their retry
+ * rows. `replaced` are the files the sync re-derives; their remote rows are
+ * obsolete and never enter the scratch from here.
+ */
+async function pullWholeFiles(opts: {
+  queries: QueryBuilder;
+  store: SpannerStore;
+  files: readonly string[];
+  replaced: ReadonlySet<string>;
+  chunkSize: number;
+  read: <R>(name: string, keys: readonly string[], fn: (keys: string[]) => Promise<R[]>) => Promise<R[]>;
+  insertNodes: (nodes: Node[]) => void;
+  keepOwnEdge: (edge: Edge) => boolean;
+  keepRef: (ref: FailedRefRow) => boolean;
+}): Promise<{ edges: number; refs: number }> {
+  const { queries, store, files, replaced, read } = opts;
+  const own = new Set(files);
+  let edgeCount = 0;
+  let refCount = 0;
+  // One chunk of files at a time: an artifact refresh can cover a whole repo,
+  // and the edge rows of a chunk are buffered.
+  for (const part of chunk(files, opts.chunkSize)) {
+    const [nodes, ownEdges, incoming, refs] = await Promise.all([
+      read('fileNodes', part, (c) => store.getNodesByFilePaths(c)),
+      read('fileEdges', part, (c) => store.getEdgesBySourceFiles(c)),
+      read('fileIncoming', part, (c) => store.getIncomingEdgesForFiles(c)),
+      read('fileRefs', part, (c) => store.getFailedRefsByFilePaths(c)),
+    ]);
+    opts.insertNodes(nodes);
+    const edges: Edge[] = ownEdges.filter(opts.keepOwnEdge);
+    for (const { targetName: _n, targetKind: _k, sourceFilePath, ...edge } of incoming) {
+      if (!own.has(sourceFilePath) && !replaced.has(sourceFilePath)) edges.push(edge);
+    }
+    // The scratch drops an edge whose endpoint it does not hold.
+    const endpoints = [...new Set(edges.flatMap((e) => [e.source, e.target]))];
+    const held = queries.getNodesByIds(endpoints);
+    const missing = endpoints.filter((id) => !held.has(id));
+    const far = await read('fileEndpoints', missing, async (c) => [...(await store.getNodesByIds(c)).values()]);
+    opts.insertNodes(far.filter((n) => !replaced.has(n.filePath)));
+    queries.insertEdges(edges);
+    edgeCount += edges.length;
+    for (const row of refs as unknown as FailedRefRow[]) {
+      if (!opts.keepRef(row)) continue;
+      try {
+        queries.insertFailedRefRow(row);
+        refCount++;
+      } catch { /* shape drift — retry is best-effort */ }
+    }
+  }
+  return { edges: edgeCount, refs: refCount };
+}
+
 export async function hydrateScratchFromRemote(opts: {
   queries: QueryBuilder;
   store: SpannerStore;
   projectRoot: string;
+  scipIndexPath?: string | string[];
 }): Promise<HydrateResult> {
   const { queries, store, projectRoot } = opts;
 
@@ -253,6 +328,13 @@ export async function hydrateScratchFromRemote(opts: {
     }
     const hash = createHash('sha256').update(bytes).digest('hex');
     if (hash !== f.contentHash) changed.push(f.path);
+    else if ((f.extractorVersion ?? '') !== extractorVersion()) {
+      // The push stamps the running version on every row it writes, so it would
+      // replace this file. Blank the scratch's record so that the sync
+      // re-extracts it, as a full index would.
+      queries.upsertFile({ ...f, contentHash: '', modifiedAt: 0 });
+      changed.push(f.path);
+    }
   }
   const affected = [...changed, ...removed];
   const affectedSet = new Set(affected);
@@ -317,6 +399,32 @@ export async function hydrateScratchFromRemote(opts: {
     } catch { /* unparseable file — sync will surface it */ }
   }
 
+  // ── The SCIP artifact, matched to files by the overlay's own path rule. ──
+  // Unchanged files whose document is new will be re-pushed: see 6 above. The
+  // names their documents (and the re-extracted files') refer to join the
+  // candidates, so that the overlay finds its targets in the scratch.
+  const rescipped: string[] = [];
+  if (opts.scipIndexPath && inventory.length > 0) {
+    const { createSuffixIndex, decodeScipDocSlice, hashScipDocuments, scipTargetNames } =
+      await import('../extraction/scip-adapter');
+    const onDiskSet = new Set(onDisk);
+    const bySuffix = createSuffixIndex(() => onDisk, (p) => queries.findFileBySuffix(p));
+    const docByFile = new Map<string, { docHash: string; slice: Buffer }>();
+    for (const [relPath, doc] of [...hashScipDocuments(opts.scipIndexPath)].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      const file = onDiskSet.has(relPath) ? relPath : bySuffix(relPath);
+      if (file) docByFile.set(file, doc);
+    }
+    for (const f of inventory) {
+      const doc = docByFile.get(f.path);
+      if (doc && !affectedSet.has(f.path) && doc.docHash !== f.scipDocHash) rescipped.push(f.path);
+    }
+    for (const file of [...rescipped, ...parseTargets]) {
+      const doc = docByFile.get(file);
+      if (doc) for (const name of scipTargetNames(decodeScipDocSlice(doc.slice))) referenced.add(name);
+    }
+  }
+  const rescippedSet = new Set(rescipped);
+
   // ── Launch the name-driven reads. ──
   // Candidates: the mega-scale volume read — STREAMED.
   const pCandidates = referenced.size > 0
@@ -328,7 +436,9 @@ export async function hydrateScratchFromRemote(opts: {
   // scheduling.
   const pRetry = defined.size > 0
     ? armed(fan('failedRefs', [...defined], (c) => store.getFailedRefsByTails(c))
-        .then((rows) => rows.sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))))
+        .then((rows) => rows
+          .filter((r) => !rescippedSet.has(r.file_path as string)) // pulled whole below
+          .sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0))))
     : null;
   const pFromNodes = pRetry
     ? armed(pRetry.then((rows) =>
@@ -384,6 +494,24 @@ export async function hydrateScratchFromRemote(opts: {
     }
   }
 
+  // ── The files with a new SCIP document, whole. Their scip edges stay behind:
+  // the overlay derives them afresh from the new document. ──
+  const rescippedIds = new Set<string>();
+  if (rescipped.length > 0) {
+    const pulled = await pullWholeFiles({
+      queries, store, files: rescipped, replaced: affectedSet, chunkSize: CHUNK, read: fan,
+      insertNodes: (nodes) => {
+        for (const n of nodes) if (rescippedSet.has(n.filePath)) rescippedIds.add(n.id);
+        insertNodesOnce(nodes);
+      },
+      keepOwnEdge: (e) => e.provenance !== 'scip',
+      keepRef: () => true,
+    });
+    pulledEdges += pulled.edges;
+    pulledRefs += pulled.refs;
+  }
+  const isCurrent = (e: Edge): boolean => e.provenance !== 'scip' || !rescippedIds.has(e.source);
+
   if (pFamEdges) {
     const famEdges = await pFamEdges;
     if (pImplNodes) await pImplNodes;
@@ -393,7 +521,7 @@ export async function hydrateScratchFromRemote(opts: {
     const famMethodEdges = famParts.flatMap((p) => p.edges);
     // Endpoints: implementers (implNodes, settled) + supertypes (changed
     // files → oldNodes, settled) + the method nodes inserted just above.
-    queries.insertEdges([...famEdges, ...famMethodEdges]);
+    queries.insertEdges([...famEdges, ...famMethodEdges].filter(isCurrent));
     pulledEdges += famEdges.length + famMethodEdges.length;
   }
 
@@ -405,7 +533,7 @@ export async function hydrateScratchFromRemote(opts: {
   // point the scratch's nodes are exactly `insertedIds`, and every possible
   // endpoint is present, so write-on-arrival is safe here too.
   const edgeSink = (edges: Edge[]): void => {
-    queries.insertEdges(edges);
+    queries.insertEdges(edges.filter(isCurrent));
     pulledEdges += edges.length;
   };
   await streamFan('overrides', [...insertedIds],
@@ -428,7 +556,10 @@ export async function hydrateScratchFromRemote(opts: {
     );
   }
 
-  return { inventory: inventory.length, changed, removed, pulledNodes, pulledEdges, pulledRefs, hydrateMs };
+  return {
+    inventory: inventory.length, changed, removed, rescipped, retryNames: [...defined],
+    pulledNodes, pulledEdges, pulledRefs, hydrateMs,
+  };
 }
 
 
@@ -437,46 +568,49 @@ export async function hydrateScratchFromRemote(opts: {
  * finding): sync's re-binding marks UNCHANGED files dirty, and the push
  * replaces a dirty file's remote rows with its local bundle — but a hydrated
  * scratch only holds the subset of that file's rows the sync needed, so the
- * replace would clobber the rest. Pull the dirty files' full node + sourced-
- * edge rows from the remote first, EXCLUDING the exact edge identities the
- * re-binding deleted (pulling those back would resurrect the stale winners).
+ * replace would clobber the rest. Pull the dirty files whole from the remote
+ * first (see pullWholeFiles), EXCLUDING the exact edge identities the
+ * re-binding deleted (pulling those back would resurrect the stale winners) and
+ * the retry rows the hydrate already pulled (the sync may have resolved them).
  *
- * The two reads are independent and chunkable (single positive IN), so they run
+ * The reads are independent and chunkable (single positive IN), so they run
  * concurrently under the same shared budget.
  */
 export async function hydrateDirtyFilesForPush(opts: {
   queries: QueryBuilder;
   store: SpannerStore;
+  hydrated: Pick<HydrateResult, 'changed' | 'removed' | 'rescipped' | 'retryNames'>;
 }): Promise<number> {
-  const { queries, store } = opts;
+  const { queries, store, hydrated } = opts;
   let files: string[] = [];
   let deleted: Array<{ source: string; target: string; kind: string; line: number | null; col: number | null }> = [];
   try {
     files = JSON.parse(queries.getMetadata('push_dirty_files') ?? '[]') as string[];
     deleted = JSON.parse(queries.getMetadata('push_dirty_deleted') ?? '[]') as typeof deleted;
   } catch { /* nothing recorded */ }
+  const replaced = new Set([...hydrated.changed, ...hydrated.removed]);
+  const whole = new Set(hydrated.rescipped);
+  files = files.filter((f) => !replaced.has(f) && !whole.has(f));
   if (files.length === 0) return 0;
 
   const CONCURRENCY = envInt('SPANNERCG_HYDRATE_READ_CONCURRENCY', 8, 1, 64);
   const CHUNK = envInt('SPANNERCG_HYDRATE_CHUNK', 2000, 1, 100_000);
   const sem = new Semaphore(CONCURRENCY);
-  const fanFlat = async <R>(keys: readonly string[], fn: (c: string[]) => Promise<R[]>): Promise<R[]> => {
-    const parts = await Promise.all(chunk(keys, CHUNK).map((c) => sem.run(() => fn(c))));
-    return parts.flat();
-  };
-
-  const [nodes, edgesRaw] = await Promise.all([
-    fanFlat(files, (c) => store.getNodesByFilePaths(c)),
-    fanFlat(files, (c) => store.getEdgesBySourceFiles(c)),
-  ]);
-
-  const fresh = nodes.filter((n) => !queries.getNodeById(n.id));
-  if (fresh.length > 0) queries.insertNodes(fresh);
   const stale = new Set(deleted.map((d) => `${d.source}|${d.target}|${d.kind}|${d.line ?? ''}|${d.col ?? ''}`));
-  const edges = edgesRaw.filter(
-    (e) => !stale.has(`${e.source}|${e.target}|${e.kind}|${e.line ?? ''}|${e.column ?? ''}`)
-  );
-  queries.insertEdges(edges); // identity OR IGNORE: locally re-created rows win
+  const retried = new Set(hydrated.retryNames);
+  await pullWholeFiles({
+    queries, store, files, replaced, chunkSize: CHUNK,
+    read: async (_name, keys, fn) =>
+      (await Promise.all(chunk(keys, CHUNK).map((c) => sem.run(() => fn(c))))).flat(),
+    insertNodes: (nodes) => {
+      const held = queries.getNodesByIds(nodes.map((n) => n.id));
+      const fresh = nodes.filter((n) => !held.has(n.id));
+      if (fresh.length > 0) queries.insertNodes(fresh);
+    },
+    // Edge inserts are identity OR IGNORE: locally re-created rows win.
+    keepOwnEdge: (e) => !stale.has(`${e.source}|${e.target}|${e.kind}|${e.line ?? ''}|${e.column ?? ''}`),
+    keepRef: (r) => !retried.has(r.name_tail),
+  });
   return files.length;
 }
 

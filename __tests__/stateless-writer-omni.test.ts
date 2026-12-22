@@ -322,4 +322,151 @@ describeOmni('level 2: stateless incremental sync (integration)', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 180_000);
+
+  /** Index `files` and push, apply `edit`, run a stateless sync, and return the
+   *  remote graph next to a from-scratch index of the same final tree. */
+  async function syncAgainstFullIndex(o: {
+    db: string;
+    files: Record<string, string>;
+    edit: Record<string, string>;
+    scip?: { before: Buffer; after: Buffer };
+    env?: Record<string, string>;
+    beforeSync?: (store: SpannerStore) => Promise<void>;
+  }) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-l2whole-it-'));
+    const dbName = `cg-it-${o.db}-${process.pid % 10000}`;
+    const scipPath = path.join(dir, 'index.scip');
+    const write = (files: Record<string, string>, scip?: Buffer) => {
+      for (const [rel, text] of Object.entries(files)) {
+        fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+        fs.writeFileSync(path.join(dir, rel), text);
+      }
+      if (scip) fs.writeFileSync(scipPath, scip);
+    };
+    const scipOpts = o.scip ? { scipIndexPath: scipPath } : {};
+    const rawOf = (cg: CodeGraph) => (cg as unknown as { queries: { db: { prepare(sql: string): { all(): unknown[] } } } }).queries.db;
+    const retryKey = (r: Record<string, unknown>) => `${r.file_path}:${r.line} ${r.reference_kind} ${r.reference_name}`;
+    let store: SpannerStore | null = null;
+    try {
+      write(o.files, o.scip?.before);
+      const seed = await CodeGraph.init(dir, { index: false });
+      await seed.indexAll(scipOpts);
+      const q0 = (seed as unknown as { queries: QueryBuilder }).queries;
+      const raw0 = (q0 as unknown as { db: Parameters<typeof pushGraphToSpanner>[0]['raw'] }).db;
+      store = await SpannerStore.create(omniGraphConfig(dbName));
+      await pushGraphToSpanner({ raw: raw0, queries: q0, store, projectRoot: dir, full: true });
+      seed.destroy();
+      fs.rmSync(path.join(dir, '.spannercg'), { recursive: true, force: true });
+      await o.beforeSync?.(store);
+
+      write(o.edit, o.scip?.after);
+      const cli = path.join(__dirname, '..', 'dist', 'bin', 'codegraph.js');
+      execFileSync(process.execPath, [cli, 'sync', dir, '--no-local-state', '--quiet', ...(o.scip ? ['--scip', scipPath] : [])], {
+        env: childEnv({
+          SPANNERCG_SPANNER_BACKEND: 'omni',
+          SPANNERCG_SPANNER_DATABASE: dbName,
+          SPANNERCG_SPANNER_ENDPOINT: OMNI_ENDPOINT,
+          ...o.env,
+        }),
+        stdio: 'pipe',
+        timeout: 90_000,
+      });
+
+      const ref = await CodeGraph.init(dir, { index: false });
+      await ref.indexAll(scipOpts);
+      const rows = (sql: string) => rawOf(ref).prepare(sql).all() as Array<Record<string, unknown>>;
+      const fresh = {
+        nodes: rows('SELECT kind, name, file_path, start_line, end_line FROM nodes ORDER BY file_path, start_line, kind, name').map((r) => JSON.stringify(r)),
+        edges: rows("SELECT s.file_path || ':' || s.name AS src, t.file_path || ':' || t.name AS tgt, e.kind AS kind, e.line AS line, COALESCE(e.provenance,'') AS prov FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target ORDER BY src, tgt, kind, line").map((r) => JSON.stringify(r)),
+        retry: rows("SELECT * FROM unresolved_refs WHERE status = 'failed'").map(retryKey).sort(),
+      };
+      ref.destroy();
+      const remote = {
+        ...(await store.dumpGraphForVerification()),
+        retry: (await store.getFailedRefsByFilePaths((await store.getAllFiles()).map((f) => f.path))).map(retryKey).sort(),
+      };
+      return { remote, fresh };
+    } finally {
+      await store?.dropDatabase().catch(() => undefined);
+      await store?.close().catch(() => undefined);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Only a.ts changes, but a dependency was updated too. SCIP symbols carry the
+  // package version, so b.ts, which uses it, gets a new document and is pushed
+  // again. The sync itself needs only `hello` from b.ts (a caller of a.ts).
+  it.each([
+    ['only its document hash changed', { db: 'lvlscipa' }],
+    ['its document gained a reference', { db: 'lvlscipb', gains: true }],
+    ['its document lost a reference', { db: 'lvlscipc', loses: true }],
+    ['every key is its own chunk', { db: 'lvlscipd', gains: true, env: { SPANNERCG_HYDRATE_CHUNK: '1' } }],
+  ] as Array<[string, { db: string; gains?: boolean; loses?: boolean; env?: Record<string, string> }]>)(
+    'keeps an unchanged file whole when its SCIP document is new: %s (golden oracle)', async (_name, v) => {
+      const symbol = (file: string, name: string) => `scip-x npm t 1 \`${file}\`/${name}`;
+      const greet = symbol('a.ts', 'greet().');
+      const spare = symbol('b.ts', 'spare().');
+      const far = symbol('c.ts', 'far().');
+      const LIMIT = symbol('c.ts', 'LIMIT.');
+      const scip = (o: { greetLine: number; dep: string; far: boolean; limit: boolean }) => Buffer.from([
+        ...doc('a.ts', [occ(o.greetLine, greet, 1)]),
+        ...doc('b.ts', [
+          occ(2, symbol('b.ts', 'hello().'), 1), occ(3, greet),
+          occ(5, spare, 1), occ(6, `scip-x npm dep ${o.dep} lib/one.`),
+          ...(o.far ? [occ(7, far)] : []), ...(o.limit ? [occ(7, LIMIT)] : []),
+        ]),
+        ...doc('c.ts', [occ(0, far, 1), occ(3, LIMIT, 1)]),
+        ...doc('d.ts', [occ(1, symbol('d.ts', 'top().'), 1), occ(2, spare)]),
+      ]);
+      const { remote, fresh } = await syncAgainstFullIndex({
+        db: v.db,
+        env: v.env,
+        files: {
+          'a.ts': A_TS,
+          'b.ts': "import { greet } from './a';\nimport { far, LIMIT } from './c';\nexport function hello(): string {\n  return greet();\n}\nexport function spare(): number {\n  const n = one;\n  return far() + n + LIMIT;\n}\n",
+          'c.ts': 'export function far(): number {\n  return 2;\n}\nexport const LIMIT = 3;\n',
+          'd.ts': "import { spare } from './b';\nexport function top(): number {\n  return spare();\n}\n",
+        },
+        edit: { 'a.ts': '// v2\n' + A_TS },
+        scip: {
+          before: scip({ greetLine: 0, dep: '1.0.0', far: true, limit: false }),
+          after: scip({ greetLine: 1, dep: '1.0.1', far: !v.loses, limit: v.gains === true }),
+        },
+      });
+      expect(remote).toEqual(fresh);
+    }, 180_000);
+
+  it('keeps a re-bound file whole: its edges to and from untouched files, and its retry rows (golden oracle)', async () => {
+    const { remote, fresh } = await syncAgainstFullIndex({
+      db: 'lvlrebind',
+      files: {
+        'x/mid.py': 'def uses():\n    return pick()\n\ndef other():\n    missing()\n    return distant()\n',
+        'x/zed.py': 'def unrelated():\n    return 1\n',
+        'w/far.py': 'def distant():\n    return 1\n',
+        'w/top.py': 'def top():\n    return other()\n',
+        'y/one.py': 'def pick():\n    return 1\n',
+      },
+      // A nearer `pick` appears, so the sync re-binds the call in x/mid.py.
+      edit: { 'y/one.py': '# v2\ndef pick():\n    return 1\n', 'x/zed.py': 'def pick():\n    return 1\n' },
+    });
+    expect(fresh.edges.some((e) => e.includes('x/mid.py:uses') && e.includes('x/zed.py:pick'))).toBe(true);
+    expect(fresh.retry).toContain('x/mid.py:5 calls missing');
+    expect(remote).toEqual(fresh);
+  }, 180_000);
+
+  it('re-extracts every file whose rows came from another extractor version (golden oracle)', async () => {
+    const { remote, fresh } = await syncAgainstFullIndex({
+      db: 'lvlver',
+      files: { 'a.ts': A_TS, 'b.ts': B_TS, 'c.ts': 'export function far(): number {\n  return 2;\n}\n' },
+      edit: { 'a.ts': '// v2\n' + A_TS },
+      beforeSync: async (store) => {
+        const db = (store as unknown as { db: { runTransactionAsync(f: (t: { runUpdate(sql: string): Promise<unknown>; commit(): Promise<unknown> }) => Promise<void>): Promise<void> } }).db;
+        await db.runTransactionAsync(async (tx) => {
+          await tx.runUpdate("UPDATE files SET extractor_version = '0.0.1' WHERE true");
+          await tx.commit();
+        });
+      },
+    });
+    expect(remote).toEqual(fresh);
+  }, 180_000);
 });
