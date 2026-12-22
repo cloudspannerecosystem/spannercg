@@ -24,7 +24,14 @@ import type { Language, ExtractionResult } from '../src/types';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-interface ParseMsg { type: 'parse'; id: number; filePath: string; content: string; language: Language }
+interface ParseMsg {
+  type: 'parse';
+  id: number;
+  filePath: string;
+  content: string;
+  language: Language;
+  grammarBuffers?: Record<string, Uint8Array>;
+}
 type Action = { result: ExtractionResult } | { crash: true } | { hang: true } | { wait: Promise<ExtractionResult> };
 
 /**
@@ -103,6 +110,13 @@ describe('resolveParseTimeoutMs', () => {
 });
 
 describe('resolveParsePoolSize', () => {
+  it('avoids idle workers on RTL-only runs while respecting a smaller override', () => {
+    expect(resolveParsePoolSize(undefined, 12, true)).toBe(2);
+    expect(resolveParsePoolSize('8', 12, true)).toBe(2);
+    expect(resolveParsePoolSize('1', 12, true)).toBe(1);
+    expect(resolveParsePoolSize('8', 12, false)).toBe(8);
+  });
+
   it('treats explicit 0 and 1 as a single worker (the rollback path)', () => {
     expect(resolveParsePoolSize('0', 8)).toBe(1);
     expect(resolveParsePoolSize('1', 8)).toBe(1);
@@ -127,6 +141,98 @@ describe('ParseWorkerPool', () => {
     const res = await pool.requestParse(task('a.ts'));
     expect(res.durationMs).toBe(42);
     await pool.destroy();
+  });
+
+  it('keeps the RTL grammar on two workers while unrelated parses can pass a waiting RTL job', async () => {
+    let release!: (r: ExtractionResult) => void;
+    const gate = new Promise<ExtractionResult>(resolve => { release = resolve; });
+    const rtlWorkers = new Set<FakeWorker>();
+    const pool = new ParseWorkerPool({
+      languages: ['typescript'],
+      size: 4,
+      createWorker: () => {
+        const worker: FakeWorker = new FakeWorker(m => {
+          if (m.language !== 'verilog') return { result: result(1) };
+          rtlWorkers.add(worker);
+          return { wait: gate };
+        });
+        return worker;
+      },
+    });
+    pool.prewarm();
+    const rtl = [0, 1, 2].map(i => pool.requestParse({ ...task(`unit${i}.sv`), language: 'verilog' }));
+    try {
+      expect((await pool.requestParse(task('other.ts'))).durationMs).toBe(1);
+      expect(rtlWorkers.size).toBe(2);
+    } finally {
+      release(result());
+      await Promise.all(rtl);
+      await pool.destroy();
+    }
+    expect(rtlWorkers.size).toBe(2);
+  });
+
+  it('reuses the warm RTL worker and leaves it available when a plain worker is idle', async () => {
+    let workers = 0;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const pool = new ParseWorkerPool({
+      languages: ['typescript'],
+      size: 2,
+      createWorker: () => {
+        const id = ++workers;
+        return new FakeWorker(m => m.filePath === 'first.ts'
+          ? { wait: gate.then(() => result(id)) }
+          : { result: result(id) });
+      },
+    });
+    const rtl = { ...task('unit.sv'), language: 'verilog' as const };
+    try {
+      // Complete RTL first, then TypeScript, so LIFO would choose a cold
+      // worker for the second RTL file and a warm one for the final TS file.
+      const first = pool.requestParse(rtl);
+      const other = pool.requestParse(task('first.ts'));
+      const warm = (await first).durationMs;
+      release();
+      const plain = (await other).durationMs;
+      expect(plain).not.toBe(warm);
+      expect((await pool.requestParse(rtl)).durationMs).toBe(warm);
+      expect((await pool.requestParse(task('last.ts'))).durationMs).toBe(plain);
+    } finally {
+      release();
+      await pool.destroy();
+    }
+  });
+
+  it('sends cached grammar bytes only on the first RTL parse of each worker', async () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const delivered: Array<Uint8Array | undefined> = [];
+    const { pool } = makePool(1, message => {
+      delivered.push(message.grammarBuffers?.verilog);
+      return { result: result() };
+    }, { recycleInterval: 2 });
+    const rtl = { ...task('unit.sv'), language: 'verilog' as const, grammarBuffers: { verilog: bytes } };
+    try {
+      await pool.requestParse(rtl);
+      await pool.requestParse(rtl);
+      await pool.requestParse(rtl);
+      expect(delivered).toEqual([bytes, undefined, bytes]);
+    } finally {
+      await pool.destroy();
+    }
+  });
+
+  it('replaces recycled RTL workers while more RTL files are queued', async () => {
+    const { pool, counts } = makePool(2, () => ({ result: result(7) }), { recycleInterval: 1 });
+    try {
+      const jobs = Array.from({ length: 5 }, (_, i) =>
+        pool.requestParse({ ...task(`unit${i}.sv`), language: 'verilog' })
+      );
+      expect((await Promise.all(jobs)).map(r => r.durationMs)).toEqual([7, 7, 7, 7, 7]);
+      expect(counts().spawned).toBeGreaterThanOrEqual(5);
+    } finally {
+      await pool.destroy();
+    }
   });
 
   it('runs N parses in parallel across the pool (not serialized)', async () => {

@@ -133,6 +133,17 @@ function referenceNameTail(referenceName: string): string {
   return idx >= 0 ? referenceName.slice(idx + 1) : referenceName;
 }
 
+// Verilog instance targets are already unqualified. An escaped routine
+// can contain dots or colons, so strip only a package before the escape.
+const FAILED_REFERENCE_TAIL = `CASE
+  WHEN language = 'verilog' AND reference_kind IN ('instantiates', 'verilog_generated_instance') THEN reference_name
+  WHEN language = 'verilog' AND instr(reference_name, ' ::') > 0
+    THEN substr(reference_name, instr(reference_name, ' ::') + 3)
+  WHEN language = 'verilog' AND substr(reference_name, 1, 1) = '\\' THEN reference_name
+  WHEN language = 'verilog' AND instr(reference_name, '::\\') > 0
+    THEN substr(reference_name, instr(reference_name, '::\\') + 2)
+  ELSE ? END`;
+
 /**
  * Convert database row to Node object
  */
@@ -217,6 +228,7 @@ export class QueryBuilder {
     deleteNodesByFile?: SqliteStatement;
     getNodeById?: SqliteStatement;
     getNodesByFile?: SqliteStatement;
+    getNodePopulationByFile?: SqliteStatement;
     getNodesByKind?: SqliteStatement;
     insertEdge?: SqliteStatement;
     upsertFile?: SqliteStatement;
@@ -909,6 +921,16 @@ export class QueryBuilder {
     }
     const rows = this.stmts.getNodesByFile.all(filePath) as NodeRow[];
     return rows.map(rowToNode);
+  }
+
+  /** Read candidate identities before a sync update or removal, without loading full nodes. */
+  getNodePopulationByFile(filePath: string) {
+    this.stmts.getNodePopulationByFile ??= this.db.prepare(
+      'SELECT name, kind, qualified_name, decorators FROM nodes WHERE file_path = ?'
+    );
+    return this.stmts.getNodePopulationByFile.all(filePath) as Array<
+      Pick<NodeRow, 'name' | 'kind' | 'qualified_name' | 'decorators'>
+    >;
   }
 
   /**
@@ -2694,7 +2716,8 @@ export class QueryBuilder {
   markReferencesFailed(refs: Array<{ fromNodeId: string; referenceName: string; referenceKind: string }>): number {
     if (refs.length === 0) return 0;
     const stmt = this.db.prepare(
-      "UPDATE unresolved_refs SET status = 'failed', name_tail = ? WHERE from_node_id = ? AND reference_name = ? AND reference_kind = ?"
+      `UPDATE unresolved_refs SET status = 'failed', name_tail = ${FAILED_REFERENCE_TAIL}
+       WHERE from_node_id = ? AND reference_name = ? AND reference_kind = ?`
     );
     let changed = 0;
     const markMany = this.db.transaction((items: typeof refs) => {
@@ -2720,7 +2743,7 @@ export class QueryBuilder {
     // intellij-community) and was re-preparing on every batch call.
     let stmt = this.batchStmts.get('markFailedById');
     if (!stmt) {
-      stmt = this.db.prepare("UPDATE unresolved_refs SET status = 'failed', name_tail = ? WHERE id = ?");
+      stmt = this.db.prepare(`UPDATE unresolved_refs SET status = 'failed', name_tail = ${FAILED_REFERENCE_TAIL} WHERE id = ?`);
       this.batchStmts.set('markFailedById', stmt);
     }
     let changed = 0;
@@ -2785,6 +2808,18 @@ export class QueryBuilder {
     }));
   }
 
+  /** Let the pending-ref sweep reconsider only affected RTL instance sites. */
+  requeueVerilogInstances(names: string[]): void {
+    for (let i = 0; i < names.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = names.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      this.db.prepare(`UPDATE unresolved_refs SET status = 'pending'
+        WHERE status = 'failed' AND language = 'verilog'
+        AND reference_kind IN ('instantiates', 'verilog_generated_instance')
+        AND name_tail IN (${placeholders})`).run(...chunk);
+    }
+  }
+
   /**
    * Distinct node names present in the given files — the symbol names a sync
    * pass uses to look up retryable failed refs after those files changed.
@@ -2830,7 +2865,7 @@ export class QueryBuilder {
     const dirty = new Set<string>();
     const deleted: Array<{ source: string; target: string; kind: string; line: number | null; col: number | null; sourceFile: string }> = [];
     for (const r of rows) {
-      let meta: { refName?: string; resolvedBy?: string; synthesizedBy?: string };
+      let meta: { refName?: string; refKind?: string; synthesizedBy?: string };
       try { meta = JSON.parse(r.metadata as string); } catch { continue; }
       if (!meta.refName || meta.synthesizedBy) continue;      // bridges re-synthesize separately
       // `imports` edges rebind too (junit5 oracle finding): most are
@@ -2847,12 +2882,14 @@ export class QueryBuilder {
       this.insertUnresolvedRef({
         fromNodeId: r.source as string,
         referenceName: meta.refName,
-        referenceKind: r.kind as never,
+        // Preserve the generate marker across a design-unit rebind.
+        referenceKind: r.source_language === 'verilog' && meta.refKind === 'verilog_generated_instance'
+          ? meta.refKind : r.kind as EdgeKind,
         line: (r.line as number | null) ?? 0,
         column: (r.col as number | null) ?? 0,
         filePath: r.source_file as string,
-        language: r.source_language as never,
-      } as never);
+        language: r.source_language as Language,
+      });
       rebound++;
       dirty.add(r.source_file as string);
       deleted.push({

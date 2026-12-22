@@ -326,7 +326,17 @@ export class GraphQueryManager {
       const nodes = await this.store.getNodesByKind(kind);
       // Skip exported symbols (they may be used externally); batch the
       // incoming-edge lookups for the rest (was one query per node).
-      const candidates = nodes.filter((n) => !n.isExported);
+      const candidates = nodes.filter((n) => {
+        if (n.isExported) return false;
+        // RTL entry points need no caller. Calls through objects and
+        // interface ports cannot be resolved from their spelling alone.
+        if (n.language === 'verilog' && (
+          n.kind === 'class' || n.kind === 'interface' ||
+          (n.kind === 'method' && (n.isAbstract || n.decorators?.includes('process') ||
+            n.decorators?.includes('class-member') || n.decorators?.includes('interface-member')))
+        )) return false;
+        return true;
+      });
       if (candidates.length === 0) continue;
 
       const incoming = await this.store.getEdgesForNodes(

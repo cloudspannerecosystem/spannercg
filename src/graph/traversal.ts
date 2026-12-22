@@ -481,7 +481,8 @@ export class GraphTraverser {
    * sites, or calls + references) must appear once. The old recursion marked
    * nodes visited before its depth check for this (#1086); here the same
    * rule is "record a node the first time any edge reaches it in scan
-   * order, then never again" — `seen` is checked per-edge within the wave.
+   * order, then never again". For mixed RTL sites, show the generated site's
+   * real location and warning without changing either underlying edge.
    */
   private async expandCallChain(
     nodeId: string,
@@ -489,7 +490,7 @@ export class GraphTraverser {
     direction: 'incoming' | 'outgoing'
   ): Promise<Array<{ node: Node; edge: Edge }>> {
     const result: Array<{ node: Node; edge: Edge }> = [];
-    const seen = new Set<string>([nodeId]);
+    const seen = new Map<string, number>([[nodeId, -1]]);
     let frontier: string[] = [nodeId];
 
     for (let depth = 0; depth < maxDepth && frontier.length > 0; depth++) {
@@ -513,10 +514,21 @@ export class GraphTraverser {
       for (const edge of allEdges) {
         const neighborId = direction === 'incoming' ? edge.source : edge.target;
         const neighborNode = neighborNodes.get(neighborId);
-        if (neighborNode && !seen.has(neighborId)) {
-          seen.add(neighborId);
+        if (!neighborNode) continue;
+        const index = seen.get(neighborId);
+        if (index === undefined) {
+          seen.set(neighborId, result.length);
           result.push({ node: neighborNode, edge });
           nextFrontier.push(neighborId);
+        } else if (index >= 0 && edge.metadata?.verilogInstance) {
+          const row = result[index]!;
+          const first = row.edge;
+          if (first.source === edge.source && first.target === edge.target &&
+              first.metadata?.verilogInstance && !first.metadata.verilogMixedSites &&
+              !!first.metadata.verilogGenerate !== !!edge.metadata.verilogGenerate) {
+            const site = edge.metadata.verilogGenerate ? edge : first;
+            row.edge = { ...site, metadata: { ...site.metadata, verilogMixedSites: true } };
+          }
         }
       }
       frontier = nextFrontier;

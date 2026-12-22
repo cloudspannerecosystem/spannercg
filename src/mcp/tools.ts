@@ -42,6 +42,7 @@ import {
 } from '../sync/worktree';
 import type { PendingFile } from '../sync';
 import type { Node, Edge, SearchResult, Subgraph, NodeKind } from '../types';
+import { rtlInstanceLabel, rtlImpactNote, symbolKind } from '../ui/verilog';
 import { isTestFile, normalizeNameToken } from '../search/query-utils';
 import { existsSync } from 'fs';
 import { clamp, validateProjectPath, isConfigLeafNode, CONFIG_LEAF_LANGUAGES } from '../utils';
@@ -1898,7 +1899,7 @@ export class ToolHandler {
   private definitionHeading(group: Node[]): string {
     const head = group[0]!;
     const line = head.startLine ? `:${head.startLine}` : '';
-    return `**${head.qualifiedName}** (${head.kind}) — ${head.filePath}${line}`;
+    return `**${head.qualifiedName}** (${symbolKind(head)}) — ${head.filePath}${line}`;
   }
 
   /**
@@ -1968,7 +1969,7 @@ export class ToolHandler {
       for (const node of callers.slice(0, limit)) {
         const location = node.startLine ? `:${node.startLine}` : '';
         const label = labels.get(node.id);
-        lines.push(`- ${node.name} (${node.kind}) - ${node.filePath}${location}${label ? ` — via ${label}` : ''}`);
+        lines.push(`- ${node.name} (${symbolKind(node)}) - ${node.filePath}${location}${label ? ` — via ${label}` : ''}`);
       }
     }
     return this.textResult(this.truncateOutput(lines.join('\n') + filterNote));
@@ -2038,7 +2039,7 @@ export class ToolHandler {
       for (const node of callees.slice(0, limit)) {
         const location = node.startLine ? `:${node.startLine}` : '';
         const label = labels.get(node.id);
-        lines.push(`- ${node.name} (${node.kind}) - ${node.filePath}${location}${label ? ` — via ${label}` : ''}`);
+        lines.push(`- ${node.name} (${symbolKind(node)}) - ${node.filePath}${location}${label ? ` — via ${label}` : ''}`);
       }
     }
     return this.textResult(this.truncateOutput(lines.join('\n') + filterNote));
@@ -2067,8 +2068,7 @@ export class ToolHandler {
 
     const impactOf = async (defNodes: Node[]) => {
       const mergedNodes = new Map<string, Node>();
-      const mergedEdges: Edge[] = [];
-      const seenEdges = new Set<string>();
+      const mergedEdges = new Map<string, Edge>();
       for (const node of defNodes) {
         const impact = await cg.getImpactRadius(node.id, depth);
         for (const [id, n] of impact.nodes) {
@@ -2076,13 +2076,11 @@ export class ToolHandler {
         }
         for (const e of impact.edges) {
           const key = `${e.source}->${e.target}:${e.kind}`;
-          if (!seenEdges.has(key)) {
-            seenEdges.add(key);
-            mergedEdges.push(e);
-          }
+          // Keep one relationship per pair, retaining a warning if any site is generated.
+          if (!mergedEdges.has(key) || e.metadata?.verilogGenerate) mergedEdges.set(key, e);
         }
       }
-      return { nodes: mergedNodes, edges: mergedEdges, roots: defNodes.map((n) => n.id) };
+      return { nodes: mergedNodes, edges: [...mergedEdges.values()], roots: defNodes.map((n) => n.id) };
     };
 
     // Single definition (or same-file overloads): the familiar merged report.
@@ -2897,7 +2895,7 @@ export class ToolHandler {
 
     const entries: string[] = [];
     for (const root of roots) {
-      let callers: Array<{ node: Node }> = [];
+      let callers: Array<{ node: Node; edge?: Edge }> = [];
       try { callers = await callersOf(root.id); } catch { /* skip this root */ }
 
       const seen = new Set<string>();
@@ -2918,8 +2916,11 @@ export class ToolHandler {
         ? `; tests: ${testFiles.slice(0, FILE_CAP).map((f) => `\`${f}\``).join(', ')}${testFiles.length > FILE_CAP ? ` +${testFiles.length - FILE_CAP}` : ''}`
         : await this.indirectTestNote(callersOf, uniq, rel);
 
+      const role = callers.every(c => c.edge && rtlInstanceLabel(c.edge)) ? 'RTL instance parent' : 'caller';
+      const generated = callers.some(c => c.edge?.metadata?.verilogGenerate)
+        ? ' (includes unevaluated generate sites that may be inactive)' : '';
       entries.push(
-        `- \`${root.name}\` (${rel(root.filePath)}:${root.startLine}) — ${uniq.length} caller${uniq.length === 1 ? '' : 's'}${where}${tests}`,
+        `- \`${root.name}\` (${rel(root.filePath)}:${root.startLine}) — ${uniq.length} ${role}${uniq.length === 1 ? '' : 's'}${generated}${where}${tests}`,
       );
     }
     if (entries.length === 0) return '';
@@ -3683,6 +3684,9 @@ export class ToolHandler {
     const significantEdges = subgraph.edges.filter(e =>
       e.kind !== 'contains' // skip contains — it's implied by file grouping
     );
+    if (significantEdges.some(rtlInstanceLabel)) {
+      lines.push(rtlImpactNote(significantEdges.some(e => e.metadata?.verilogGenerate)), '');
+    }
 
     if (budget.includeRelationships && significantEdges.length > 0) {
       lines.push('**Relationships**');
@@ -3695,9 +3699,10 @@ export class ToolHandler {
         const targetNode = subgraph.nodes.get(edge.target);
         if (!sourceNode || !targetNode) continue;
 
-        const group = byKind.get(edge.kind) || [];
+        const relationship = rtlInstanceLabel(edge) ?? edge.kind;
+        const group = byKind.get(relationship) || [];
         group.push({ source: sourceNode.name, target: targetNode.name });
-        byKind.set(edge.kind, group);
+        byKind.set(relationship, group);
       }
 
       for (const [kind, edges] of byKind) {
@@ -3863,7 +3868,7 @@ export class ToolHandler {
           .sort((a, b) => (a.startLine ?? 0) - (b.startLine ?? 0));
         if (syms.length === 0) continue;
         const headerCap = budget.maxSymbolsInFileHeader;
-        const headerNames = syms.slice(0, headerCap).map((n) => `${n.name}(${n.kind})`);
+        const headerNames = syms.slice(0, headerCap).map((n) => `${n.name}(${symbolKind(n)})`);
         const omittedCount = syms.length - headerNames.length;
         const headerSuffix = omittedCount > 0
           ? `${headerNames.join(', ')}, +${omittedCount} more`
@@ -3887,7 +3892,8 @@ export class ToolHandler {
             .filter((e) => e.source === n.id && e.kind !== 'contains')
             .map((e) => {
               const t = subgraph.nodes.get(e.target);
-              return t ? `${t.name}${e.kind !== 'calls' ? ` (${e.kind})` : ''}` : null;
+              const label = rtlInstanceLabel(e) ?? (e.kind !== 'calls' ? e.kind : '');
+              return t ? `${t.name}${label ? ` (${label})` : ''}` : null;
             })
             .filter((x): x is string => x !== null);
           if (outTargets.length > 0) {
@@ -4070,7 +4076,7 @@ export class ToolHandler {
         const uniqSymbols = [...new Set(
           group.nodes
             .filter(n => n.kind !== 'import' && n.kind !== 'export')
-            .map(n => `${n.name}(${n.kind})`)
+            .map(n => `${n.name}(${symbolKind(n)})`)
         )];
         const headerNames = uniqSymbols.slice(0, budget.maxSymbolsInFileHeader);
         const omitted = uniqSymbols.length - headerNames.length;
@@ -4863,7 +4869,7 @@ export class ToolHandler {
    */
   private async renderStaleNodeSection(cg: CodeGraph, src: SourceProvider, node: Node, includeCode: boolean): Promise<string> {
     const lines: string[] = [
-      `**${node.name}** (${node.kind})`,
+      `**${node.name}** (${symbolKind(node)})`,
       '',
       `**Location:** ${node.filePath}${node.startLine ? `:${node.startLine}` : ''} — ⚠ as of the last index sync; the file has changed on disk since, so this line may be shifted`,
     ];
@@ -4916,8 +4922,8 @@ export class ToolHandler {
     const TRAIL_CAP = 12;
     const fmt = (e: { node: Node; edge: Edge }) => {
       const base = `${e.node.name} (${e.node.filePath}:${e.node.startLine})`;
-      const synth = this.synthEdgeNote(e.edge);
-      return synth ? `${base} [${synth.compact}]` : base;
+      const note = rtlInstanceLabel(e.edge) ?? this.synthEdgeNote(e.edge)?.compact;
+      return note ? `${base} [${note}]` : base;
     };
     const collect = (edges: Array<{ node: Node; edge: Edge }>): Array<{ node: Node; edge: Edge }> => {
       const seen = new Set<string>([node.id]);
@@ -4934,10 +4940,12 @@ export class ToolHandler {
     if (callees.length === 0 && callers.length === 0) return '';
     const lines: string[] = ['', '**Trail — spannercg_node any of these to follow it (no Read needed)**'];
     if (callees.length > 0) {
-      lines.push(`**Calls →** ${callees.slice(0, TRAIL_CAP).map(fmt).join(', ')}${callees.length > TRAIL_CAP ? `, +${callees.length - TRAIL_CAP} more` : ''}`);
+      const heading = callees.some(c => rtlInstanceLabel(c.edge)) ? 'Outgoing' : 'Calls';
+      lines.push(`**${heading} →** ${callees.slice(0, TRAIL_CAP).map(fmt).join(', ')}${callees.length > TRAIL_CAP ? `, +${callees.length - TRAIL_CAP} more` : ''}`);
     }
     if (callers.length > 0) {
-      lines.push(`**Called by ←** ${callers.slice(0, TRAIL_CAP).map(fmt).join(', ')}${callers.length > TRAIL_CAP ? `, +${callers.length - TRAIL_CAP} more` : ''}`);
+      const heading = callers.some(c => rtlInstanceLabel(c.edge)) ? 'Incoming' : 'Called by';
+      lines.push(`**${heading} ←** ${callers.slice(0, TRAIL_CAP).map(fmt).join(', ')}${callers.length > TRAIL_CAP ? `, +${callers.length - TRAIL_CAP} more` : ''}`);
     }
     return lines.join('\n');
   }
@@ -5467,7 +5475,7 @@ export class ToolHandler {
       const { node } = result;
       const location = node.startLine ? `:${node.startLine}` : '';
       // Compact format: one line per result with key info
-      lines.push(`**${node.name}** (${node.kind})`);
+      lines.push(`**${node.name}** (${symbolKind(node)})`);
       lines.push(`${node.filePath}${location}`);
       if (node.signature) lines.push(`\`${node.signature}\``);
       lines.push('');
@@ -5485,7 +5493,7 @@ export class ToolHandler {
       // isn't a plain call (callback registration, instantiation, …).
       const label = labels?.get(node.id);
       lines.push(
-        `- ${node.name} (${node.kind}) - ${node.filePath}${location}${label ? ` — via ${label}` : ''}`
+        `- ${node.name} (${symbolKind(node)}) - ${node.filePath}${location}${label ? ` — via ${label}` : ''}`
       );
     }
 
@@ -5493,12 +5501,14 @@ export class ToolHandler {
   }
 
   /**
-   * Relationship label for a non-`calls` edge in callers/callees lists. A
+   * Relationship label for edges other than plain calls in callers/callees lists. A
    * function-as-value edge (#756) is the high-signal one: `callers(cb)`
    * showing "via callback registration" tells the agent this is where the
    * callback is WIRED, not where it's invoked.
    */
   private edgeLabel(edge: Edge): string | null {
+    const instance = rtlInstanceLabel(edge);
+    if (instance) return instance;
     if (edge.kind === 'calls') return null;
     if (edge.metadata?.fnRef === true) return 'callback registration';
     if (edge.kind === 'instantiates') return 'instantiation';
@@ -5511,10 +5521,14 @@ export class ToolHandler {
     const nodeCount = impact.nodes.size;
 
     // Compact format: just list affected symbols grouped by file
+    const generated = new Set(impact.edges.filter(e => e.metadata?.verilogGenerate).map(e => e.source));
     const lines: string[] = [
-      `**Impact: "${symbol}" affects ${nodeCount} symbols**`,
+      `**Impact: "${symbol}" ${generated.size ? 'may affect' : 'affects'} ${nodeCount} symbols**`,
       '',
     ];
+    if (impact.edges.some(e => e.metadata?.verilogInstance === true)) {
+      lines.push(rtlImpactNote(generated.size > 0), '');
+    }
 
     // Group by file
     const byFile = new Map<string, Node[]>();
@@ -5527,7 +5541,9 @@ export class ToolHandler {
     for (const [file, nodes] of byFile) {
       lines.push(`**${file}:**`);
       // Compact: inline list
-      const nodeList = nodes.map(n => `${n.name}:${n.startLine}`).join(', ');
+      const nodeList = nodes.map(n =>
+        `${n.name}:${n.startLine}${generated.has(n.id) ? ' (includes unevaluated generate sites)' : ''}`
+      ).join(', ');
       lines.push(nodeList);
       lines.push('');
     }
@@ -5565,7 +5581,7 @@ export class ToolHandler {
   ): string {
     const location = node.startLine ? `:${node.startLine}` : '';
     const lines: string[] = [
-      `**${node.name}** (${node.kind})`,
+      `**${node.name}** (${symbolKind(node)})`,
       '',
       `**Location:** ${node.filePath}${location}`,
     ];

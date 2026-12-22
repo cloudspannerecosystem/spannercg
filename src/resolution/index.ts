@@ -237,6 +237,9 @@ export class ReferenceResolver {
   // unbounded Maps that grew with every distinct lookup and OOM'd on
   // codebases with 20k+ files (see issue: unbounded cache growth).
   private nodeCache: LRUCache<string, Node[]>; // per-file node cache
+  // Key containment by the cached file snapshot so eviction and reindexing
+  // also invalidate scope lookups. Escaped SV identifiers may contain "::".
+  private verilogParents = new WeakMap<Node[], Map<string, string>>();
   private fileCache: LRUCache<string, string | null>; // per-file content cache
   private importMappingCache: LRUCache<string, ImportMapping[]>;
   private reExportCache: LRUCache<string, ReExport[]>;
@@ -870,6 +873,56 @@ export class ReferenceResolver {
     return false;
   }
 
+  /** Resolve bare calls and base types in enclosing scopes and visible package imports. */
+  private visibleVerilogTargets(ref: UnresolvedRef, candidates: Node[]): Node[] {
+    const caller = this.queries.getNodeById(ref.fromNodeId);
+    if (!caller) return [];
+    const nodes = this.context.getNodesInFile(caller.filePath);
+    let parents = this.verilogParents.get(nodes);
+    if (!parents) {
+      const edges = this.queries.getEdgesForNodes(nodes.map(n => n.id), 'incoming', ['contains']);
+      parents = new Map(edges.map(e => [e.target, e.source]));
+      this.verilogParents.set(nodes, parents);
+    }
+    const scopes: string[] = [];
+    for (let id: string | undefined = caller.id; id && !scopes.includes(id); id = parents.get(id)) {
+      scopes.unshift(id);
+    }
+    const depth = (n: Node) => scopes.indexOf(parents.get(n.id) ?? '');
+    // Imports compete with declarations in the scope that imports them.
+    // A module import can hide a compilation-unit function. A declaration
+    // or explicit import in that module beats a wildcard in the same scope.
+    const imports = new Map<string, number>();
+    for (const n of nodes) {
+      if (n.kind !== 'import' || !n.signature?.startsWith('import')) continue;
+      const level = depth(n);
+      if (level < 0) continue;
+      const later = n.startLine > ref.line || (n.startLine === ref.line && n.startColumn > ref.column);
+      // The extractor joins items with ", ". A comma without the space
+      // can be part of an escaped package or member identifier.
+      const items = n.signature.slice('import '.length, -1).split(', ');
+      for (const item of items) {
+        // A subroutine call may precede an explicit import, but wildcard
+        // imports only expose names used after the import.
+        if (later && (ref.referenceKind !== 'calls' || item.endsWith('::*'))) continue;
+        imports.set(item, Math.max(level, imports.get(item) ?? -1));
+      }
+    }
+
+    // Design units and packages can share a name.
+    const members = candidates.filter(n => n.decorators?.includes('package-member'));
+    const explicit = (n: Node) => imports.get(n.qualifiedName) ?? -1;
+    const wildcard = (n: Node) => imports.get(n.qualifiedName.slice(0, -n.name.length) + '*') ?? -1;
+    let nearest = -1;
+    for (const n of candidates) nearest = Math.max(nearest, depth(n));
+    for (const n of members) nearest = Math.max(nearest, explicit(n), wildcard(n));
+    if (nearest < 0) return [];
+    const declared = candidates.filter(n => depth(n) === nearest);
+    if (declared.length) return declared;
+    const named = members.filter(n => explicit(n) === nearest);
+    return named.length ? named : members.filter(n => wildcard(n) === nearest);
+  }
+
   /**
    * Resolve a single reference
    */
@@ -894,6 +947,49 @@ export class ReferenceResolver {
       (ref.referenceName.includes('.') || ref.referenceName.includes('/'))
     ) {
       return this.resolveCfmlComponentPath(ref);
+    }
+
+    // An instance must bind to a design unit. SV permits a class or package
+    // function with the same name. Never guess a library or build configuration.
+    if (ref.language === 'verilog' &&
+        (ref.referenceKind === 'instantiates' || ref.referenceKind === 'verilog_generated_instance')) {
+      const units = this.context.getNodesByName(ref.referenceName).filter(n =>
+        n.language === 'verilog' && n.name === ref.referenceName &&
+        ((n.kind === 'class' && n.decorators?.includes('module')) ||
+         (n.kind === 'interface' && n.decorators?.includes('interface')))
+      );
+      return units.length === 1
+        ? { original: ref, targetNodeId: units[0]!.id, confidence: 0.9, resolvedBy: 'exact-match' }
+        : null;
+    }
+
+    // SV hardware and software declarations share graph kinds. Only bind
+    // unambiguous targets of the right kind, preserving a package qualifier.
+    if (ref.language === 'verilog' &&
+        (ref.referenceKind === 'calls' || ref.referenceKind === 'extends' || ref.referenceKind === 'implements')) {
+      // A space before :: terminates an escaped scope. An unbroken
+      // escaped identifier can itself contain a literal scope separator.
+      const raw = ref.referenceName;
+      const qualified = raw.startsWith('\\') ? raw.includes(' ::') : raw.includes('::');
+      const name = raw.replace(' ::', '::');
+      const matches = qualified ? this.context.getNodesByQualifiedName(name) : this.context.getNodesByName(name);
+      // An interface class extends other interface classes, possibly several.
+      const interfaceBase = ref.referenceKind === 'implements' ||
+        (ref.referenceKind === 'extends' && this.queries.getNodeById(ref.fromNodeId)?.kind === 'interface');
+      let targets = matches.filter(n => {
+        if (n.language !== 'verilog' || (qualified ? n.qualifiedName : n.name) !== name) return false;
+        if (qualified && (n.name === name ||
+            (!n.decorators?.includes('package-member') && !n.decorators?.includes('class-member')))) return false;
+        if (interfaceBase) return n.kind === 'interface' && !n.decorators?.includes('interface');
+        if (ref.referenceKind === 'extends') return n.kind === 'class' && !n.decorators?.includes('module');
+        return n.kind === 'function' || (n.kind === 'method' && !n.decorators?.includes('process'));
+      });
+      if (!qualified && targets.length) {
+        targets = this.visibleVerilogTargets(ref, targets);
+      }
+      return targets.length === 1
+        ? { original: ref, targetNodeId: targets[0]!.id, confidence: 0.9, resolvedBy: qualified ? 'qualified-name' : 'exact-match' }
+        : null;
     }
 
     // Fast pre-filter: skip if no symbol with this name exists anywhere
@@ -1085,8 +1181,9 @@ export class ReferenceResolver {
       // by metadata.resolvedBy === 'function-ref'. callers/impact already
       // traverse `references`, so registration sites surface with no
       // graph-layer changes.
-      let kind: Edge['kind'] =
-        ref.original.referenceKind === 'function_ref' ? 'references' : ref.original.referenceKind;
+      const original = ref.original.referenceKind;
+      let kind: Edge['kind'] = original === 'function_ref' ? 'references'
+        : original === 'verilog_generated_instance' ? 'instantiates' : original;
 
       // Promote "extends" to "implements" when a class/struct targets an interface
       if (kind === 'extends') {
@@ -1104,6 +1201,7 @@ export class ReferenceResolver {
       // express instantiation as `Foo()` — extraction can't tell that
       // apart from a function call without symbol info, but resolution
       // can: if `Foo` resolves to a class, the call IS an instantiation.
+      const verilogInstance = ref.original.language === 'verilog' && kind === 'instantiates';
       if (kind === 'calls') {
         const targetNode = this.queries.getNodeById(ref.targetNodeId);
         if (targetNode && (targetNode.kind === 'class' || targetNode.kind === 'struct')) {
@@ -1120,6 +1218,8 @@ export class ReferenceResolver {
         metadata: {
           confidence: ref.confidence,
           resolvedBy: ref.resolvedBy,
+          ...(verilogInstance ? { verilogInstance: true } : {}),
+          ...(original === 'verilog_generated_instance' ? { verilogGenerate: true } : {}),
           // The ORIGINAL reference text (and kind, when edge-kind promotion
           // rewrote it — calls→instantiates, extends→implements,
           // function_ref→references). If this edge's target is later removed
@@ -2436,6 +2536,8 @@ export class ReferenceResolver {
     if (!result) return result;
     const tgt = this.getLanguageFromNodeId(result.targetNodeId);
     if (!tgt || !ref.language) return result;
+    // Matching names alone cannot bridge a design and its host-language tools.
+    if (tgt !== ref.language && (tgt === 'verilog' || ref.language === 'verilog')) return null;
     if ((ref.referenceKind === 'references' || ref.referenceKind === 'function_ref') && !sameLanguageFamily(tgt, ref.language)) return null;
     if (ref.referenceKind === 'imports' && crossesKnownFamily(tgt, ref.language)) return null;
     return result;

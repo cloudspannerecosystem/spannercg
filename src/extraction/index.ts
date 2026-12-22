@@ -33,7 +33,7 @@ import { extractFromSource } from './tree-sitter';
 import { ParseWorkerPool, resolveParsePoolSize, resolveParseTimeoutMs } from './parse-pool';
 import { StoreWriter, StoreBundle, finalizeStoreBundle } from './store-writer';
 import { materializeKernelResult } from './kernel';
-import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLanguage, initGrammars, loadGrammarsForLanguages, readGrammarWasmBytes } from './grammars';
+import { detectLanguage, isSourceFile, isLanguageSupported, isFileLevelOnlyLanguage, initGrammars, isGrammarLoaded, loadGrammarsForLanguages, readGrammarWasmBytes } from './grammars';
 import { loadExtensionOverrides, loadIncludeIgnoredPatterns, loadExcludePatterns, loadIncludePatterns } from '../project-config';
 import { isCodeGraphDataDir } from '../directory';
 import { logDebug, logWarn } from '../errors';
@@ -1448,6 +1448,20 @@ function resurrectRefFromDroppedEdge(
   };
 }
 
+function preloadLanguages(files: string[], overrides: Record<string, Language>): Language[] {
+  const languages = new Set<Language>();
+  for (const file of files) {
+    const lang = detectLanguage(file, undefined, overrides);
+    // The RTL grammar is large. Load it only in workers that receive an
+    // actual RTL file, even in a mixed project with an explicit .sv source.
+    if (lang === 'verilog') continue;
+    languages.add(lang);
+  }
+  // .h files default to C but may contain C++.
+  if (languages.has('c')) languages.add('cpp');
+  return [...languages];
+}
+
 /**
  * Extraction orchestrator
  */
@@ -1634,11 +1648,7 @@ export class ExtractionOrchestrator {
     await new Promise(resolve => setImmediate(resolve));
 
     // Detect needed languages and load grammars in the parse worker
-    const neededLanguages = [...new Set(files.map((f) => detectLanguage(f, undefined, overrides)))];
-    // .h files default to 'c' but may be C++ — ensure cpp grammar is loaded when c is needed
-    if (neededLanguages.includes('c') && !neededLanguages.includes('cpp')) {
-      neededLanguages.push('cpp');
-    }
+    const neededLanguages = preloadLanguages(files, overrides);
 
     // Parse files on a pool of worker threads (keeps the main thread free for UI
     // and uses every core). Falls back to in-process parsing when the compiled
@@ -1657,7 +1667,12 @@ export class ExtractionOrchestrator {
       // parse is worker-side CPU, and 1 worker measured 34% slower than the
       // old oversubscribed pool on the kernel-scale 2-cpuset envelope
       // (493s vs 369s) — main + store-worker don't fill the second core.
-      const poolSize = resolveParsePoolSize(process.env.SPANNERCG_PARSE_WORKERS, Math.max(3, os.availableParallelism()));
+      // Only RTL is omitted from preloadLanguages. Don't prewarm workers
+      // that cannot take a job when the entire batch is RTL.
+      const rtlOnly = files.length > 0 && neededLanguages.length === 0;
+      const poolSize = resolveParsePoolSize(
+        process.env.SPANNERCG_PARSE_WORKERS, Math.max(3, os.availableParallelism()), rtlOnly
+      );
       // Read each needed grammar's WASM ONCE here and hand the bytes to every
       // worker, so spawns/respawns load grammars from memory instead of
       // re-reading them from disk (#1231: on an HDD, respawn re-reads amplify
@@ -1704,16 +1719,26 @@ export class ExtractionOrchestrator {
      * batched-ack granularity re-introduces the stall it removed. */
     const STORE_WRITER_WINDOW = 256;
 
+    // Read the large RTL grammar once, only after content detection has
+    // distinguished Verilog from other .v files. Reuse it across respawns.
+    let rtlGrammar: Promise<Record<string, Uint8Array>> | undefined;
+
     /**
      * Parse one file: on the pool when available (the promise REJECTS on a worker
      * crash/timeout — the caller records it and the retry pass re-attempts), or
      * in-process synchronously as the no-worker fallback. The language is resolved
      * here on the main thread, where the spannercg.json overrides are loaded.
      */
-    const parseFile = (filePath: string, content: string): Promise<ExtractionResult> => {
+    const parseFile = async (filePath: string, content: string): Promise<ExtractionResult> => {
       const language = detectLanguage(filePath, content, overrides);
-      if (!pool) return Promise.resolve(extractFromSource(filePath, content, language, frameworkNames));
-      return pool.requestParse({ filePath, content, language, frameworkNames });
+      if (pool) {
+        const grammarBuffers = language === 'verilog'
+          ? await (rtlGrammar ??= readGrammarWasmBytes([language]))
+          : undefined;
+        return pool.requestParse({ filePath, content, language, frameworkNames, grammarBuffers });
+      }
+      if (language === 'verilog' && !isGrammarLoaded(language)) await loadGrammarsForLanguages([language]);
+      return extractFromSource(filePath, content, language, frameworkNames);
     };
 
     // --- Bounded rolling-window dispatch, ordered commit ---
@@ -2303,7 +2328,10 @@ export class ExtractionOrchestrator {
 
     // Detect language (honoring the project's spannercg.json extension overrides)
     const language = detectLanguage(relativePath, content, loadExtensionOverrides(this.rootDir));
-    if (!isLanguageSupported(language)) {
+    // A .v file identified as non-RTL deliberately produces an empty result.
+    // Store it on sync so a previous Verilog definition cannot stay in the graph.
+    const nonRtl = language === 'unknown' && path.extname(relativePath).toLowerCase() === '.v';
+    if (!isLanguageSupported(language) && !nonRtl) {
       this.trackUnindexedFile(relativePath, content, stats, []);
       return {
         nodes: [],
@@ -2318,6 +2346,7 @@ export class ExtractionOrchestrator {
     // otherwise detect on the spot so single-file re-index paths still emit
     // route nodes / middleware / etc.
     const frameworkNames = this.ensureDetectedFrameworks();
+    if (language === 'verilog' && !isGrammarLoaded(language)) await loadGrammarsForLanguages([language]);
     const result = extractFromSource(relativePath, content, language, frameworkNames);
 
     // Store in database
@@ -2371,8 +2400,9 @@ export class ExtractionOrchestrator {
    *  A name's contribution is the multiset of (kind, qualified_name) — the
    *  attributes candidate ranking can see; line shifts don't count. */
   private collectPopulationDiff(
-    oldRows: Array<{ name: string; kind: string; qualified_name: string }>,
-    newNodes: Array<{ name: string; kind: string; qualifiedName?: string }>
+    oldRows: Array<{ name: string; kind: string; qualified_name: string; decorators: string | null }>,
+    newNodes: Array<{ name: string; kind: string; qualifiedName?: string; decorators?: string[] }>,
+    oldLanguage?: Language
   ): void {
     const sink = this.syncChangedNames;
     if (!sink) return;
@@ -2387,10 +2417,22 @@ export class ExtractionOrchestrator {
       for (const [name, keys] of byName) out.set(name, keys.sort().join('\n'));
       return out;
     };
-    const oldC = contrib(oldRows.map((r) => [r.name, `${r.kind}\u0000${r.qualified_name ?? ''}`]));
-    const newC = contrib(newNodes.map((n) => [n.name, `${n.kind}\u0000${n.qualifiedName ?? ''}`]));
+    // A Verilog module and an SV class can have identical graph kinds and
+    // names. Only the module can satisfy an instance, even on a scoped sync.
+    const key = (kind: string, qualified: string | undefined, decorators?: string | null) =>
+      `${kind}\u0000${qualified ?? ''}` + (oldLanguage === 'verilog' ? `\u0000${decorators ?? ''}` : '');
+    const oldC = contrib(oldRows.map(r => [r.name, key(r.kind, r.qualified_name, r.decorators)]));
+    const newC = contrib(newNodes.map(n => [n.name, key(n.kind, n.qualifiedName,
+      oldLanguage === 'verilog' && n.decorators ? JSON.stringify(n.decorators) : undefined)]));
     for (const [name, key] of oldC) if (newC.get(name) !== key) sink.add(name);
     for (const [name, key] of newC) if (oldC.get(name) !== key) sink.add(name);
+    if (oldLanguage === 'verilog') {
+      // Removing one of two same-named designs can resolve an ambiguous
+      // instance even on a deletion-only sync with no new symbols to try.
+      const affected = oldRows.filter(r => (r.kind === 'class' || r.kind === 'interface') &&
+        oldC.get(r.name) !== newC.get(r.name));
+      this.queries.requeueVerilogInstances(affected.map(r => r.name));
+    }
   }
 
   /**
@@ -2424,10 +2466,7 @@ export class ExtractionOrchestrator {
     // sync collector — names with identical (kind, qualified_name)
     // contributions cannot change any name-matched winner.
     if (this.syncChangedNames) {
-      const oldRows = (this.queries as unknown as { db: { prepare(sql: string): { all(...a: unknown[]): unknown[] } } }).db
-        .prepare('SELECT name, kind, qualified_name FROM nodes WHERE file_path = ?')
-        .all(filePath) as Array<{ name: string; kind: string; qualified_name: string }>;
-      this.collectPopulationDiff(oldRows, result.nodes as Array<{ name: string; kind: string; qualifiedName?: string }>);
+      this.collectPopulationDiff(this.queries.getNodePopulationByFile(filePath), result.nodes, existingFile?.language);
     }
 
     // Snapshot incoming cross-file edges BEFORE deleting this file's nodes.
@@ -2748,10 +2787,7 @@ export class ExtractionOrchestrator {
         // CALLERS are also being deleted is fine: their nodes cascade later
         // in this loop and take the resurrected rows with them.)
         if (this.syncChangedNames) {
-          const oldRows = (this.queries as unknown as { db: { prepare(sql: string): { all(...a: unknown[]): unknown[] } } }).db
-            .prepare('SELECT name, kind, qualified_name FROM nodes WHERE file_path = ?')
-            .all(tracked.path) as Array<{ name: string; kind: string; qualified_name: string }>;
-          this.collectPopulationDiff(oldRows, []);
+          this.collectPopulationDiff(this.queries.getNodePopulationByFile(tracked.path), [], tracked.language);
         }
         const incoming = this.queries.getCrossFileIncomingEdgesWithTarget(tracked.path);
         if (incoming.length > 0) {
@@ -2822,12 +2858,7 @@ export class ExtractionOrchestrator {
     // Load only grammars needed for changed files
     if (filesToIndex.length > 0) {
       const overrides = loadExtensionOverrides(this.rootDir);
-      const neededLanguages = [...new Set(filesToIndex.map((f) => detectLanguage(f, undefined, overrides)))];
-      // .h files default to 'c' but may be C++ — ensure cpp grammar is loaded
-      if (neededLanguages.includes('c') && !neededLanguages.includes('cpp')) {
-        neededLanguages.push('cpp');
-      }
-      await loadGrammarsForLanguages(neededLanguages);
+      await loadGrammarsForLanguages(preloadLanguages(filesToIndex, overrides));
     }
 
     // Index changed files

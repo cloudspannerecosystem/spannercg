@@ -55,6 +55,7 @@ const WASM_GRAMMAR_FILES: Record<GrammarLanguage, string> = {
   vbnet: 'tree-sitter-vbnet.wasm',
   erlang: 'tree-sitter-erlang.wasm',
   solidity: 'tree-sitter-solidity.wasm',
+  verilog: 'tree-sitter-systemverilog.wasm',
   terraform: 'tree-sitter-terraform.wasm',
   arkts: 'tree-sitter-arkts.wasm',
   nix: 'tree-sitter-nix.wasm',
@@ -132,6 +133,11 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.m': 'objc',
   '.mm': 'objc',
   '.sol': 'solidity',
+  // Shared grammar and symbol space for mixed Verilog/SystemVerilog designs.
+  '.v': 'verilog',
+  '.vh': 'verilog',
+  '.sv': 'verilog',
+  '.svh': 'verilog',
   // CFML: .cfc/.cfm parse with the tag-aware `cfml` grammar (custom CfmlExtractor
   // dialect-switches to cfscript for bare-script content); .cfs is pure CFScript.
   '.cfc': 'cfml',
@@ -240,6 +246,7 @@ export function isPlayRoutesFile(filePath: string): boolean {
  */
 const parserCache = new Map<Language, Parser>();
 const languageCache = new Map<Language, WasmLanguage>();
+const pendingLoads = new Map<Language, Promise<WasmLanguage>>();
 const unavailableGrammarErrors = new Map<Language, string>();
 
 let parserInitialized = false;
@@ -299,6 +306,8 @@ export async function initGrammars(): Promise<void> {
 const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   'pascal', 'scala', 'lua', 'luau', 'csharp', 'r', 'cfml', 'cfscript', 'cfquery',
   'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix',
+  // gmlarumbe/tree-sitter-systemverilog @ 2cb57bd, ABI 15 (MIT).
+  'verilog',
   'typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go',
   // R7a (C/C++ kernel port prep): tree-sitter-c v0.24.2 (b780e47) +
   // tree-sitter-cpp v0.23.4 (f41e1a0), parser.c/scanner.c sha-matched against
@@ -427,14 +436,23 @@ export async function loadGrammarsForLanguages(languages: Language[], wasmBytes?
   // Load grammars sequentially to avoid web-tree-sitter WASM race condition on Node 20+
   // See: https://github.com/tree-sitter/tree-sitter/issues/2338
   for (const lang of toLoad) {
+    // Another file can request the same lazy grammar before its first load
+    // finishes, or finish loading it while we await a preceding grammar.
+    if (languageCache.has(lang) || unavailableGrammarErrors.has(lang)) continue;
     try {
-      const bytes = wasmBytes?.[lang];
-      const language = await WasmLanguage.load(bytes ?? resolveWasmPath(lang));
-      languageCache.set(lang, language);
+      let pending = pendingLoads.get(lang);
+      if (!pending) {
+        pending = WasmLanguage.load(wasmBytes?.[lang] ?? resolveWasmPath(lang));
+        pendingLoads.set(lang, pending);
+      }
+      languageCache.set(lang, await pending);
     } catch (error) {
+      if (unavailableGrammarErrors.has(lang)) continue;
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[SpannerCG] Failed to load ${lang} grammar — parsing will be unavailable: ${message}`);
       unavailableGrammarErrors.set(lang, message);
+    } finally {
+      pendingLoads.delete(lang);
     }
   }
 }
@@ -494,6 +512,36 @@ export function detectLanguage(filePath: string, source?: string, overrides?: Re
   // top-level expressions (last-dot ext `.src` is too generic for the map).
   if (isErlangAppFile(filePath)) return 'erlang';
   const lang = (overrides && overrides[ext]) || EXTENSION_MAP[ext] || 'unknown';
+
+  // Coq/Rocq and V also use .v. V even has a "module" keyword. Defer this
+  // check until content is available and respect explicit project overrides.
+  if (ext === '.v' && source !== undefined && !overrides?.[ext]) {
+    const rtl = /\bend(?:module|primitive|package|interface|class|program|function|task|config)\b|^[ \t]*`(?:define|include|ifdef|ifndef|timescale|default_nettype|celldefine)\b/m;
+    // A V binding such as "assign := 1;" is not a continuous assignment.
+    const declaration = /^[ \t]*(?:parameter|localparam|wire|reg)(?![ \t]*:=)[ \t]+[^\r\n;]+;/m;
+    // The right hand side of an assignment can span several lines.
+    const assignment = /^[ \t]*assign\s+[^\s:=;][^=;\r\n]*=(?!=)/m;
+    let code = source.replace(/\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\.|[^"\\\r\n])*"/g, ' ');
+    // V uses single-quoted strings. Only strip them alongside a V function
+    // declaration, since apostrophes are also part of Verilog number literals.
+    if (/^[ \t]*(?:pub\s+)?fn\s+(?:\([^)\r\n]*\)\s+)?\w+\s*\(/m.test(code)) code = code.replace(/'(?:\\.|[^'\\\r\n])*'/g, ' ');
+    if (code.includes('(*')) {
+      // Rocq comments nest. Leave Verilog's always @(*) sensitivity list alone.
+      const parts: string[] = [];
+      let depth = 0;
+      let start = 0;
+      for (const token of code.matchAll(/\(\*(?!\s*\))|\*\)/g)) {
+        if (token[0] === '(*') {
+          if (depth++ === 0) parts.push(code.slice(start, token.index));
+        } else if (depth > 0 && --depth === 0) {
+          start = token.index + 2;
+        }
+      }
+      if (depth === 0) parts.push(code.slice(start));
+      code = parts.join(' ');
+    }
+    if (!rtl.test(code) && !declaration.test(code) && !assignment.test(code)) return 'unknown';
+  }
 
   // .h files could be C, C++, or Objective-C — check source content
   if (lang === 'c' && ext === '.h' && source) {
@@ -650,6 +698,7 @@ export function getLanguageDisplayName(language: Language): string {
     luau: 'Luau',
     objc: 'Objective-C',
     solidity: 'Solidity',
+    verilog: 'Verilog / SystemVerilog',
     nix: 'Nix',
     yaml: 'YAML',
     twig: 'Twig',
