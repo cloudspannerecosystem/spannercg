@@ -1837,6 +1837,19 @@ export class SpannerStore implements GraphStore {
     );
   }
 
+  /** Failed retry-queue rows of the given files, for a file the stateless
+   *  writer is about to replace (served by idx_unresolved_file_path). */
+  async getFailedRefsByFilePaths(paths: string[]): Promise<Array<Record<string, unknown>>> {
+    if (paths.length === 0) return [];
+    return await this.q<Record<string, unknown>>(
+      `SELECT seq, from_node_id, reference_name, reference_kind, line, col, candidates,
+              file_path, language, status, name_tail
+       FROM unresolved_refs WHERE status = 'failed' AND file_path IN UNNEST(@paths)
+       ORDER BY seq`,
+      { paths }
+    );
+  }
+
   /** scip-verified override edges SOURCED from the given node ids — the
    *  hydrate pull, scoped to the nodes the scratch actually holds. (The old
    *  repo-wide variant selected every fact in the graph and relied on the

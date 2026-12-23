@@ -129,7 +129,7 @@ export function gitHead(projectRoot: string): string | null {
  */
 let cachedExtractorVersion: string | null = null;
 /** package.json version — the extractor-logic component of the push fingerprint. */
-function extractorVersion(): string {
+export function extractorVersion(): string {
   if (cachedExtractorVersion !== null) return cachedExtractorVersion;
   try {
     cachedExtractorVersion =
