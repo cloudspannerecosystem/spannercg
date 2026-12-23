@@ -115,6 +115,15 @@ describe('writeRepoId / defaultSpannerDatabaseId', () => {
     expect(long.endsWith('-')).toBe(false);
   });
 
+  it('gives long repo IDs with the same truncated prefix distinct database IDs (#46)', () => {
+    const api = defaultSpannerDatabaseId('example-org/customer-portal-api');
+    const dashboard = defaultSpannerDatabaseId('example-org/customer-portal-api-dashboard');
+
+    expect(api).not.toBe(dashboard);
+    expect(api.length).toBeLessThanOrEqual(30);
+    expect(dashboard.length).toBeLessThanOrEqual(30);
+  });
+
   it('shouldStoreSource defaults to false (opt-in) and respects precedence: explicitOpt > env > spannercg.json', () => {
     expect(readCommittedStoreSource(dir)).toBeUndefined();
     expect(shouldStoreSource(dir, undefined, {})).toBe(false);
