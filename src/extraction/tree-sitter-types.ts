@@ -104,6 +104,10 @@ export interface LanguageExtractor {
   functionTypes: string[];
   /** Node types that represent classes */
   classTypes: string[];
+  /** Namespace-like modules whose functions are free functions, not methods. */
+  moduleTypes?: string[];
+  /** Include enclosing scopes in symbol IDs for same-line namesakes. */
+  scopedNodeIds?: boolean;
   /** Node types that represent methods */
   methodTypes: string[];
   /** Node types that represent interfaces/protocols/traits */

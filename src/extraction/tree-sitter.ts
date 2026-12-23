@@ -30,6 +30,7 @@ import { isGeneratedFile } from './generated-detection';
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
 import { EXTRACTORS } from './languages';
 import { stripCppTemplateArgs } from './languages/c-cpp';
+import { RattleBindings } from './languages/rattle';
 import { LiquidExtractor } from './liquid-extractor';
 import { RazorExtractor } from './razor-extractor';
 import { SvelteExtractor } from './svelte-extractor';
@@ -414,6 +415,8 @@ export class TreeSitterExtractor {
   private valueRefScopes: Array<{ id: string; node: SyntaxNode; name: string }> = [];
   private errors: ExtractionError[] = [];
   private extractor: LanguageExtractor | null = null;
+  private readonly rattleBindings?: RattleBindings;
+  private readonly declarationIds?: Set<string>;
   private nodeStack: string[] = []; // Stack of parent node IDs
   // C/C++ enclosing `namespace ns { … }` names, prepended to every contained
   // symbol's qualifiedName (see visitNode). Prefix-only by design — no
@@ -452,7 +455,9 @@ export class TreeSitterExtractor {
     this.source = source;
     this.language = language || detectLanguage(filePath, source);
     this.extractor = EXTRACTORS[this.language] || null;
+    if (this.language === 'rattle') this.rattleBindings = new RattleBindings();
     this.fnRefSpec = FN_REF_SPECS[this.language];
+    if (this.extractor?.scopedNodeIds) this.declarationIds = new Set();
     this.sourceIsPreParsed = options?.sourceIsPreParsed === true;
   }
 
@@ -511,6 +516,9 @@ export class TreeSitterExtractor {
       if (!this.tree) {
         throw new Error('Parser returned null tree');
       }
+      if (this.rattleBindings && this.tree.rootNode.hasError) {
+        this.rattleBindings.checkProofTail(parser, this.source);
+      }
 
       // Create file node representing the source file
       const fileNode: Node = {
@@ -540,6 +548,7 @@ export class TreeSitterExtractor {
       if (packageNodeId) this.nodeStack.push(packageNodeId);
 
       this.visitNode(this.tree.rootNode);
+      if (this.rattleBindings) this.unresolvedReferences = this.rattleBindings.apply(this.unresolvedReferences, this.edges);
 
       // Gate + flush function-as-value candidates (#756) while the file's
       // nodes and import refs are complete and the file node is still pushed.
@@ -951,6 +960,7 @@ export class TreeSitterExtractor {
     if (!this.extractor) return;
 
     const nodeType = node.type;
+    if (this.rattleBindings?.isProof(node, nodeType)) return;
     let skipChildren = false;
 
     // Language-specific custom visitor hook
@@ -1014,6 +1024,10 @@ export class TreeSitterExtractor {
         this.extractFunction(node);
         skipChildren = true; // extractFunction visits children via visitFunctionBody
       }
+    }
+    else if (this.extractor.moduleTypes?.includes(nodeType)) {
+      this.extractClass(node, 'module');
+      skipChildren = true;
     }
     // Check for class declarations
     else if (this.extractor.classTypes.includes(nodeType)) {
@@ -1113,6 +1127,8 @@ export class TreeSitterExtractor {
       this.extractor.variableTypes.includes(nodeType) &&
       (!this.isInsideClassLikeNode() || this.isClassScopeConstantAssignment(node))
     ) {
+      // Module-level Rattle function pointers also hide same-named functions.
+      this.rattleBindings?.local(node);
       this.extractVariable(node);
       // extractVariable doesn't walk every initializer shape (object literals
       // are deliberately skipped; Python/Ruby don't walk at all), so scan the
@@ -1331,7 +1347,19 @@ export class TreeSitterExtractor {
       return null;
     }
 
-    const id = generateNodeId(this.filePath, kind, name, node.startPosition.row + 1);
+    const { row, column } = node.startPosition;
+    const qualifiedName = this.buildQualifiedName(name);
+    // Namesakes in different scopes can share a line. Only use the column
+    // for repeated declarations with exactly the same qualified name.
+    let idName = this.declarationIds ? qualifiedName : name;
+    if (this.rattleBindings && (kind === 'class' || kind === 'method')) {
+      idName = this.rattleBindings.implKey(node, idName);
+    }
+    let id = generateNodeId(this.filePath, kind, idName, row + 1);
+    if (this.declarationIds?.has(id)) {
+      id = generateNodeId(this.filePath, kind, idName + ':' + column, row + 1);
+    }
+    this.declarationIds?.add(id);
 
     // Some grammars (e.g. Dart) model a function/method body as a *sibling* of
     // the signature node, so the declaration node's own range is just the
@@ -1351,7 +1379,7 @@ export class TreeSitterExtractor {
       id,
       kind,
       name,
-      qualifiedName: this.buildQualifiedName(name),
+      qualifiedName,
       filePath: this.filePath,
       language: this.language,
       startLine: node.startPosition.row + 1,
@@ -1509,7 +1537,8 @@ export class TreeSitterExtractor {
       parentNode.kind === 'interface' ||
       parentNode.kind === 'trait' ||
       parentNode.kind === 'enum' ||
-      parentNode.kind === 'module'
+      // Other extractors can use modules as class-like containers.
+      (parentNode.kind === 'module' && !this.extractor?.moduleTypes)
     );
   }
 
@@ -1603,6 +1632,7 @@ export class TreeSitterExtractor {
       returnType,
     });
     if (!funcNode) return;
+    this.rattleBindings?.callable(node, funcNode.id);
 
     // Extract type annotations (parameter types and return type)
     this.extractTypeAnnotations(node, funcNode.id);
@@ -3228,7 +3258,7 @@ export class TreeSitterExtractor {
         // imported leaf to its definition. Covers `pub use` re-export hubs
         // (a `mod.rs` re-exporting submodule items, e.g. tokio's `fs/mod.rs`)
         // and items imported but used in non-call/non-type positions.
-        if (this.language === 'rust' && node.type === 'use_declaration') {
+        if ((this.language === 'rust' || this.language === 'rattle') && node.type === 'use_declaration') {
           const parentId = this.nodeStack[this.nodeStack.length - 1];
           if (parentId) this.emitRustUseBindingRefs(node, parentId);
         }
@@ -3464,22 +3494,28 @@ export class TreeSitterExtractor {
    */
   private emitRustUseBindingRefs(node: SyntaxNode, fromNodeId: string): void {
     const paths: { text: string; node: SyntaxNode }[] = [];
+    const pathText = (n: SyntaxNode) => this.rattleBindings
+      ? RattleBindings.pathName(n) : getNodeText(n, this.source).trim();
     const join = (prefix: string, seg: string): string => (prefix ? `${prefix}::${seg}` : seg);
     const collect = (n: SyntaxNode, prefix: string): void => {
       switch (n.type) {
+        case 'self':
+          // In a Rattle use group, self imports the containing module.
+          if (this.rattleBindings && prefix) paths.push({ text: prefix, node: n });
+          break;
         case 'identifier':
           paths.push({ text: join(prefix, getNodeText(n, this.source)), node: n });
           break;
         case 'scoped_identifier': {
           // Full scoped path (`a::b::C`); combine with any outer group prefix.
-          const full = getNodeText(n, this.source).trim();
+          const full = pathText(n);
           paths.push({ text: prefix ? `${prefix}::${full}` : full, node: n });
           break;
         }
         case 'scoped_use_list': {
           // `path::{ ... }` — the group's path becomes the prefix for each item.
           const pathNode = getChildByField(n, 'path');
-          const seg = pathNode ? getNodeText(pathNode, this.source).trim() : '';
+          const seg = pathNode ? pathText(pathNode) : '';
           const newPrefix = seg ? join(prefix, seg) : prefix;
           const list = getChildByField(n, 'list') ?? n.namedChildren.find((c) => c.type === 'use_list');
           if (list) collect(list, newPrefix);
@@ -3508,6 +3544,11 @@ export class TreeSitterExtractor {
       // The leaf must be a real name (skip a path that is only `self`/`super`/`crate`).
       const leaf = p.text.split('::').pop();
       if (!leaf || leaf === 'self' || leaf === 'super' || leaf === 'crate' || leaf === '*') continue;
+      if (this.rattleBindings) {
+        const parent = p.node.parent;
+        const alias = parent?.type === 'use_as_clause' ? parent.childForFieldName('alias') : null;
+        if (!this.rattleBindings.bind(node, alias?.text ?? leaf, p.text)) continue;
+      }
       this.unresolvedReferences.push({
         fromNodeId,
         referenceName: p.text,
@@ -4324,7 +4365,20 @@ export class TreeSitterExtractor {
         }
       }
     } else {
-      const func = getChildByField(node, 'function') || node.namedChild(0);
+      let func = getChildByField(node, 'function') || node.namedChild(0);
+      // Rattle's turbofish belongs to the type arguments, outside the callee name.
+      if (this.rattleBindings && func?.type === 'generic_function') {
+        func = getChildByField(func, 'function');
+      }
+      if (this.rattleBindings && (func?.type === 'identifier' || func?.type === 'scoped_identifier')) {
+        const call: UnresolvedReference = {
+          fromNodeId: callerId, referenceName: RattleBindings.pathName(func), referenceKind: 'calls',
+          line: node.startPosition.row + 1, column: node.startPosition.column,
+        };
+        this.unresolvedReferences.push(call);
+        this.rattleBindings.record(call, node);
+        return;
+      }
 
       // C++ explicit operator call `a.operator+(b)` / `p->operator+(b)` (#1247):
       // tree-sitter-cpp can't parse an operator_name in field position, so the
@@ -4634,6 +4688,20 @@ export class TreeSitterExtractor {
       getChildByField(node, 'name') ||
       node.namedChild(0);
     if (!ctor) return;
+
+    // A Rattle struct literal names a type. Retain its module and any
+    // lexical import, even when a function has the same name.
+    if (this.rattleBindings && node.type === 'struct_expression') {
+      const type = ctor.type === 'generic_type_with_turbofish' ? ctor.childForFieldName('type') : ctor;
+      if (!type) return;
+      const ref: UnresolvedReference = {
+        fromNodeId: fromId, referenceName: RattleBindings.pathName(type), referenceKind: 'instantiates',
+        line: node.startPosition.row + 1, column: node.startPosition.column,
+      };
+      this.unresolvedReferences.push(ref);
+      this.rattleBindings.record(ref, node);
+      return;
+    }
 
     // Go composite literals: `Widget{...}` (same package) and `pkga.Widget{...}`
     // (cross-package). Only a directly-named struct type is a meaningful
@@ -5142,9 +5210,11 @@ export class TreeSitterExtractor {
 
   private visitFunctionBody(body: SyntaxNode, _functionId: string): void {
     if (!this.extractor) return;
+    this.rattleBindings?.parameters(body.parent);
 
     const visitForCallsAndStructure = (node: SyntaxNode): void => {
       const nodeType = node.type;
+      if (this.rattleBindings?.isProof(node, nodeType)) return;
 
       // Function-as-value capture (#756) — function bodies are walked here,
       // not in visitNode, so the capture hook must fire in both walkers.
@@ -5154,6 +5224,17 @@ export class TreeSitterExtractor {
       // handler paths live in a raw token tree the call walker can't see.
       if (nodeType === 'macro_invocation') this.extractRustRouteMacro(node);
 
+      if (this.rattleBindings && nodeType === 'use_declaration') {
+        this.extractImport(node);
+        return;
+      }
+      if (this.rattleBindings) {
+        const name = this.rattleBindings.local(node);
+        if (name) {
+          this.extractFunction(node.childForFieldName('value')!, name);
+          return;
+        }
+      }
       if (this.extractor!.callTypes.includes(nodeType)) {
         this.extractCall(node);
       } else if (INSTANTIATION_KINDS.has(nodeType) || this.isVbnetConstructorShapedArrayCreation(node)) {
@@ -5303,6 +5384,21 @@ export class TreeSitterExtractor {
    * Extract inheritance relationships
    */
   private extractInheritance(node: SyntaxNode, classId: string): void {
+    if (this.rattleBindings && node.type === 'impl_item') {
+      const trait = node.childForFieldName('trait');
+      // Inherent and negative impls do not establish a trait implementation.
+      if (!trait || node.children.some(c => c?.type === '!')) return;
+      const name = this.rattleBindings.traitPath(trait);
+      if (name) {
+        const ref: UnresolvedReference = {
+          fromNodeId: classId, referenceName: RattleBindings.pathName(name), referenceKind: 'implements',
+          line: name.startPosition.row + 1, column: name.startPosition.column,
+        };
+        this.unresolvedReferences.push(ref);
+        this.rattleBindings.record(ref, node);
+      }
+      return;
+    }
     // Objective-C @interface MyClass : NSObject <ProtoA, ProtoB>
     if (node.type === 'class_interface') {
       const superclass = getChildByField(node, 'superclass');
@@ -5531,7 +5627,10 @@ export class TreeSitterExtractor {
           let typeName: string | undefined;
           let posNode: SyntaxNode | undefined;
 
-          if (bound.type === 'type_identifier') {
+          if (this.rattleBindings) {
+            posNode = this.rattleBindings.traitPath(bound);
+            if (posNode) typeName = RattleBindings.pathName(posNode);
+          } else if (bound.type === 'type_identifier') {
             typeName = getNodeText(bound, this.source);
             posNode = bound;
           } else if (bound.type === 'generic_type') {
@@ -5547,13 +5646,15 @@ export class TreeSitterExtractor {
           }
 
           if (typeName && posNode) {
-            this.unresolvedReferences.push({
+            const ref: UnresolvedReference = {
               fromNodeId: classId,
               referenceName: typeName,
               referenceKind: 'extends',
               line: posNode.startPosition.row + 1,
               column: posNode.startPosition.column,
-            });
+            };
+            this.unresolvedReferences.push(ref);
+            this.rattleBindings?.record(ref, node);
           }
         }
       }

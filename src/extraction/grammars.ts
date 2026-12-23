@@ -33,6 +33,7 @@ const WASM_GRAMMAR_FILES: Record<GrammarLanguage, string> = {
   python: 'tree-sitter-python.wasm',
   go: 'tree-sitter-go.wasm',
   rust: 'tree-sitter-rust.wasm',
+  rattle: 'tree-sitter-rattle.wasm',
   java: 'tree-sitter-java.wasm',
   c: 'tree-sitter-c.wasm',
   cpp: 'tree-sitter-cpp.wasm',
@@ -84,6 +85,7 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.pyw': 'python',
   '.go': 'go',
   '.rs': 'rust',
+  '.rt': 'rattle',
   '.java': 'java',
   '.c': 'c',
   '.h': 'c', // Could also be C++, defaulting to C
@@ -309,6 +311,8 @@ const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   // parser.c/scanner.c sha-matched against the crates.io tarball. Replaces the
   // 2023-era tree-sitter-wasms build (ABI 14 → 15).
   'rust',
+  // christopherkarani/rattle-editors @ 9141610, ABI 14 (MIT). AnTT stays opaque.
+  'rattle',
   // R7b (Ruby kernel port prep): tree-sitter-ruby v0.23.1 (71bd32f),
   // parser.c/scanner.c sha-matched against the crates.io tarball. Replaces the
   // ^0.20.1 tree-sitter-wasms build. Content bump only — the tag's checked-in
@@ -629,6 +633,7 @@ export function getLanguageDisplayName(language: Language): string {
     python: 'Python',
     go: 'Go',
     rust: 'Rust',
+    rattle: 'Rattle',
     r: 'R',
     java: 'Java',
     c: 'C',
