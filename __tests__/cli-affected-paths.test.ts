@@ -26,8 +26,8 @@ import { CodeGraph } from '../src';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 
-function affected(cwd: string, arg: string): string[] {
-  const out = execFileSync(process.execPath, [BIN, 'affected', arg, '--quiet', '-p', cwd], {
+function affected(cwd: string, arg: string, ...extra: string[]): string[] {
+  const out = execFileSync(process.execPath, [BIN, 'affected', arg, ...extra, '--quiet', '-p', cwd], {
     encoding: 'utf-8',
     env: { ...process.env, SPANNERCG_NO_DAEMON: '1', SPANNERCG_WASM_RELAUNCHED: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -67,5 +67,44 @@ describe('spannercg affected — input path normalization (#825)', () => {
     // Both of these returned [] before the normalization fix.
     expect(affected(tempDir, './src/util.ts')).toEqual(expected);
     expect(affected(tempDir, path.join(tempDir, 'src/util.ts'))).toEqual(expected);
+  });
+});
+
+describe('spannercg affected — test directories at the repository root (#35)', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-affected-root-'));
+    const write = (rel: string, body: string) => {
+      fs.mkdirSync(path.dirname(path.join(tempDir, rel)), { recursive: true });
+      fs.writeFileSync(path.join(tempDir, rel), body);
+    };
+    write('src/util.ts', 'export function util(x: number){ return x + 1; }\n');
+    // None of these names match `.test.` or `.spec.`, so only the directory decides.
+    for (const rel of ['tests/check.ts', '__tests__/check.ts', 'e2e/flow.ts', 'spec/unit.ts', 'nottests/fake.ts']) {
+      write(rel, "import { util } from '../src/util';\nutil(1);\n");
+    }
+    write('pkg/tests/nested.ts', "import { util } from '../../src/util';\nutil(1);\n");
+    const cg = CodeGraph.initSync(tempDir);
+    await cg.indexAll();
+    cg.close();
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('finds tests under a test directory that starts the path, not only a nested one', () => {
+    expect(affected(tempDir, 'src/util.ts')).toEqual([
+      '__tests__/check.ts',
+      'e2e/flow.ts',
+      'pkg/tests/nested.ts',
+      'spec/unit.ts',
+      'tests/check.ts',
+    ]);
+  });
+
+  it('still lets an explicit --filter decide', () => {
+    expect(affected(tempDir, 'src/util.ts', '--filter', 'pkg/**')).toEqual(['pkg/tests/nested.ts']);
   });
 });
