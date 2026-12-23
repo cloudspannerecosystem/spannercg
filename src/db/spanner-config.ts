@@ -25,6 +25,7 @@
  * attach-resolver.ts for both the reader and writer resolution.
  */
 
+import { createHash } from 'node:crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { PROJECT_CONFIG_FILENAME } from '../project-config';
@@ -148,14 +149,24 @@ export function shouldStoreSource(
 
 /**
  * Default database id for a repo: `cg-<repoId>`, lowercased, illegal
- * characters (including the `/` of an owner/repo slug) folded to `-`,
- * trimmed to Spanner's 30-char database-id limit. (Ids must start with a
+ * characters (including the `/` of an owner/repo slug) folded to `-`.
+ * Names over Spanner's 30-char limit are shortened to make room for a
+ * hyphen and a 12-character hash of the full repo ID. (Ids must start with a
  * letter — the `cg-` prefix guarantees it.) Used for FIRST onboarding;
  * after that the registry row's `graph_database` is authoritative.
  */
 export function defaultSpannerDatabaseId(repoId: string): string {
-  const base = repoId.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
-  return `cg-${base}`.slice(0, 30).replace(/-+$/, '');
+  const maxLength = 30;
+  const base = repoId.toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  const name = `cg-${base}`;
+
+  if (name.length <= maxLength) return name.replace(/-+$/, '');
+
+  const suffix = createHash('sha256').update(repoId).digest('hex').slice(0, 12);
+  const prefix = name.slice(0, maxLength - suffix.length - 1).replace(/-+$/, '');
+  return `${prefix}-${suffix}`;
 }
 
 /** Registry coordinates + repo identity for the write path. */
