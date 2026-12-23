@@ -3463,14 +3463,15 @@ program
 
       const maxDepth = parseInt(options.depth || '5', 10);
 
-      // Common test file patterns
+      // Common test file patterns. Paths are project-relative, so a test
+      // directory can also start the path (`tests/x.py`, not only `pkg/tests/x.py`).
       const defaultTestPatterns = [
         /\.spec\./,
         /\.test\./,
-        /\/__tests__\//,
-        /\/tests?\//,
-        /\/e2e\//,
-        /\/spec\//,
+        /(?:^|\/)__tests__\//,
+        /(?:^|\/)tests?\//,
+        /(?:^|\/)e2e\//,
+        /(?:^|\/)spec\//,
       ];
 
       // Custom filter pattern
