@@ -1691,7 +1691,7 @@ program
           const queries = (eCg as unknown as { queries: import('../db/queries').QueryBuilder }).queries;
           let h;
           try {
-            h = await hydrateScratchFromRemote({ queries, store, projectRoot: projectPath });
+            h = await hydrateScratchFromRemote({ queries, store, projectRoot: projectPath, scipIndexPath });
           } catch (err) {
             const code = (err as { grpcCode?: number }).grpcCode ?? (err as { code?: number }).code;
             if (code === 5) {
