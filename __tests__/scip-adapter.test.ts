@@ -322,6 +322,36 @@ fn run(store: &Store) {
     expect(importEdges.length).toBeGreaterThan(0);
   });
 
+  // #53: SCIP has no notion of a route, so nothing else can restore this edge.
+  it.each(['index', 'sync'])('keeps route → handler edges when the overlay arrives via %s', async (via) => {
+    const dir = createTempDir();
+    fs.writeFileSync(path.join(dir, 'package.json'), '{"dependencies":{"@nestjs/common":"^10.0.0"}}');
+    fs.writeFileSync(path.join(dir, 'user.controller.ts'), `import { Controller, Post } from "@nestjs/common";
+@Controller("users")
+export class UserController {
+  @Post("create")
+  create() { return "a"; }
+}
+`);
+    const scipPath = path.join(dir, 'index.scip');
+    const create = 'scip-typescript npm test 1.0.0 `user.controller.ts`/UserController#create().';
+    fs.writeFileSync(scipPath, index([document('user.controller.ts', [occurrence(4, 2, 8, create, 1)])]));
+    const cg = await CodeGraph.init(dir, { index: false });
+    cleanups.push(() => { cg.destroy(); fs.rmSync(dir, { recursive: true, force: true }); });
+    if (via === 'index') {
+      await cg.indexAll({ scipIndexPath: scipPath });
+    } else {
+      await cg.indexAll();
+      await cg.sync({ scipIndexPath: scipPath });
+    }
+
+    const queries = (cg as unknown as { queries: import('../src/db/queries').QueryBuilder }).queries;
+    const nodes = queries.getNodesByFile('user.controller.ts');
+    const route = nodes.find((n) => n.kind === 'route')!;
+    const handler = nodes.find((n) => n.kind === 'method' && n.name === 'create')!;
+    expect(await cg.getOutgoingEdges(route.id)).toMatchObject([{ kind: 'references', target: handler.id }]);
+  });
+
   it('is deterministic and idempotent on re-apply', async () => {
     const { dir, cg, scipPath } = await indexedProject();
     cleanups.push(() => { cg.destroy(); fs.rmSync(dir, { recursive: true, force: true }); });

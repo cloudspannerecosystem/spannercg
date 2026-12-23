@@ -2392,11 +2392,18 @@ export class QueryBuilder {
    * the file's sole cross-file resolver). Import/export refs are kept — the
    * import-resolver path owns those and SCIP occurrences at import sites sit
    * outside any container node, so consuming them would lose `imports` edges.
+   * Refs from `route` nodes are kept too: SCIP has no routes, so only the
+   * framework resolver can link a route to its handler (#53).
    */
   deleteUnresolvedByFile(filePath: string): number {
     const result = this.db
-      .prepare("DELETE FROM unresolved_refs WHERE file_path = ? AND reference_kind NOT IN ('imports', 'exports')")
-      .run(filePath);
+      .prepare(`
+        DELETE FROM unresolved_refs
+        WHERE file_path = ?
+          AND reference_kind NOT IN ('imports', 'exports')
+          AND from_node_id NOT IN (SELECT id FROM nodes WHERE file_path = ? AND kind = 'route')
+      `)
+      .run(filePath, filePath);
     return Number(result.changes ?? 0);
   }
 
@@ -2889,7 +2896,7 @@ export class QueryBuilder {
    * restoring the partition invariant: covered files carry no heuristic
    * name-matcher edges because the SCIP overlay is their sole cross-file
    * resolver (matching `deleteUnresolvedByFile`, which keeps `imports` /
-   * `exports` for the import-resolver). Structural edges (`contains`,
+   * `exports` for the import-resolver, and refs from `route` nodes). Structural edges (`contains`,
    * `exports`), `imports`, `scip` edges, and synthesized bridges
    * (`synthesizedBy`) are untouched.
    *
@@ -2909,7 +2916,7 @@ export class QueryBuilder {
           AND kind NOT IN ('contains', 'imports', 'exports')
           AND json_extract(metadata, '$.resolvedBy') IS NOT NULL
           AND json_extract(metadata, '$.synthesizedBy') IS NULL
-          AND source IN (SELECT n.id FROM nodes n WHERE n.file_path IN (SELECT value FROM json_each(?)))
+          AND source IN (SELECT n.id FROM nodes n WHERE n.kind <> 'route' AND n.file_path IN (SELECT value FROM json_each(?)))
       `)
       .run(JSON.stringify(filePaths));
     return Number(result.changes ?? 0);
