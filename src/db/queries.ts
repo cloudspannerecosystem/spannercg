@@ -205,6 +205,10 @@ export class QueryBuilder {
   // Set once by the SpannerCG instance; empty by default (no down-weighting).
   private projectNameTokens: Set<string> = new Set();
 
+  /** True when this database holds only the part of the graph that a stateless
+   *  sync pulled from the remote, so totals over it are not the repo's. */
+  partialGraph = false;
+
   // Node cache for frequently accessed nodes (LRU-style, max 1000 entries)
   private nodeCache: Map<string, Node> = new Map();
   private readonly maxCacheSize = 1000;
