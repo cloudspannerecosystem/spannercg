@@ -114,9 +114,9 @@ describe.runIf(ENABLED)('spannercg: local index → push → attach', () => {
   let attached: CodeGraph | null = null;
   const saved: Record<string, string | undefined> = {};
 
-  beforeAll(async (ctx) => {
+  beforeAll(async () => {
     if (!USE_CLOUD) {
-      await requireOrSkipOmni(ctx);
+      await requireOrSkipOmni();
     }
 
     // Coordinates live OFF-repo: pin the exact target database via env

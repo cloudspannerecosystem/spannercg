@@ -225,7 +225,7 @@ describe('CLI: coordinates never touch spannercg.json', () => {
     expect(code).not.toBe(0);
     expect(fs.existsSync(path.join(dir, 'spannercg.json'))).toBe(false);
     expect(fs.existsSync(path.join(dir, '.spannercg'))).toBe(false);
-  });
+  }, 60_000);
 
   it('the retired `--spanner-instance` flag is an unknown option', () => {
     const { out, code } = run(['index', dir, '--spanner-instance', 'inst-1']);

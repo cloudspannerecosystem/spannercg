@@ -261,7 +261,7 @@ describe('checkOmniHealth & ensureOmniHealthy (/grpc.health.v1.Health/Check)', (
     };
   }
 
-  it('SERVING (1) resolves ok: true, caches per process, and re-runs after UNAVAILABLE error', async () => {
+  it('caches successful health checks and re-probes after connection errors', async () => {
     let calls = 0;
     const srv = await startFakeHealthServer((_call, cb) => {
       calls++;
@@ -275,10 +275,17 @@ describe('checkOmniHealth & ensureOmniHealthy (/grpc.health.v1.Health/Check)', (
       await ensureOmniHealthy(srv.endpoint);
       expect(calls).toBe(1);
 
-      // An UNAVAILABLE RPC failure invalidates the cache so the next check probes again:
-      recordOmniRpcError(srv.endpoint, { code: grpc.status.UNAVAILABLE, message: '14 UNAVAILABLE' });
+      recordOmniRpcError(srv.endpoint, new Error('invalid query'));
+      await ensureOmniHealthy(srv.endpoint);
+      expect(calls).toBe(1);
+
+      recordOmniRpcError(srv.endpoint, 'socket hang up');
       await ensureOmniHealthy(srv.endpoint);
       expect(calls).toBe(2);
+
+      recordOmniRpcError(srv.endpoint, { code: grpc.status.UNAVAILABLE, message: '14 UNAVAILABLE' });
+      await ensureOmniHealthy(srv.endpoint);
+      expect(calls).toBe(3);
     } finally {
       await srv.close();
     }

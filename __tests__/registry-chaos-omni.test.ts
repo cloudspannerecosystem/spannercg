@@ -75,9 +75,9 @@ function run(extra: Record<string, string> = {}): Promise<{ code: number | null;
   });
 }
 
-beforeAll(async (ctx) => {
+beforeAll(async () => {
   if (RUNS <= 0) return;
-  await requireOrSkipOmni(ctx);
+  await requireOrSkipOmni();
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-chaos-'));
   const suffix = process.pid % 10000;
   graphDb = `cg-it-chaos-${suffix}`;

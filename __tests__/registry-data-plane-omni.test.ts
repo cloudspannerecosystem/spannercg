@@ -27,8 +27,8 @@ import { parseScipSymbol, symbolHash } from '../src/registry/symbol-parser';
 import type { QueryBuilder } from '../src/db/queries';
 import { describeOmni, omniRegistryCoords, requireOrSkipOmni } from './helpers/omni-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
+  await requireOrSkipOmni();
   await initGrammars();
   await loadAllGrammars();
 });

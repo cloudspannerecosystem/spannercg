@@ -77,8 +77,8 @@ function writeCorpus(dir: string, files: Record<string, { fn: string; line: numb
 }
 
 describeOmni('weeks-drift chain: graph + registry stay aligned (local Omni)', () => {
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
+    await requireOrSkipOmni();
     await initGrammars();
     await loadAllGrammars();
   });

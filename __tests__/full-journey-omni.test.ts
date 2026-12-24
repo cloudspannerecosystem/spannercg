@@ -125,8 +125,8 @@ describeOmni('clean-room full journey (Omni): setup → census → index → syn
     return stdout + stderr;
   }
 
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
+    await requireOrSkipOmni();
     for (const k of ENV_KEYS) {
       saved[k] = process.env[k];
       if (k !== 'PATH') delete process.env[k];

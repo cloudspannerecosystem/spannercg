@@ -17,8 +17,8 @@ import { it, expect, beforeAll } from 'vitest';
 import { SpannerStore } from '../src/db/spanner-store';
 import { describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
+  await requireOrSkipOmni();
 });
 
 describeOmni('registry plumbing: CAS + guarded stamp (Omni)', () => {

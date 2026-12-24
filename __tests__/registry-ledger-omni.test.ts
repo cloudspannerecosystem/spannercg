@@ -17,8 +17,8 @@ import { RegistryStore } from '../src/registry/registry-store';
 import { JobLedger, HeartbeatRunner, newJobId } from '../src/registry/job-ledger';
 import { describeOmni, omniRegistryCoords, requireOrSkipOmni } from './helpers/omni-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
+  await requireOrSkipOmni();
 });
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
