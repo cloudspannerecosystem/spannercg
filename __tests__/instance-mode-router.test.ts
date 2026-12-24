@@ -76,4 +76,29 @@ describe('instance-mode cross-repo router (task #62)', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('keeps the same router when another session starts without a project', async () => {
+    // Replacing the router closes the repos it has open, so every
+    // `spannercg explore --repo` call would reopen the graph from cold.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-instmode-'));
+    const engine = new MCPEngine();
+    const router = () => (engine.getToolHandler() as unknown as { repoRouter: unknown }).repoRouter;
+    try {
+      await engine.ensureInitialized(dir);
+      const first = router();
+      expect(first).toBeTruthy();
+      await engine.ensureInitialized(dir);
+      expect(router()).toBe(first);
+
+      // A different instance still gets a new router.
+      process.env.SPANNERCG_SPANNER_ENDPOINT = '127.0.0.1:2';
+      __clearAttachCachesForTests();
+      await engine.ensureInitialized(dir);
+      expect(router()).toBeTruthy();
+      expect(router()).not.toBe(first);
+    } finally {
+      engine.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

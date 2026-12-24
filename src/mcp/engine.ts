@@ -78,6 +78,8 @@ export class MCPEngine {
   // project is open — workers each hold their own WAL read connection.
   private queryPool: QueryPool | null = null;
   private configChecked = false;
+  /** Coordinates the bound router was built from; null when none is bound. */
+  private routerKey: string | null = null;
   private configMtimeMs: number | null = null;
 
   constructor(opts: MCPEngineOptions = {}) {
@@ -244,11 +246,18 @@ export class MCPEngine {
     this.configMtimeMs = this.readConfigMtimeMs();
     try {
       const coords = resolveRegistryCoords();
+      // Every session that finds no local project lands here again. A new router
+      // for the same instance would close the repos the last one had open, so
+      // each `spannercg explore --repo` call paid the full cold open.
+      const key = coords ? JSON.stringify(coords) : null;
+      if (key !== null && key === this.routerKey) return;
       const router = coords ? new RepoRouter(coords) : null;
       this.toolHandler.setRepoRouter(router);
+      this.routerKey = key;
       router?.warm(); // background list fetch so initialize's note is warm
     } catch {
       this.toolHandler.setRepoRouter(null);
+      this.routerKey = null;
     }
   }
 
