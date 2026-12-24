@@ -80,3 +80,16 @@ describe('vocabRowsForNode', () => {
     expect(SpannerStore.vocabRowsForNode({ name: 'lodash', kind: 'import' })).toEqual([]);
   });
 });
+
+// Issue #25: FORCE_INDEX=_BASE_TABLE on 2-hop neighborhood legs forces full edge
+// scans on Spanner Omni (~2-4 min on a ~700k-edge repo) while Cloud Spanner
+// benefits from the hint. Keep the hint for cloud, drop it for omni.
+describe('neighborhoodEdgeHint', () => {
+  it('drops the base-table hint on omni to avoid full edge scans', () => {
+    expect(SpannerStore.neighborhoodEdgeHint('omni')).toBe('');
+  });
+
+  it('keeps the base-table hint on cloud spanner', () => {
+    expect(SpannerStore.neighborhoodEdgeHint('cloud')).toBe('@{FORCE_INDEX=_BASE_TABLE}');
+  });
+});

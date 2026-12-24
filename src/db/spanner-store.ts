@@ -2909,13 +2909,26 @@ export class SpannerStore implements GraphStore {
   }
 
   /**
+   * Edge-traversal hint for the 2-hop neighborhood probes.
+   *
+   * On Cloud Spanner the base-table hint keeps the six-leg plan stable (the
+   * undirected quantifier form was 10-15s on hub anchors; this shape is 165-
+   * 900ms). On Spanner Omni the same hint forces full edge scans on 2-hop legs
+   * (2-4 min on a ~700k-edge repo) while the default plan uses
+   * idx_edges_target_kind and returns identical results in seconds (issue #25).
+   */
+  static neighborhoodEdgeHint(backend: SpannerBackendKind): string {
+    return backend === 'omni' ? '' : '@{FORCE_INDEX=_BASE_TABLE}';
+  }
+
+  /**
    * The ≤2-hop mixed-direction neighborhood of MANY anchors in one wave —
    * six direction-sequence legs, each covering every anchor via UNNEST, so
    * the whole prefetch is 6 queries regardless of anchor count.
    */
   async gqlNeighborhoodIdsMulti(ids: string[]): Promise<string[]> {
     if (ids.length === 0) return [];
-    const H = '@{FORCE_INDEX=_BASE_TABLE}';
+    const H = SpannerStore.neighborhoodEdgeHint(this.profile.backend);
     const legs = [
       `MATCH TRAIL (a:Symbol WHERE a.id IN UNNEST(@ids))-[${H}e:Ref]->(n:Symbol) RETURN DISTINCT n.id`,
       `MATCH TRAIL (a:Symbol WHERE a.id IN UNNEST(@ids))<-[${H}e:Ref]-(n:Symbol) RETURN DISTINCT n.id`,
@@ -2940,7 +2953,7 @@ export class SpannerStore implements GraphStore {
    * measured 10-15s on hub anchors, this form 165-900ms).
    */
   async gqlNeighborhoodIds(id: string): Promise<string[]> {
-    const H = '@{FORCE_INDEX=_BASE_TABLE}';
+    const H = SpannerStore.neighborhoodEdgeHint(this.profile.backend);
     const legs = [
       `MATCH TRAIL (a:Symbol WHERE a.id = @id)-[${H}e:Ref]->(n:Symbol) RETURN DISTINCT n.id`,
       `MATCH TRAIL (a:Symbol WHERE a.id = @id)<-[${H}e:Ref]-(n:Symbol) RETURN DISTINCT n.id`,
