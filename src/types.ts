@@ -124,6 +124,7 @@ export const LANGUAGES = [
   'vbnet',
   'erlang',
   'terraform',
+  'verilog',
   'unknown',
 ] as const;
 
@@ -344,7 +345,8 @@ export interface ExtractionError {
  * becomes an edge kind: resolution maps it to a `references` edge targeting
  * function/method nodes only (see `matchFunctionRef`).
  */
-export type ReferenceKind = EdgeKind | 'function_ref';
+// Verilog generate sites keep their syntax through unresolved-ref storage.
+export type ReferenceKind = EdgeKind | 'function_ref' | 'verilog_generated_instance';
 
 /**
  * A reference that couldn't be resolved during extraction

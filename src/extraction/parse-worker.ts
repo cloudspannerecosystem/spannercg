@@ -24,7 +24,7 @@ try {
 import { parentPort } from 'worker_threads';
 import { createHash } from 'crypto';
 import { extractFromSource } from './tree-sitter';
-import { detectLanguage, loadGrammarsForLanguages, resetParser } from './grammars';
+import { detectLanguage, isGrammarLoaded, loadGrammarsForLanguages, resetParser } from './grammars';
 import { tryKernelExtractRaw } from './kernel';
 import { getAllFrameworkResolvers, getApplicableFrameworks } from '../resolution/frameworks';
 import type { Language, ExtractionResult } from '../types';
@@ -91,6 +91,10 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
       // spannercg.json extension overrides) and sends it; fall back to detection
       // for older callers / safety.
       const language = msg.language ?? detectLanguage(filePath!, content);
+      // .v alone cannot distinguish Verilog from Rocq or V at pool startup.
+      if (language === 'verilog' && !isGrammarLoaded(language)) {
+        await loadGrammarsForLanguages([language], msg.grammarBuffers);
+      }
 
       // Kernel deferred-decode fast path: ship the file's tables as flat
       // buffers and decode at the STORE boundary, so the main thread never

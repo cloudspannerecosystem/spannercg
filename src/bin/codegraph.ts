@@ -57,6 +57,8 @@ import { extractProseCandidates } from '../search/identifier-segments';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
 import { createShimmerProgress } from '../ui/shimmer-progress';
 import { getGlyphs } from '../ui/glyphs';
+import { rtlInstanceLabel, rtlImpactNote, symbolKind } from '../ui/verilog';
+import type { Edge, Node as GraphNode } from '../types';
 import { ansiColorsEnabled } from '../ui/color';
 
 import {
@@ -3108,6 +3110,17 @@ program
     }
   });
 
+function traversalRow(node: GraphNode, json = false, edge?: Edge) {
+  return {
+    name: node.name,
+    kind: json ? node.kind : symbolKind(node),
+    decorators: json && node.language === 'verilog' ? node.decorators : undefined,
+    filePath: node.filePath,
+    startLine: node.startLine,
+    relationship: edge && rtlInstanceLabel(edge),
+  };
+}
+
 /**
  * spannercg callers <symbol>
  *
@@ -3147,7 +3160,7 @@ program
       }
 
       const seen = new Set<string>();
-      const allCallers: Array<{ name: string; kind: string; filePath: string; startLine?: number }> = [];
+      const allCallers: Array<ReturnType<typeof traversalRow>> = [];
 
       for (const match of matches) {
         const exactMatch = match.node.name === symbol || match.node.name.endsWith(`.${symbol}`) || match.node.name.endsWith(`::${symbol}`);
@@ -3155,7 +3168,7 @@ program
         for (const c of await cg.getCallers(match.node.id)) {
           if (!seen.has(c.node.id)) {
             seen.add(c.node.id);
-            allCallers.push({ name: c.node.name, kind: c.node.kind, filePath: c.node.filePath, startLine: c.node.startLine });
+            allCallers.push(traversalRow(c.node, options.json, c.edge));
           }
         }
       }
@@ -3165,7 +3178,7 @@ program
         for (const c of await cg.getCallers(matches[0].node.id)) {
           if (!seen.has(c.node.id)) {
             seen.add(c.node.id);
-            allCallers.push({ name: c.node.name, kind: c.node.kind, filePath: c.node.filePath, startLine: c.node.startLine });
+            allCallers.push(traversalRow(c.node, options.json, c.edge));
           }
         }
       }
@@ -3181,8 +3194,9 @@ program
         for (const node of limited) {
           const loc = node.startLine ? `:${node.startLine}` : '';
           console.log(
-            chalk.cyan(node.kind.padEnd(12)) +
-            chalk.white(node.name)
+            chalk.cyan(node.kind.padEnd(Math.max(12, node.kind.length + 1))) +
+            chalk.white(node.name) +
+            (node.relationship ? chalk.dim(' — ' + node.relationship) : '')
           );
           console.log(chalk.dim(`  ${node.filePath}${loc}`));
           console.log();
@@ -3231,7 +3245,7 @@ program
       }
 
       const seen = new Set<string>();
-      const allCallees: Array<{ name: string; kind: string; filePath: string; startLine?: number }> = [];
+      const allCallees: Array<ReturnType<typeof traversalRow>> = [];
 
       for (const match of matches) {
         const exactMatch = match.node.name === symbol || match.node.name.endsWith(`.${symbol}`) || match.node.name.endsWith(`::${symbol}`);
@@ -3239,7 +3253,7 @@ program
         for (const c of await cg.getCallees(match.node.id)) {
           if (!seen.has(c.node.id)) {
             seen.add(c.node.id);
-            allCallees.push({ name: c.node.name, kind: c.node.kind, filePath: c.node.filePath, startLine: c.node.startLine });
+            allCallees.push(traversalRow(c.node, options.json, c.edge));
           }
         }
       }
@@ -3248,7 +3262,7 @@ program
         for (const c of await cg.getCallees(matches[0].node.id)) {
           if (!seen.has(c.node.id)) {
             seen.add(c.node.id);
-            allCallees.push({ name: c.node.name, kind: c.node.kind, filePath: c.node.filePath, startLine: c.node.startLine });
+            allCallees.push(traversalRow(c.node, options.json, c.edge));
           }
         }
       }
@@ -3264,8 +3278,9 @@ program
         for (const node of limited) {
           const loc = node.startLine ? `:${node.startLine}` : '';
           console.log(
-            chalk.cyan(node.kind.padEnd(12)) +
-            chalk.white(node.name)
+            chalk.cyan(node.kind.padEnd(Math.max(12, node.kind.length + 1))) +
+            chalk.white(node.name) +
+            (node.relationship ? chalk.dim(' — ' + node.relationship) : '')
           );
           console.log(chalk.dim(`  ${node.filePath}${loc}`));
           console.log();
@@ -3330,18 +3345,23 @@ Runs against THIS project's index by default; pass --repo to analyze a repo inde
       }
 
       // Merge impact subgraphs across all exact-matching symbols
-      const mergedNodes = new Map<string, { name: string; kind: string; filePath: string; startLine?: number }>();
+      type AffectedNode = ReturnType<typeof traversalRow> & { verilogGenerate?: boolean };
+      const mergedNodes = new Map<string, AffectedNode>();
       const seenEdges = new Set<string>();
       let edgeCount = 0;
+      let hasRtlInstances = false;
+      const generated = new Set<string>();
 
       for (const match of matches) {
         const exactMatch = match.node.name === symbol || match.node.name.endsWith(`.${symbol}`) || match.node.name.endsWith(`::${symbol}`);
         if (!exactMatch && matches.length > 1) continue;
         const impact = await cg.getImpactRadius(match.node.id, depth);
         for (const [id, n] of impact.nodes) {
-          mergedNodes.set(id, { name: n.name, kind: n.kind, filePath: n.filePath, startLine: n.startLine });
+          mergedNodes.set(id, traversalRow(n, options.json));
         }
         for (const e of impact.edges) {
+          if (rtlInstanceLabel(e)) hasRtlInstances = true;
+          if (e.metadata?.verilogGenerate) generated.add(e.source);
           const key = `${e.source}->${e.target}:${e.kind}`;
           if (!seenEdges.has(key)) {
             seenEdges.add(key);
@@ -3354,10 +3374,17 @@ Runs against THIS project's index by default; pass --repo to analyze a repo inde
       if (mergedNodes.size === 0 && matches[0]) {
         const impact = await cg.getImpactRadius(matches[0].node.id, depth);
         for (const [id, n] of impact.nodes) {
-          mergedNodes.set(id, { name: n.name, kind: n.kind, filePath: n.filePath, startLine: n.startLine });
+          mergedNodes.set(id, traversalRow(n, options.json));
         }
         edgeCount = impact.edges.length;
+        hasRtlInstances = impact.edges.some(rtlInstanceLabel);
+        for (const e of impact.edges) if (e.metadata?.verilogGenerate) generated.add(e.source);
       }
+      for (const id of generated) {
+        const parent = mergedNodes.get(id);
+        if (parent) parent.verilogGenerate = true;
+      }
+      const note = hasRtlInstances ? rtlImpactNote(generated.size > 0) : undefined;
 
       if (options.json) {
         console.log(JSON.stringify({
@@ -3365,18 +3392,21 @@ Runs against THIS project's index by default; pass --repo to analyze a repo inde
           depth,
           nodeCount: mergedNodes.size,
           edgeCount,
+          note,
           affected: Array.from(mergedNodes.values()),
         }, null, 2));
       } else if (mergedNodes.size === 0) {
         info(`No affected symbols found for "${symbol}"`);
       } else {
-        console.log(chalk.bold(`\nImpact of changing "${symbol}" — ${mergedNodes.size} affected symbols:\n`));
+        const label = generated.size ? 'potentially affected' : 'affected';
+        console.log(chalk.bold(`\nImpact of changing "${symbol}" — ${mergedNodes.size} ${label} symbols:\n`));
 
+        if (note) console.log(chalk.dim(note));
         // Group by file
-        const byFile = new Map<string, Array<{ name: string; kind: string; startLine?: number }>>();
+        const byFile = new Map<string, AffectedNode[]>();
         for (const node of mergedNodes.values()) {
           const list = byFile.get(node.filePath) || [];
-          list.push({ name: node.name, kind: node.kind, startLine: node.startLine });
+          list.push(node);
           byFile.set(node.filePath, list);
         }
 
@@ -3384,7 +3414,8 @@ Runs against THIS project's index by default; pass --repo to analyze a repo inde
           console.log(chalk.cyan(file));
           for (const node of nodes) {
             const loc = node.startLine ? `:${node.startLine}` : '';
-            console.log(`  ${chalk.dim(node.kind.padEnd(12))}${node.name}${chalk.dim(loc)}`);
+            const suffix = node.verilogGenerate ? ' (includes unevaluated generate sites)' : '';
+            console.log(`  ${chalk.dim(node.kind.padEnd(Math.max(12, node.kind.length + 1)))}${node.name}${chalk.dim(loc + suffix)}`);
           }
           console.log();
         }

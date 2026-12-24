@@ -59,10 +59,15 @@ export interface ParseTask {
   content: string;
   language: Language;
   frameworkNames?: string[];
+  /** Lazy grammar bytes, sent only to workers that still need them. */
+  grammarBuffers?: Record<string, Uint8Array>;
 }
 
 /** Default upper bound on the pool size derived from the core count. */
 const DEFAULT_PARSE_POOL_CAP = 8;
+// The SystemVerilog parser adds about 80 MiB to a worker. Limit the
+// number of heaps holding it without shrinking the pool for other files.
+const MAX_RTL_WORKERS = 2;
 /** Hard ceiling on pool size regardless of an explicit env override. */
 const MAX_PARSE_POOL_SIZE = 16;
 /** Parses a worker performs before it's recycled to reclaim WASM heap. */
@@ -117,15 +122,16 @@ export function resolveParseTimeoutMs(envVal: string | undefined): number {
   return DEFAULT_PARSE_TIMEOUT_MS;
 }
 
-export function resolveParsePoolSize(envVal: string | undefined, cpuCount: number): number {
+export function resolveParsePoolSize(envVal: string | undefined, cpuCount: number, rtlOnly = false): number {
+  const limit = rtlOnly ? MAX_RTL_WORKERS : MAX_PARSE_POOL_SIZE;
   if (envVal !== undefined && envVal !== '') {
     const n = Number(envVal);
     if (Number.isFinite(n) && n >= 0) {
-      return Math.max(1, Math.min(Math.floor(n), MAX_PARSE_POOL_SIZE));
+      return Math.max(1, Math.min(Math.floor(n), limit));
     }
     // non-numeric / negative → fall through to the default
   }
-  return Math.max(1, Math.min(cpuCount - 1, DEFAULT_PARSE_POOL_CAP));
+  return Math.max(1, Math.min(cpuCount - 1, DEFAULT_PARSE_POOL_CAP, limit));
 }
 
 interface ParseJob {
@@ -182,6 +188,7 @@ export class ParseWorkerPool {
   private queue: ParseJob[] = [];
   private inflight = new Map<ParsePoolWorker, ParseJob>();
   private workers = new Set<ParsePoolWorker>();
+  private rtlWorkers = new Set<ParsePoolWorker>();
   // Spawned but not yet 'grammars-loaded'. Growth counts these so a single first
   // parse doesn't spawn the whole pool before the eager worker reports ready.
   private pending = new Set<ParsePoolWorker>();
@@ -342,6 +349,7 @@ export class ParseWorkerPool {
 
   private removeWorker(w: ParsePoolWorker): void {
     this.workers.delete(w);
+    this.rtlWorkers.delete(w);
     this.pending.delete(w);
     this.parseCounts.delete(w);
     this.idle = this.idle.filter((x) => x !== w);
@@ -356,6 +364,8 @@ export class ParseWorkerPool {
     job.budgetMs = timeoutMs;
     job.timer = setTimeout(() => this.onTimeout(w, job, timeoutMs), timeoutMs);
     job.timer.unref?.();
+    const firstRtl = job.task.language === 'verilog' && !this.rtlWorkers.has(w);
+    if (firstRtl) this.rtlWorkers.add(w);
     w.postMessage({
       type: 'parse',
       id: job.id,
@@ -363,6 +373,7 @@ export class ParseWorkerPool {
       content: job.task.content,
       frameworkNames: job.task.frameworkNames,
       language: job.task.language,
+      grammarBuffers: firstRtl ? job.task.grammarBuffers : undefined,
     });
   }
 
@@ -414,10 +425,27 @@ export class ParseWorkerPool {
     }
     // Dispatch queued jobs to idle workers.
     while (this.idle.length && this.queue.length) {
-      let job: ParseJob | undefined;
-      while (this.queue.length && (job = this.queue.shift()) && job.settled) job = undefined;
-      if (!job || job.settled) break;
-      const w = this.idle.pop()!;
+      if (this.queue[0]!.settled) {
+        this.queue.shift();
+        continue;
+      }
+      let jobIndex = 0;
+      let workerIndex = -1;
+      if (this.queue[0]!.task.language === 'verilog') {
+        // Reuse a warm grammar before allocating another large WASM heap.
+        workerIndex = this.idle.findIndex(w => this.rtlWorkers.has(w));
+        if (workerIndex < 0 && this.rtlWorkers.size >= MAX_RTL_WORKERS) {
+          // Both RTL workers are busy. Keep the other workers productive.
+          jobIndex = this.queue.findIndex(job => job.task.language !== 'verilog');
+          if (jobIndex < 0) break;
+        }
+      } else if (this.rtlWorkers.size) {
+        // Reserve warm workers for RTL if a plain worker is available.
+        workerIndex = this.idle.findIndex(w => !this.rtlWorkers.has(w));
+      }
+      const job = jobIndex === 0 ? this.queue.shift()! : this.queue.splice(jobIndex, 1)[0]!;
+      if (job.settled) continue;
+      const w = workerIndex < 0 ? this.idle.pop()! : this.idle.splice(workerIndex, 1)[0]!;
       this.dispatch(w, job);
     }
     // Hang-prevention: if there's queued work but nothing can ever run it (no
@@ -452,6 +480,7 @@ export class ParseWorkerPool {
     this.destroyed = true;
     const ws = [...this.workers];
     this.workers.clear();
+    this.rtlWorkers.clear();
     this.pending.clear();
     this.parseCounts.clear();
     this.idle = [];

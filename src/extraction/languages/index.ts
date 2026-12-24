@@ -41,6 +41,7 @@ import { cobolExtractor } from './cobol';
 import { vbnetExtractor } from './vbnet';
 import { erlangExtractor } from './erlang';
 import { solidityExtractor } from './solidity';
+import { verilogExtractor } from './verilog';
 import { terraformExtractor } from './terraform';
 import { arktsExtractor } from './arkts';
 import { nixExtractor } from './nix';
@@ -74,6 +75,7 @@ export const EXTRACTORS: Partial<Record<Language, LanguageExtractor>> = {
   vbnet: vbnetExtractor,
   erlang: erlangExtractor,
   solidity: solidityExtractor,
+  verilog: verilogExtractor,
   terraform: terraformExtractor,
   arkts: arktsExtractor,
   nix: nixExtractor,

@@ -414,6 +414,7 @@ export class TreeSitterExtractor {
   private valueRefScopes: Array<{ id: string; node: SyntaxNode; name: string }> = [];
   private errors: ExtractionError[] = [];
   private extractor: LanguageExtractor | null = null;
+  private readonly declarationIds?: Set<string>;
   private nodeStack: string[] = []; // Stack of parent node IDs
   // C/C++ enclosing `namespace ns { … }` names, prepended to every contained
   // symbol's qualifiedName (see visitNode). Prefix-only by design — no
@@ -453,6 +454,7 @@ export class TreeSitterExtractor {
     this.language = language || detectLanguage(filePath, source);
     this.extractor = EXTRACTORS[this.language] || null;
     this.fnRefSpec = FN_REF_SPECS[this.language];
+    if (this.extractor?.scopedNodeIds) this.declarationIds = new Set();
     this.sourceIsPreParsed = options?.sourceIsPreParsed === true;
   }
 
@@ -1015,6 +1017,10 @@ export class TreeSitterExtractor {
         skipChildren = true; // extractFunction visits children via visitFunctionBody
       }
     }
+    else if (this.extractor.moduleTypes?.includes(nodeType)) {
+      this.extractClass(node, 'module');
+      skipChildren = true;
+    }
     // Check for class declarations
     else if (this.extractor.classTypes.includes(nodeType)) {
       // Some languages reuse class_declaration for structs/enums (e.g. Swift)
@@ -1331,7 +1337,16 @@ export class TreeSitterExtractor {
       return null;
     }
 
-    const id = generateNodeId(this.filePath, kind, name, node.startPosition.row + 1);
+    const { row, column } = node.startPosition;
+    const qualifiedName = this.buildQualifiedName(name);
+    // Namesakes in different scopes can share a line. Only use the column
+    // for repeated declarations with exactly the same qualified name.
+    const idName = this.declarationIds ? qualifiedName : name;
+    let id = generateNodeId(this.filePath, kind, idName, row + 1);
+    if (this.declarationIds?.has(id)) {
+      id = generateNodeId(this.filePath, kind, idName + ':' + column, row + 1);
+    }
+    this.declarationIds?.add(id);
 
     // Some grammars (e.g. Dart) model a function/method body as a *sibling* of
     // the signature node, so the declaration node's own range is just the
@@ -1351,7 +1366,7 @@ export class TreeSitterExtractor {
       id,
       kind,
       name,
-      qualifiedName: this.buildQualifiedName(name),
+      qualifiedName,
       filePath: this.filePath,
       language: this.language,
       startLine: node.startPosition.row + 1,
@@ -1490,6 +1505,9 @@ export class TreeSitterExtractor {
       get source() { return self.source; },
       get nodeStack() { return self.nodeStack; },
       get nodes() { return self.nodes; },
+      contains: (parentId, childId) => self.edges.some(
+        e => e.kind === 'contains' && e.source === parentId && e.target === childId
+      ),
     };
   }
 
@@ -1509,7 +1527,8 @@ export class TreeSitterExtractor {
       parentNode.kind === 'interface' ||
       parentNode.kind === 'trait' ||
       parentNode.kind === 'enum' ||
-      parentNode.kind === 'module'
+      // Other extractors can use modules as class-like containers.
+      (parentNode.kind === 'module' && !this.extractor?.moduleTypes)
     );
   }
 
@@ -6712,7 +6731,9 @@ export function extractFromSource(
     // CFML never spells one in source) stays `<anonymous>`.
     const extractor = new CfmlExtractor(filePath, source, detectedLanguage);
     result = extractor.extract();
-  } else if (isFileLevelOnlyLanguage(detectedLanguage)) {
+  } else if (isFileLevelOnlyLanguage(detectedLanguage) ||
+      (fileExtension === '.v' && detectedLanguage === 'unknown')) {
+    // An ambiguous .v file without RTL syntax is skipped without a parser error.
     // No symbol extraction at this stage — files are tracked at the file-record
     // level only. Framework extractors (Drupal routing yml, Spring `@Value`
     // resolution against application.yml/application.properties) run later and
