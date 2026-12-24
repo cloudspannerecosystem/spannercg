@@ -136,15 +136,15 @@ export function renderInstanceStatus(
   return lines.join('\n');
 }
 
-export type RepoMatch =
-  | { ok: true; repo: RepoSummary }
+export type RepoMatch<T = RepoSummary> =
+  | { ok: true; repo: T }
   | { ok: false; reason: 'unknown' | 'ambiguous'; names: string[] };
 
 /**
  * Lenient repo-name resolution, mirroring the MCP router's spirit: exact id,
  * else exact tail segment, else unique substring — all case-insensitive.
  */
-export function matchRepo(repos: RepoSummary[], name: string): RepoMatch {
+export function matchRepo<T extends { identity: { repoId: string } }>(repos: T[], name: string): RepoMatch<T> {
   const q = name.toLowerCase();
   const ids = repos.map((r) => r.identity.repoId);
   const exact = repos.filter((r) => r.identity.repoId.toLowerCase() === q);

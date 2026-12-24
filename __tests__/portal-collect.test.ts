@@ -12,9 +12,10 @@
  * status derivation, the instance rollup, the compiler-verified split, and the
  * graceful-degrade path when a repo's graph DB is unreachable.
  */
-import { describe, it, expect } from 'vitest';
-import { buildPortalData, type PortalSources, type GraphSample } from '../src/portal/collect';
-import type { RegistryRepoRow, RegistryJobRow } from '../src/registry/registry-store';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { buildPortalData, collectPortalData, type PortalSources, type GraphSample } from '../src/portal/collect';
+import { SpannerStore } from '../src/db/spanner-store';
+import { RegistryStore, type RegistryRepoRow, type RegistryJobRow } from '../src/registry/registry-store';
 import type { GraphStats } from '../src/types';
 
 const NOW = Date.parse('2026-08-21T12:00:00.000Z');
@@ -199,5 +200,43 @@ describe('buildPortalData', () => {
     expect(data.instance.project).toBeNull();
     expect(data.instance.edition).toBe('OMNI');
     expect(data.instance.processingUnits).toBeNull();
+  });
+});
+
+describe('collectPortalData with onlyRepo', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  /** Collect with a fake registry of three repos; returns the graph databases opened. */
+  async function collect(onlyRepo?: string) {
+    vi.spyOn(RegistryStore, 'open').mockReturnValue({
+      listRepos: async () => ['acme/app', 'acme/api', 'other/web'].map((repo_id) =>
+        repoRow({ repo_id, graph_database: `cg-${repo_id.replace('/', '-')}` })),
+      listRecentJobs: async () => [job()],
+      getJobEvents: async () => [],
+      close: async () => undefined,
+    } as unknown as RegistryStore);
+    const opened: string[] = [];
+    vi.spyOn(SpannerStore, 'open').mockImplementation((cfg) => {
+      opened.push(cfg.database);
+      throw new Error('no backend in this test');
+    });
+    const data = await collectPortalData({
+      registry: { backend: 'omni', instance: 'default', endpoint: '127.0.0.1:1' }, project: null, nowMs: NOW, onlyRepo,
+    });
+    return { opened: opened.sort(), repos: data.repos.map((r) => r.identity.repoId).sort() };
+  }
+
+  it('opens only the graph of the repo that was asked for', async () => {
+    expect(await collect('web')).toEqual({ opened: ['cg-other-web'], repos: ['other/web'] });
+  });
+
+  it('opens no graph for an unknown or ambiguous name, but keeps the names for the message', async () => {
+    const repos = ['acme/api', 'acme/app', 'other/web'];
+    expect(await collect('nope')).toEqual({ opened: [], repos });
+    expect(await collect('acme')).toEqual({ opened: [], repos });
+  });
+
+  it('opens every graph without onlyRepo', async () => {
+    expect((await collect()).opened).toEqual(['cg-acme-api', 'cg-acme-app', 'cg-other-web']);
   });
 });
