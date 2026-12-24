@@ -147,3 +147,72 @@ describe('same-named symbols across apps (#764)', () => {
     expect(out).toContain('2 distinct definitions');
   });
 });
+
+describe('Python `from X import Y` binds to X, not a same-named symbol (#36)', () => {
+  // Each case: importer path, import line, call, module that defines the target.
+  // Every other listed file is a decoy defining the same function.
+  it.each([
+    ['bare module', 'gate.py', 'from rules import label', 'label', 'rules.py', ['archive.py']],
+    ['relative', 'pkg/gate.py', 'from .rules import label', 'label', 'pkg/rules.py', ['pkg/archive.py']],
+    ['absolute package', 'pkg/gate.py', 'from pkg.rules import label', 'label', 'pkg/rules.py', ['pkg/archive.py']],
+    ['src layout', 'tests/gate.py', 'from pkg.rules import label', 'label', 'src/pkg/rules.py', ['src/pkg/archive.py']],
+    ['package __init__', 'gate.py', 'from pkg import label', 'label', 'pkg/__init__.py', ['archive.py']],
+    ['alias', 'gate.py', 'from rules import label as tag', 'tag', 'rules.py', ['archive.py']],
+    ['parenthesized', 'gate.py', 'from rules import (\n    other,  # note\n    label,\n)', 'label', 'rules.py', ['archive.py']],
+    ['nearest root', 'b/app/gate.py', 'from app.rules import label', 'label', 'b/app/rules.py', ['a/app/rules.py']],
+  ])('%s', async (_name, importer, importLine, callee, target, decoys) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-36-'));
+    let graph: CodeGraph | undefined;
+    try {
+      const write = (rel: string, content: string) => {
+        fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+        fs.writeFileSync(path.join(dir, rel), content);
+      };
+      for (const f of [target, ...decoys]) write(f, 'class Box:\n    def label(self):\n        return 0\n\ndef label():\n    return 1\n');
+      write(importer, `${importLine}\n\ndef render():\n    return ${callee}()\n`);
+      graph = await CodeGraph.init(dir, { index: true });
+
+      const nodes = await graph.getNodesByKind('function');
+      const label = nodes.find((n) => n.name === 'label' && n.filePath === target)!;
+      const render = nodes.find((n) => n.name === 'render')!;
+      const file = (await graph.getNodesByKind('file')).find((n) => n.filePath === importer)!;
+      const targets = async (id: string, kind: string) =>
+        (await graph!.getOutgoingEdges(id)).filter((e) => e.kind === kind).map((e) => e.target);
+
+      expect(await targets(render.id, 'calls')).toEqual([label.id]);
+      const imported = await targets(file.id, 'imports');
+      expect(imported).toContain(label.id);
+      const decoyIds = nodes.filter((n) => n.name === 'label' && n !== label).map((n) => n.id);
+      expect(imported.filter((id) => decoyIds.includes(id))).toEqual([]);
+    } finally {
+      graph?.destroy();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['later top-level def', 'from rules import label\n\ndef label():\n    return 2\n', 'gate.py'],
+    ['nested def', 'from rules import label\n\ndef outer():\n    def label():\n        return 2\n    return 3\n', 'rules.py'],
+    ['except ImportError fallback', 'try:\n    from rules import label\nexcept ImportError:\n    def label():\n        return 2\n', 'rules.py'],
+  ])('local shadowing: %s', async (_name, header, target) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-36-'));
+    let graph: CodeGraph | undefined;
+    try {
+      for (const f of ['rules.py', 'archive.py']) fs.writeFileSync(path.join(dir, f), 'def label():\n    return 1\n');
+      fs.writeFileSync(path.join(dir, 'gate.py'), `${header}\ndef render():\n    return label()\n`);
+      graph = await CodeGraph.init(dir, { index: true });
+
+      const targetFiles = async (id: string, kind: string) => {
+        const edges = (await graph!.getOutgoingEdges(id)).filter((e) => e.kind === kind);
+        return Promise.all(edges.map(async (e) => (await graph!.getNode(e.target))?.filePath));
+      };
+      const render = (await graph.getNodesByKind('function')).find((n) => n.name === 'render')!;
+      const file = (await graph.getNodesByKind('file')).find((n) => n.filePath === 'gate.py')!;
+      expect(await targetFiles(render.id, 'calls')).toEqual([target]);
+      expect(await targetFiles(file.id, 'imports')).toEqual(['rules.py']);
+    } finally {
+      graph?.destroy();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
