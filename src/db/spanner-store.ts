@@ -1979,7 +1979,8 @@ export class SpannerStore implements GraphStore {
     }
   }
 
-  private async computeStats(): Promise<GraphStats> {
+  /** The totals, counted now rather than read from the last push. */
+  async computeStats(): Promise<GraphStats> {
     // Four independent aggregate scans — issued together; the by-kind scans
     // also cover the totals, and the whole result is cached (see getStats).
     const [counts, nodeKindRows, edgeKindRows, langRows] = await Promise.all([
@@ -2092,7 +2093,8 @@ export class SpannerStore implements GraphStore {
     return p;
   }
 
-  private async computeDominantFile(): Promise<{ filePath: string; edgeCount: number; nextEdgeCount: number } | null> {
+  /** Expensive on a large graph: `getDominantFile` reads the stored answer. */
+  async computeDominantFile(): Promise<{ filePath: string; edgeCount: number; nextEdgeCount: number } | null> {
     const rows = await this.q<{ file_path: string; edge_count: number }>(
       `SELECT n.file_path AS file_path, COUNT(*) AS edge_count
        FROM edges e

@@ -584,6 +584,41 @@ export async function pushFileContents(
   await store.putFileContents(entries);
 }
 
+/**
+ * The aggregates of `stampMetadata` for a stateless sync. The local graph holds
+ * only what was hydrated, so totals come from the remote graph, which is
+ * complete by now, and the rest is carried over from the previous push.
+ */
+async function stampAggregatesFromRemote(
+  store: SpannerStore,
+  queries: QueryBuilder,
+  changedFiles: string[] | undefined
+): Promise<void> {
+  if (changedFiles?.length === 0) return; // the remote values still hold
+  try {
+    await store.setMetadata('agg_graph_stats', JSON.stringify(await store.computeStats()));
+  } catch { /* advisory */ }
+  const local = new Set(queries.getFileOrderByRowid());
+  const changed = new Set(changedFiles);
+  try {
+    const raw = await store.getMetadata('agg_file_order');
+    const previous = raw ? (JSON.parse(raw) as string[] | null) : null;
+    // Re-indexed files move to the end, as they do in a full local graph.
+    // Without a usable previous order, null makes the reader fall back.
+    const order = changedFiles && previous?.length
+      ? [...previous.filter((f) => !changed.has(f)), ...[...local].filter((f) => changed.has(f))]
+      : null;
+    await store.setMetadata('agg_file_order', JSON.stringify(order));
+  } catch { /* advisory */ }
+  try {
+    const raw = await store.getMetadata('agg_dominant_file');
+    const previous = raw ? (JSON.parse(raw) as { filePath: string } | null) : null;
+    if (previous && changed.has(previous.filePath) && !local.has(previous.filePath)) {
+      await store.setMetadata('agg_dominant_file', JSON.stringify(await store.computeDominantFile()));
+    }
+  } catch { /* advisory */ }
+}
+
 /** Restore cross-file edges INTO the changed files from UNCHANGED files
  *  (deleteFiles removed them; the unchanged owners were not re-pushed).
  *  `changedSet` must be the GLOBAL changed set even under sharding — a
@@ -658,6 +693,10 @@ export async function stampMetadata(
   await store.setMetadata('store_source', shouldStoreSource(projectRoot, opts?.storeSource) ? '1' : '0');
   const head = gitHead(projectRoot);
   if (head) await store.setMetadata('indexed_commit_sha', head);
+  if (queries.partialGraph) {
+    await stampAggregatesFromRemote(store, queries, changedFiles);
+    return;
+  }
   // Per-graph aggregate constants, precomputed from the LOCAL graph (the
   // reference implementation) so attached readers never run the expensive
   // server-side aggregates: the dominant-file self-join alone measured 41s

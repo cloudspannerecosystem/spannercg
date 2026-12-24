@@ -214,7 +214,7 @@ describeOmni('level 2: stateless incremental sync (integration)', () => {
       // NO --no-local-state flag: the stateless default must engage on its own
       // (SPANNERCG_SPANNER_* env pin + no local .spannercg = CI-runner
       // signature under the machine-config model).
-      execFileSync(process.execPath, [cli, 'sync', '--quiet', dir], {
+      const runSync = () => execFileSync(process.execPath, [cli, 'sync', '--quiet', dir], {
         env: childEnv({
           SPANNERCG_SPANNER_BACKEND: 'omni',
           SPANNERCG_SPANNER_DATABASE: dbName,
@@ -223,6 +223,7 @@ describeOmni('level 2: stateless incremental sync (integration)', () => {
         stdio: 'pipe',
         timeout: 90_000,
       });
+      runSync();
       // Zero local state: no workspace left behind, and no spannercg.json
       // materialized (coordinates never get written to the repo).
       expect(fs.readdirSync(dir).sort()).toEqual(['a.ts', 'b.ts', 'd.ts']);
@@ -244,6 +245,15 @@ describeOmni('level 2: stateless incremental sync (integration)', () => {
       const remote = await store.dumpGraphForVerification();
       expect(remote.nodes).toEqual(freshNodes);
       expect(remote.edges).toEqual(freshEdges);
+
+      // The saved totals describe the whole repo, not the part that was pulled.
+      const stamped = JSON.parse((await store.getMetadata('agg_graph_stats'))!);
+      expect(stamped).toMatchObject({ nodeCount: freshNodes.length, edgeCount: freshEdges.length, fileCount: 3 });
+      expect(JSON.parse((await store.getMetadata('agg_file_order'))!)).toEqual(['b.ts', 'a.ts', 'd.ts']);
+
+      // Nor does a sync that finds nothing to do replace them.
+      runSync();
+      expect(JSON.parse((await store.getMetadata('agg_graph_stats'))!)).toEqual(stamped);
     } finally {
       await store?.dropDatabase().catch(() => undefined);
       await store?.close().catch(() => undefined);
