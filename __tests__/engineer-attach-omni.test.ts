@@ -49,8 +49,8 @@ describeOmni('engineer-attach E2E (Omni)', () => {
   const saved: Record<string, string | undefined> = {};
   const graphs: CodeGraph[] = [];
 
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
+    await requireOrSkipOmni();
 
     for (const k of ENV_KEYS) { saved[k] = process.env[k]; delete process.env[k]; }
 

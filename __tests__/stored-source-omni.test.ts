@@ -56,8 +56,8 @@ let xdgHome: string;
 const saved: Record<string, string | undefined> = {};
 
 describeOmni('stored source bodies over Omni', () => {
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
+    await requireOrSkipOmni();
 
     // Isolate coordinate resolution: scrub env pins, point the machine config
     // at an empty home. In-process resolution and spawned children both see

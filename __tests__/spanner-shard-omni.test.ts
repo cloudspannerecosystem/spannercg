@@ -30,8 +30,8 @@ import { describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni
 
 const SHARDS = 3;
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
+  await requireOrSkipOmni();
   await initGrammars();
   await loadAllGrammars();
 });

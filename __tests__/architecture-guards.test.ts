@@ -169,7 +169,7 @@ describe('architecture guards (§5.2.4)', () => {
     expect(ciYml).toContain('contents: read');
     expect(ciYml).toContain('cancel-in-progress: true');
     expect(ciYml).toContain("node: ['22.16.0', 24, 26]");
-    expect(ciYml).toContain('npx vitest run --coverage --maxWorkers=2 --minWorkers=1');
+    expect(ciYml).toMatch(/^\s*run: npx vitest run --coverage --maxWorkers=2$/m);
     expect(ciYml).toContain(`'${DEFAULT_OMNI_IMAGE_TAG}'`);
     expect(ciYml).toContain(`'2026.r5'`);
     expect(ciYml).toContain('bash scripts/ci/omni-start.sh');

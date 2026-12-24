@@ -28,8 +28,8 @@ import { pushGraphToSpanner } from '../src/db/spanner-push';
 import type { QueryBuilder } from '../src/db/queries';
 import { describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
+  await requireOrSkipOmni();
   await initGrammars();
   await loadAllGrammars();
 });

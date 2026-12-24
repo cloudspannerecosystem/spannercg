@@ -107,8 +107,8 @@ describeOmni('cross-repo MCP routing over Omni', () => {
   const saved: Record<string, string | undefined> = {};
   const dirs: string[] = [];
 
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
+    await requireOrSkipOmni();
     for (const k of ENV_KEYS) { saved[k] = process.env[k]; delete process.env[k]; }
     // Hermetic config home with NO config.json: machine coordinates resolve to
     // nothing, so the only cloud coordinates any phase sees are the writer

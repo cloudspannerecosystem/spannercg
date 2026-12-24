@@ -44,7 +44,7 @@ jobs:
         run: npm run build
 
       - name: Run unit test suite & v8 coverage on Omni modules
-        run: npx vitest run --coverage --maxWorkers=2 --minWorkers=1
+        run: npx vitest run --coverage --maxWorkers=2
 
   omni-integration:
     name: Spanner Omni Integration (${{ matrix.omni_tag }})

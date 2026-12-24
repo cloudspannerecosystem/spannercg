@@ -60,9 +60,9 @@ describe.runIf(ENABLED)('SpannerStore read-path parity with SqliteStore', () => 
     nodeById: Map<string, Node>;
   };
 
-  beforeAll(async (ctx) => {
+  beforeAll(async () => {
     if (!USE_CLOUD) {
-      await requireOrSkipOmni(ctx);
+      await requireOrSkipOmni();
     }
     // --- 1. Fixture project, indexed into SQLite the normal way. ---
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-spanner-parity-'));

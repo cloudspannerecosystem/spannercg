@@ -36,8 +36,8 @@ import type { QueryBuilder } from '../src/db/queries';
 import { OMNI_ENDPOINT, describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
 
 let xdgHome = '';
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
+  await requireOrSkipOmni();
   await initGrammars();
   await loadAllGrammars();
   xdgHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-sw-xdg-'));

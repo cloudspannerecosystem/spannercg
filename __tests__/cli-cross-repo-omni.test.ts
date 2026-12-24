@@ -95,8 +95,8 @@ function cli(cwd: string, args: string[], extraEnv?: NodeJS.ProcessEnv): string 
 }
 
 describeOmni('cross-repo --repo over Omni (CLI)', () => {
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
+    await requireOrSkipOmni();
     const dirB = makeRepo(B.gdb, B.repoId, {
       'builder.ts':
         `export function buildRequest(url: string): string {\n  return retryHook(url);\n}\n` +

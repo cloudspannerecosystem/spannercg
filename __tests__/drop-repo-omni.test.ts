@@ -109,8 +109,8 @@ let repoDir: string | undefined;
 let legacyDir: string | undefined;
 
 describeOmni('drop-repo against real Omni', () => {
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
+    await requireOrSkipOmni();
     reg = await RegistryStore.openOrCreate(cfg(REG_DB));
     await seedRepo(reg, REPO_A, GRAPH_A, 'a');
     await seedRepo(reg, REPO_B, GRAPH_B, 'b');

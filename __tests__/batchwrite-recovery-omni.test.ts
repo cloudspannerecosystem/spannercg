@@ -33,8 +33,8 @@ import {
   requireOrSkipOmni,
 } from './helpers/omni-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
+  await requireOrSkipOmni();
   await initGrammars();
   await loadAllGrammars();
 });

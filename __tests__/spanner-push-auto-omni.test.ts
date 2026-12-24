@@ -24,8 +24,8 @@ import { SpannerStore } from '../src/db/spanner-store';
 import { pushGraphToSpannerAuto } from '../src/db/spanner-push-auto';
 import { describeOmni, omniGraphConfig, requireOrSkipOmni } from './helpers/omni-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
+  await requireOrSkipOmni();
   await initGrammars();
   await loadAllGrammars();
 });

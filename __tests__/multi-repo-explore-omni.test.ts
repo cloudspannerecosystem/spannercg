@@ -136,8 +136,8 @@ describeOmni('multi-repo explore (Omni): local + remote repo param, MCP then CLI
     SPANNERCG_REGISTRY_DATABASE: REG_DB,
   } as NodeJS.ProcessEnv);
 
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
+    await requireOrSkipOmni();
     for (const k of ENV_KEYS) { saved[k] = process.env[k]; delete process.env[k]; }
     // Hermetic config home with NO config.json: machine coordinates resolve to
     // nothing — coordinates come only from the env each phase provides.

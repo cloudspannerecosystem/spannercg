@@ -116,8 +116,8 @@ describeOmni('cross-repo serving failure matrix (Omni)', () => {
   const DUPE1 = 'acme/team-a/payments';
   const DUPE2 = 'acme/team-b/payments';
 
-  beforeAll(async (ctx) => {
-    await requireOrSkipOmni(ctx);
+  beforeAll(async () => {
+    await requireOrSkipOmni();
     for (const k of ENV_KEYS) { saved[k] = process.env[k]; delete process.env[k]; }
     // Hermetic config home with NO config.json: machine coordinates resolve to
     // nothing — the only cloud coordinates any phase sees are the env pins.

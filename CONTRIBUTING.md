@@ -25,6 +25,14 @@ This project follows
 
 ## Contribution process
 
+### Development environment
+
+Use Node.js 22.16.0 or later in the 22.x series, Node.js 24, or Node.js 26
+to install development dependencies and run the tests. These are the
+versions used in CI. Vitest 5 doesn't support Node.js 25, so `npm ci`
+fails on Node.js 25 when npm's `engine-strict` setting is enabled.
+The published SpannerCG package's Node.js requirements are unchanged.
+
 ### Code reviews
 
 All submissions, including submissions by project members, require review. We

@@ -25,8 +25,8 @@ import { JobLedger, newJobId } from '../src/registry/job-ledger';
 import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
 import { OMNI_ENDPOINT, describeOmni, omniGraphConfig, omniRegistryCoords, requireOrSkipOmni } from './helpers/omni-test-env';
 
-beforeAll(async (ctx) => {
-  await requireOrSkipOmni(ctx);
+beforeAll(async () => {
+  await requireOrSkipOmni();
   await initGrammars();
   await loadAllGrammars();
 });
