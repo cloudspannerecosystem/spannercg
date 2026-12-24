@@ -2425,6 +2425,7 @@ export class CodeGraph {
         repoId: regCfg.repoId, jobId: newJobId(),
         kind: 'index',
         targetSha, artifactCarried: carriedScip || Boolean(opts?.noScip),
+        checkedHead: priorSha,
       });
       tlog(`[push-timing] registry claim: ${Date.now() - tClaim}ms`);
       if (!claim.claimed) {
@@ -2433,6 +2434,9 @@ export class CodeGraph {
             `An indexing run for '${regCfg.repoId}' is already running in another process or on another machine — ` +
             `wait for it, or if it is known-dead its heartbeat will expire and the next run takes over.`
           );
+        }
+        if (claim.reason === 'head-moved') {
+          throw new Error(`Another indexing run for '${regCfg.repoId}' just finished. Run the command again.`);
         }
         throw new ScipGuardError(
           `Repo '${regCfg.repoId}' is artifact-configured (a SCIP-carrying index completed before), but this run has no ` +
@@ -2491,7 +2495,7 @@ export class CodeGraph {
       const diff = await computePushDiff(raw, this.queries, this.spannerStore);
       tlog(`[push-timing] remote inventory + diff: ${Date.now() - tDiff}ms (${diff.remoteByPath.size} remote files)`);
       const tPlan = Date.now();
-      if (!(await ledger.persistPlannedFiles(handle, diff.allChanged))) throw new Error('fenced while persisting the plan');
+      if (!(await ledger.persistPlannedFiles(handle, [...diff.allChanged, ...diff.removed]))) throw new Error('fenced while persisting the plan');
       if (!(await ledger.transition(handle, 'PENDING', 'PUSH_GRAPH', `planned ${diff.allChanged.length}`))) {
         throw new Error('fenced before PUSH_GRAPH');
       }
@@ -2520,21 +2524,22 @@ export class CodeGraph {
       // Takeover healing (§4.3 rule 3): clean any partial/stale rows for the
       // predecessor's planned files and force-re-push them — graph side only;
       // registry groups are receipt-atomic and self-heal through their own wall.
-      const healPaths = claim.plannedHeal.filter((p) => diff.localByPath.has(p));
+      const healPaths = claim.plannedHeal; // also files this clone lacks: their rows must go
       if (healPaths.length > 0) {
         await guard();
         const tHealDel = Date.now();
         await this.spannerStore.deleteFiles(healPaths);
         tlog(`[push-timing] takeover heal: ${healPaths.length} planned files cleared in ${Date.now() - tHealDel}ms`);
+        const uploads = healPaths.filter((p) => diff.localByPath.has(p));
         const ctx = localSlabContext(raw, this.queries);
         const healNodeIds = new Set<string>();
         const tHealPush = Date.now();
-        await pushFileSlabs(raw, this.spannerStore, healPaths, ctx, healNodeIds, guard);
+        await pushFileSlabs(raw, this.spannerStore, uploads, ctx, healNodeIds, guard);
         tlog(`[push-timing] takeover heal: ${healPaths.length} planned files re-uploaded in ${Date.now() - tHealPush}ms`);
         // Stored bodies for the healed files too (E3 / task #54) — same
         // coverage rule: a re-pushed file must carry its source when opted in.
         const { pushFileContents, restoreIncomingEdges } = await import('./db/spanner-push');
-        await pushFileContents(this.spannerStore, this.projectRoot, healPaths, diff.localByPath, { storeSource: opts?.storeSource });
+        await pushFileContents(this.spannerStore, this.projectRoot, uploads, diff.localByPath, { storeSource: opts?.storeSource });
         // Restore cross-file incoming edges into healed nodes from every file
         // outside `healPaths`. Note: `pushGraphToSpanner` above already uploaded
         // `diff.changed` (`allChanged`), and `deleteFiles(healPaths)` just wiped
@@ -2543,7 +2548,7 @@ export class CodeGraph {
         // part of `healPaths`. Skipping only `healPaths` here ensures both sets
         // of incoming edges are restored, while `healPaths`' own outgoing edges
         // were already re-uploaded by `pushFileSlabs` above.
-        const healSkipSet = new Set(healPaths);
+        const healSkipSet = new Set(uploads);
         if (healSkipSet.size < diff.localByPath.size) {
           await guard();
           const tHealEdges = Date.now();
