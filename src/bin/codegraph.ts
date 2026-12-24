@@ -1936,7 +1936,7 @@ program
         const { renderInstanceStatus, renderRepoDetail, matchRepo, instanceStatusJson } = await import('../portal/text-status');
         let data;
         try {
-          data = await collectPortalData({ registry: coords, project: coords.gcpProjectId ?? null, nowMs: Date.now() });
+          data = await collectPortalData({ registry: coords, project: coords.gcpProjectId ?? null, nowMs: Date.now(), onlyRepo: options.repo });
         } catch (err) {
           const { authErrorHint } = await import('../db/spanner-preflight');
           const msg = authErrorHint(err) ?? (err instanceof Error ? err.message : String(err));
