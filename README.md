@@ -83,7 +83,7 @@ Index the target repo first. Then add a Cursor MCP server. For this project only
 }
 ```
 
-Without `SPANNERCG_MCP_TOOLS`, Cursor sees only `spannercg_explore`. The allowlist above also exposes `spannercg_node`, `spannercg_callers`, and `spannercg_impact`. On a repo with fewer than 500 indexed files, `callers` and `impact` stay hidden even with the allowlist.
+Without `SPANNERCG_MCP_TOOLS`, Cursor sees only `spannercg_explore`. The allowlist above also exposes `spannercg_node`, `spannercg_callers`, and `spannercg_impact` on a repo of any size.
 
 Windows paths in JSON need doubled backslashes, for example `D:\\git\\spannercg\\dist\\bin\\codegraph.js`. After `npm link`, `command` can be `spannercg` and `args` can be `["serve", "--mcp", "--path", "/absolute/path/to/your-repo"]`. Restart the Cursor MCP server after saving.
 

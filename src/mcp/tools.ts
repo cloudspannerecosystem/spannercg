@@ -1131,42 +1131,6 @@ export class ToolHandler {
       const stats = await this.cg.getStats();
       const budget = getExploreBudget(stats.fileCount);
 
-      // Tiny-repo tool gating: on projects under TINY_REPO_FILE_THRESHOLD
-      // files, only expose the core trio (search, node, explore) — one
-      // below even the 4-tool default: at this scale callers, too, reduces
-      // to one grep. (Historical note: the audit below ran when context and
-      // trace still existed; its "5 core tools" are today's trio.)
-      //
-      // n=2 audits ruled out cutting below 5 tools:
-      // - 3-tool gate (search + context + trace): cost regressed on
-      //   cobra/ky/sinatra. The agent fell back to raw Reads to cover
-      //   what spannercg_node + spannercg_explore would have answered.
-      // - 1-tool gate (search only): catastrophic regression — express
-      //   went from -43% WIN to +107% LOSS. With only search, the agent
-      //   can't navigate the call graph structurally and reads everything.
-      //
-      // 5 is the empirical lower bound. Tools beyond search/context/
-      // node/explore/trace pay overhead that the agent doesn't recoup
-      // on tiny-repo flow questions.
-      // ITER4: raise threshold 150 → 500 so single-file frameworks
-      // (sinatra at 159, slim_framework around 200) also get the
-      // 5-tool surface. The empirical 5-tool floor was set on <150
-      // probes; iter3 measurement showed sinatra is structurally the
-      // SAME problem as cobra (single-file WITHOUT-arm Read wins),
-      // so it deserves the same gating.
-      const TINY_REPO_FILE_THRESHOLD = 500;
-      const TINY_REPO_CORE_TOOLS = new Set([
-        'spannercg_explore',
-        'spannercg_search',
-        'spannercg_node',
-      ]);
-      if (stats.fileCount < TINY_REPO_FILE_THRESHOLD) {
-        // The gate keys off the LOCAL default repo's size, but spannercg_list_repos
-        // is an instance-level discovery tool — its usefulness has nothing to do
-        // with how small THIS repo is, so it survives the tiny-repo trim (E3).
-        visible = visible.filter(t => TINY_REPO_CORE_TOOLS.has(t.name) || t.name === 'spannercg_list_repos');
-      }
-
       return visible.map(tool => {
         if (tool.name === 'spannercg_explore') {
           return {
