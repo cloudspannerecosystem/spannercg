@@ -18,6 +18,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -108,5 +109,62 @@ describe('Installer Config Writer', () => {
       expect(content.mcpServers.other).toBeDefined();
       expect(content.customField).toBe('preserved');
     });
+  });
+});
+
+describe('install --yes without spannercg on PATH (#41)', () => {
+  const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
+  const WARNING = 'not on your PATH';
+  let home: string;
+
+  beforeEach(() => {
+    home = createTempDir();
+  });
+
+  afterEach(() => {
+    cleanupTempDir(home);
+  });
+
+  /** Create a directory under `home` that holds a runnable `spannercg`. */
+  function binDir(...segments: string[]): string {
+    const dir = path.join(home, ...segments);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, process.platform === 'win32' ? 'spannercg.cmd' : 'spannercg');
+    fs.writeFileSync(file, '', { mode: 0o755 });
+    return dir;
+  }
+
+  /** Run `install --target cursor --yes` with exactly `dirs` on PATH. */
+  function install(...dirs: string[]): string {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home };
+    // Windows spells the variable `Path`; drop every spelling before setting it.
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === 'PATH') delete env[key];
+    }
+    env.PATH = dirs.join(path.delimiter);
+    const res = spawnSync(process.execPath, [BIN, 'install', '--target', 'cursor', '--yes'], {
+      cwd: home,
+      env,
+      input: '',
+      encoding: 'utf8',
+    });
+    expect(res.status).toBe(0);
+    expect(fs.existsSync(path.join(home, '.cursor', 'mcp.json'))).toBe(true);
+    return res.stdout + res.stderr;
+  }
+
+  it('warns and names the install command', () => {
+    const out = install(path.join(home, 'empty'));
+    expect(out).toContain(WARNING);
+    expect(out).toContain('npm install -g @google-cloud/spannercg');
+  });
+
+  it('warns when only a temporary npx directory provides the command', () => {
+    expect(install(binDir('.npm', '_npx', 'abc123', 'node_modules', '.bin'))).toContain(WARNING);
+  });
+
+  it('stays quiet when a permanent directory provides the command', () => {
+    const npx = binDir('.npm', '_npx', 'abc123', 'node_modules', '.bin');
+    expect(install(npx, binDir('bin'))).not.toContain(WARNING);
   });
 });

@@ -671,12 +671,15 @@ function upgradeNpm(
  * binary on Debian, though macOS ships one), and `which` isn't guaranteed
  * present on minimal images, so spawning either is unreliable. Scanning PATH
  * ourselves behaves identically on every platform.
+ *
+ * `ignoreDir` leaves out PATH entries that the caller does not trust to last.
  */
-export function hasCommand(cmd: string): boolean {
+export function hasCommand(cmd: string, ignoreDir?: (dir: string) => boolean): boolean {
   const isWin = process.platform === 'win32';
   const dirs = (process.env.PATH || process.env.Path || '').split(path.delimiter).filter(Boolean);
   const exts = isWin ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';') : [''];
   for (const dir of dirs) {
+    if (ignoreDir?.(dir)) continue;
     for (const ext of exts) {
       const candidate = path.join(dir, cmd + ext);
       try {

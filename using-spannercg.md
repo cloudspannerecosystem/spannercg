@@ -103,7 +103,7 @@ Platform teams that commit `spannercg.json` can also commit a `.claude/settings.
 
 **Note:** Agents read MCP configuration at session start. A session that was already open doesn't see the new server until you restart it.
 
-For scripted installs, use flags instead of prompts: `--target claude,cursor` names specific agents, `--target auto` takes every detected one, and `--yes` runs a non-interactive global install.
+For scripted installs, use flags instead of prompts: `--target claude,cursor` names specific agents, `--target auto` takes every detected one, and `--yes` runs a non-interactive global install. `--yes` doesn't install the CLI itself: it warns if the `spannercg` command isn't on your `PATH`, because agents need it to start the MCP server.
 
 ### Configure an agent that isn't detected
 

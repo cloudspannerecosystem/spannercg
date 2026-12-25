@@ -108,7 +108,8 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
   }
 
   // Step 2: install the spannercg npm package on PATH (always offered;
-  // matches existing behavior). Skipped when --yes (assume present).
+  // matches existing behavior). With --yes nothing is installed, so warn when
+  // the command that the agent configs launch is missing (#41).
   if (!useDefaults) {
     const shouldInstallGlobally = await clack.confirm({
       message: 'Install the spannercg CLI on your PATH? (Required so agents can launch the MCP server)',
@@ -132,6 +133,14 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
       }
     } else {
       clack.log.info('Skipped CLI install — agents will not be able to launch the MCP server without it');
+    }
+  } else {
+    const { hasCommand } = await import('../upgrade');
+    if (!hasCommand('spannercg', isNodeModulesBin)) {
+      clack.log.warn(
+        'The spannercg command is not on your PATH, so agents will not be able to launch the MCP server.\n' +
+        'Install it with: npm install -g @google-cloud/spannercg',
+      );
     }
   }
 
@@ -535,6 +544,15 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
   } else {
     clack.outro(`SpannerCG was not configured in any ${location} agent — nothing to remove.`);
   }
+}
+
+/**
+ * True for a `node_modules/.bin` directory. npx and npm scripts put these on
+ * PATH only for the command they run, so an agent that starts later does not
+ * see them.
+ */
+function isNodeModulesBin(dir: string): boolean {
+  return /[\\/]node_modules[\\/]\.bin[\\/]*$/.test(dir);
 }
 
 /**
