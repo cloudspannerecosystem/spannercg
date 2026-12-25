@@ -611,7 +611,7 @@ export class CodeGraph {
 
   // Full indexing and clear treat metadata as advisory. Incremental sync
   // calls QueryBuilder directly so invalidation failures stop the write.
-  private dropScipCorpusMemo(): void {
+  private tryDropScipCorpusMemo(): void {
     try {
       this.queries.dropScipCorpusMemo();
     } catch { /* advisory */ }
@@ -697,7 +697,7 @@ export class CodeGraph {
         // Same marker-first discipline for the SCIP corpus memo: a full index
         // re-derives every file it stores, so drop `scip_corpus_hash` up front;
         // only a fully-applied overlay below stamps it again.
-        this.dropScipCorpusMemo();
+        this.tryDropScipCorpusMemo();
         // Segment vocabulary starts empty and is repopulated by the node write
         // path as every file (re-)indexes below — so a full index is also the
         // orphan-cleanup pass for names deleted since the last one.
@@ -2616,7 +2616,7 @@ export class CodeGraph {
   clear(): void {
     this.runCarriedScip = false;
     this.queries.clear();
-    this.dropScipCorpusMemo();
+    this.tryDropScipCorpusMemo();
   }
 
   /**
