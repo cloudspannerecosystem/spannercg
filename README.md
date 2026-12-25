@@ -451,6 +451,16 @@ TypeScript · JavaScript · ArkTS · Python · Go · Rust · Java · C# · VB.NE
 
 Compiler-verified accuracy through `--scip` is available for TypeScript/JavaScript, Python, Java, Kotlin, C#, Go, Rust, Ruby, and C/C++. Every other language indexes with best-effort reference resolution.
 
+Markdown is opt-in, so documentation does not grow a code index unless you ask for it. Map its extensions in `spannercg.json` at the repository root:
+
+```json
+{
+  "extensions": { ".md": "markdown", ".mdx": "markdown" }
+}
+```
+
+Each page and heading becomes searchable, and links between pages, headings, and source files become `references` edges, as do identifiers in fenced code blocks that match exactly one symbol in the repository. Add `--store-source` to serve page text without a checkout.
+
 Multi-language repos index into one graph across all their languages. Pass a separate SCIP artifact per language, such as `spannercg index --scip scip-java.scip --scip scip-python.scip`, so each language gets compiler-verified accuracy.
 
 ## License

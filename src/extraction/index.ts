@@ -2625,7 +2625,10 @@ export class ExtractionOrchestrator {
     const reinserted: Edge[] = [];
     const resurrected: UnresolvedReference[] = [];
     for (const e of crossFileIncomingEdges) {
-      const newTargetId = newNodesByKindName.get(`${e.targetKind}\0${e.targetName}`);
+      // Markdown headings repeat within a page ("Example"), so a link to one is
+      // re-resolved by its anchor rather than re-bound by name.
+      const byAnchor = e.sourceLanguage === 'markdown' && e.targetKind === 'module';
+      const newTargetId = byAnchor ? undefined : newNodesByKindName.get(`${e.targetKind}\0${e.targetName}`);
       if (newTargetId) {
         reinserted.push({ source: e.source, target: newTargetId, kind: e.kind, metadata: e.metadata, line: e.line, column: e.column, provenance: e.provenance });
       } else {

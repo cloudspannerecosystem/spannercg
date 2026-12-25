@@ -4829,7 +4829,8 @@ export class ToolHandler {
       // sum of every method body — a wall of source. Return a structural outline
       // (members + signatures + line numbers) instead; leaf symbols return their
       // full body.
-      if (CONTAINER_NODE_KINDS.has(node.kind)) {
+      // A Markdown section is prose: its body IS the content, not a wall of it.
+      if (CONTAINER_NODE_KINDS.has(node.kind) && node.language !== 'markdown') {
         outline = await this.buildContainerOutline(cg, node);
       }
       // SECURITY (#383): a config-leaf node's on-disk line is `key = <secret>`.
