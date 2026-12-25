@@ -2118,18 +2118,29 @@ export class QueryBuilder {
    * changes target IDs and a naive re-insert by old ID silently drops them).
    * Used by `storeExtractionResult` to preserve incoming edges across a file
    * re-index (issue #899). Same edge-kind rules as
-   * {@link getDependentFilePaths}: all kinds except `contains`.
+   * {@link getDependentFilePaths}: all kinds except `contains`. Compiler-
+   * verified (`provenance='scip'`) edges ride along only where the callee
+   * file's (kind, name) is unambiguous — see the comment on the guard (#51).
    */
   getCrossFileIncomingEdgesWithTarget(
     filePath: string
   ): Array<Edge & { targetName: string; targetKind: NodeKind; sourceFilePath: string; sourceLanguage: Language }> {
-    // provenance='scip' edges are EXCLUDED from the snapshot: they are
-    // re-derived from the SCIP corpus on the next overlay apply (sync --scip),
-    // and the name-based reattach below cannot disambiguate overloads — on a
-    // callee-file line shift it resurrects a stale copy bound to the WRONG
-    // same-named node alongside the overlay's correct one (measured on
-    // okhttp: duplicate rows into Dispatcher.finished picking the other
-    // overload). Compiler-fact edges have exactly one legitimate producer.
+    // provenance='scip' edges are snapshotted ONLY when the reattach can bind
+    // them back without guessing: the callee file must hold exactly ONE node
+    // with the target's (kind, name). The original exclusion existed because
+    // the name-based reattach cannot disambiguate overloads — on a callee-file
+    // line shift it resurrects a stale copy bound to the WRONG same-named node
+    // alongside the overlay's correct one (measured on okhttp: duplicate rows
+    // into Dispatcher.finished picking the other overload). Excluding them
+    // outright assumed a later `sync --scip` would re-derive them, which never
+    // comes in local use: a comment-only edit then severed every
+    // compiler-verified caller of the edited file (#51). The `NOT EXISTS`
+    // guard keeps the okhttp case out — where there is no second same-named
+    // node there is no wrong node to bind to — and the edge identity index
+    // (source, target, kind, line, col) dedups the restored row against the
+    // next overlay's, so the compiler stays the single legitimate producer.
+    // The new-side counterpart of this guard lives in `reattachCrossFileEdges`
+    // (the re-indexed file may ADD an overload the old one did not have).
     const sql = `SELECT e.*, tgt.name AS target_name, tgt.kind AS target_kind,
         src.file_path AS source_file_path, src.language AS source_language
       FROM edges e
@@ -2137,7 +2148,17 @@ export class QueryBuilder {
       JOIN nodes src ON src.id = e.source
       WHERE tgt.file_path = ?
         AND e.kind != 'contains'
-        AND (e.provenance IS NULL OR e.provenance != 'scip')
+        AND (
+          e.provenance IS NULL
+          OR e.provenance != 'scip'
+          OR NOT EXISTS (
+            SELECT 1 FROM nodes amb
+            WHERE amb.file_path = tgt.file_path
+              AND amb.kind = tgt.kind
+              AND amb.name = tgt.name
+              AND amb.id != tgt.id
+          )
+        )
         AND src.file_path != ?`;
     const rows = this.db.prepare(sql).all(filePath, filePath) as Array<
       EdgeRow & { target_name: string; target_kind: NodeKind; source_file_path: string; source_language: Language }

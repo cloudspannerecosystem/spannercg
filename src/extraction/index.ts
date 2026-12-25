@@ -2613,19 +2613,33 @@ export class ExtractionOrchestrator {
    * (kind, name); targets that vanished are resurrected as their original
    * unresolved ref (#1240's removal-side counterpart) when the edge carries
    * its refName stamp.
+   *
+   * Compiler-verified (`provenance='scip'`) edges are dropped instead of bound
+   * whenever the re-indexed file now holds MORE THAN ONE node with the
+   * target's (kind, name): `newNodesByKindName` keeps one id per key, so
+   * binding would pick an arbitrary overload and claim compiler provenance for
+   * a guess. The snapshot side applies the same rule to the pre-index
+   * population (`getCrossFileIncomingEdgesWithTarget`); this is the new-side
+   * half, for an edit that ADDS an overload the old file did not have (#51).
    */
   private reattachCrossFileEdges(
     crossFileIncomingEdges: Array<Edge & { targetKind: string; targetName: string; sourceFilePath: string; sourceLanguage: Language }>,
     validNodes: Node[]
   ): void {
     const newNodesByKindName = new Map<string, string>();
+    const ambiguousKindName = new Set<string>();
     for (const n of validNodes) {
-      newNodesByKindName.set(`${n.kind}\0${n.name}`, n.id);
+      const key = `${n.kind}\0${n.name}`;
+      if (newNodesByKindName.has(key)) ambiguousKindName.add(key);
+      newNodesByKindName.set(key, n.id);
     }
     const reinserted: Edge[] = [];
     const resurrected: UnresolvedReference[] = [];
     for (const e of crossFileIncomingEdges) {
-      const newTargetId = newNodesByKindName.get(`${e.targetKind}\0${e.targetName}`);
+      const key = `${e.targetKind}\0${e.targetName}`;
+      // No compiler provenance on a coin flip — see the method comment (#51).
+      if (e.provenance === 'scip' && ambiguousKindName.has(key)) continue;
+      const newTargetId = newNodesByKindName.get(key);
       if (newTargetId) {
         reinserted.push({ source: e.source, target: newTargetId, kind: e.kind, metadata: e.metadata, line: e.line, column: e.column, provenance: e.provenance });
       } else {
