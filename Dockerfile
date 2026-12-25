@@ -29,7 +29,8 @@ COPY --from=build /src/node_modules ./node_modules
 COPY --from=build /src/dist ./dist
 COPY docker/entrypoint.sh /usr/local/bin/spannercg-entrypoint
 
-RUN chmod +x /usr/local/bin/spannercg-entrypoint /opt/spannercg/dist/bin/codegraph.js \
+RUN sed -i 's/\r$//' /usr/local/bin/spannercg-entrypoint \
+  && chmod +x /usr/local/bin/spannercg-entrypoint /opt/spannercg/dist/bin/codegraph.js \
   && ln -s /opt/spannercg/dist/bin/codegraph.js /usr/local/bin/spannercg
 
 ENV NODE_ENV=production \
