@@ -655,6 +655,37 @@ describe('scip-guard real lifecycle', () => {
     expect(callerCalls(cg)).toEqual(expected);
   });
 
+  it('invalidates the SCIP stamp before a removal even if sync stops after the delete', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scip-removal-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const scip = writeAmbiguousFixture(dir);
+    const cg = await CodeGraph.init(dir, { index: false });
+    cleanups.push(() => cg.destroy());
+    await cg.indexAll({ scipIndexPath: scip });
+    const q = (cg as unknown as { queries: QueryBuilder }).queries;
+    const stamp = q.getMetadata('scip_corpus_hash');
+    expect(stamp).toBeTruthy();
+    expect(callerCalls(cg)).toEqual([{ tgt: 'zeta.ts', prov: 'scip' }]);
+
+    // A removal-only sync never enters the parsing loop. Interrupt as soon
+    // as the real SQLite delete commits, before sync can do any further work.
+    fs.unlinkSync(path.join(dir, 'zeta.ts'));
+    const deleteFile = q.deleteFile.bind(q);
+    const interrupt = vi.spyOn(q, 'deleteFile').mockImplementationOnce((file) => {
+      deleteFile(file);
+      throw new Error('interrupted after delete');
+    });
+    cleanups.push(() => interrupt.mockRestore());
+    await expect(cg.sync()).rejects.toThrow('interrupted after delete');
+    expect(q.getFileByPath('zeta.ts')).toBeNull();
+    expect(q.getMetadata('scip_corpus_hash')).toBe('');
+
+    const retry = await cg.sync({ scipIndexPath: scip });
+    expect(retry).toMatchObject({ filesAdded: 0, filesModified: 0, filesRemoved: 0 });
+    expect(q.getMetadata('scip_corpus_hash')).toBe(stamp);
+    expect(callerCalls(cg)).toEqual([]);
+  });
+
   it('an interrupted `sync --scip` drops the corpus stamp first, so a same-artifact retry re-applies the overlay', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scip-interrupt-'));
     const refDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scip-interrupt-ref-'));
