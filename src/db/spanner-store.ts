@@ -1170,7 +1170,7 @@ export class SpannerStore implements GraphStore {
     if (shim) return new Map(queries.map((qy) => [qy, shim.qb.searchNodes(qy, options)]));
     const out = new Map<string, SearchResult[]>();
     for (const qy of queries) out.set(qy, []);
-    const safe = queries.filter((qy) => /^[A-Za-z0-9_$.:\/ -]{1,120}$/.test(qy));
+    const safe = queries.filter((qy) => /^[\p{L}\p{N}_$.:\/ -]{1,120}$/u.test(qy));
     if (safe.length === 0) return out;
 
     // ONE full-text query for EVERY term.
@@ -1521,7 +1521,7 @@ export class SpannerStore implements GraphStore {
     if (shimM) return new Map(substrings.map((sub) => [sub, shimM.qb.findNodesByNameSubstring(sub, options)]));
     const out = new Map<string, SearchResult[]>();
     for (const sub of substrings) out.set(sub, []);
-    const safe = substrings.filter((x) => /^[A-Za-z0-9_$]{1,80}$/.test(x));
+    const safe = substrings.filter((x) => /^[\p{L}\p{N}_$]{1,80}$/u.test(x));
     if (safe.length === 0) return out;
     const { kinds, languages, limit = 30, excludePrefix } = options;
     const params: Record<string, unknown> = {};

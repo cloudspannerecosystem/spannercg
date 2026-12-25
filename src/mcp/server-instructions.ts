@@ -32,9 +32,10 @@ Use \`spannercg_explore\` BEFORE \`Read\` or \`Grep\` in onboarded repositories 
 ## How to query
 
 - **Any code question, bug, or architecture survey** → call \`spannercg_explore\` with a natural-language question or relevant symbol/file names. Usually one call replaces dozens of grep/read round-trips (and avoids spawning a separate file-reading subagent).
+- **One exact symbol name** → pass just that name. Default \`mode=auto\` returns a compact precise answer: the definition, callers, impact, and blast radius. Do not add extra words unless you want the full survey.
 - **Trace a flow ("how does X reach Y?")** → name the endpoint symbols in one \`spannercg_explore\` call (e.g. \`mutateElement renderScene\`); it returns the call path across dynamic-dispatch hops and their source.
 - **Read or edit a named file or symbol** → include its name or path in \`spannercg_explore\` to get current line-numbered source with callers and blast radius attached. Overloaded names return every matching body in one call.
-- **Need more detail?** Call \`spannercg_explore\` again with narrower names; treat returned source as already Read.
+- **Need the wide survey for a single name?** Pass \`mode: "full"\`. **Need more detail?** Call \`spannercg_explore\` again with narrower names; treat returned source as already Read.
 
 ## Anti-patterns
 
@@ -62,7 +63,7 @@ Use \`spannercg_explore\` BEFORE \`Read\` or \`Grep\` in onboarded repositories 
  */
 export const SERVER_INSTRUCTIONS_NO_ROOT_INDEX = `# SpannerCG — available (per-project and cross-repo)
 
-SpannerCG serves a pre-computed code graph: one \`spannercg_explore\` call returns verbatim, line-numbered source PLUS call paths and blast-radius dependents — replacing a grep + Read loop in one round-trip.
+SpannerCG serves a pre-computed code graph: one \`spannercg_explore\` call returns verbatim, line-numbered source PLUS call paths and blast-radius dependents — replacing a grep + Read loop in one round-trip. A single exact symbol name uses the compact precise answer automatically.
 
 This server started outside an indexed root (no \`spannercg.json\` or \`.spannercg/\` here), so there is no default local project — but tools work per project and across your shared instance:
 

@@ -127,7 +127,8 @@ describe('spannercg_explore — NL-stopword collision guard', () => {
 
   it('a shape-precise token (camelCase) seeds unconditionally', async () => {
     const text = await explore('runUpgrade');
-    const files = sourcedFiles(text);
-    expect(files[0]).toMatch(/updater\.ts$/);
+    // A single exact camelCase name now takes the compact precise path.
+    expect(text).toContain('updater.ts');
+    expect(text).toContain('runUpgrade');
   });
 });

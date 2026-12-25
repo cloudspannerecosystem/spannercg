@@ -184,7 +184,8 @@ export class SearchShim {
     db.exec('DROP TRIGGER IF EXISTS nodes_ad');
     db.exec('DROP TRIGGER IF EXISTS nodes_au');
     for (const idx of ['idx_nodes_kind', 'idx_nodes_name', 'idx_nodes_qualified_name',
-      'idx_nodes_file_path', 'idx_nodes_language', 'idx_nodes_file_line', 'idx_nodes_lower_name']) {
+      'idx_nodes_file_path', 'idx_nodes_language', 'idx_nodes_file_line', 'idx_nodes_lower_name',
+      'idx_nodes_unicode_lower']) {
       db.exec(`DROP INDEX IF EXISTS ${idx}`);
     }
 
@@ -253,6 +254,7 @@ export class SearchShim {
     // warm-query cost at vscode scale). A NOCASE-collated index turns each
     // into an index hit. Speed-only: result sets are identical.
     db.exec('CREATE INDEX IF NOT EXISTS idx_shim_name_nocase ON nodes(name COLLATE NOCASE)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_shim_name_unicode_lower ON nodes(unicode_lower(name))');
     for (const m of schemaSql.match(/CREATE TRIGGER IF NOT EXISTS nodes_a[iud][\s\S]*?END;/g) ?? []) {
       db.exec(m);
     }

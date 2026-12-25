@@ -559,15 +559,15 @@ export function extractCodeTokens(prompt: string): string[] {
   // camelCase / PascalCase-with-inner-cap (getUserId, parseToken, UserService) or
   // snake_case (article_publish, get_user) — a whole identifier run that has an
   // inner lower→upper transition or an underscore flanked by alphanumerics.
-  for (const m of prompt.matchAll(/[A-Za-z_$][\w$]*/g)) {
+  for (const m of prompt.matchAll(/[\p{L}_$][\p{L}\p{N}_$]*/gu)) {
     const w = m[0];
-    if (/[a-z][A-Z]/.test(w) || /[A-Za-z0-9]_[A-Za-z0-9]/.test(w)) out.add(w);
+    if (/\p{Ll}\p{Lu}/u.test(w) || /[\p{L}\p{N}]_[\p{L}\p{N}]/u.test(w)) out.add(w);
   }
   // call form: an identifier directly before '(' — parseToken(, render(). No
   // whitespace before '(' so prose like "the function (entry point)" doesn't trip it.
-  for (const m of prompt.matchAll(/([A-Za-z_$][\w$]*)\(/g)) out.add(m[1]!);
+  for (const m of prompt.matchAll(/([\p{L}_$][\p{L}\p{N}_$]*)\(/gu)) out.add(m[1]!);
   // member access on identifiers (user.login) — but not a doc/data filename.
-  for (const m of prompt.matchAll(/([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)/g)) {
+  for (const m of prompt.matchAll(/([\p{L}_$][\p{L}\p{N}_$]*)\.([\p{L}_$][\p{L}\p{N}_$]*)/gu)) {
     if (!DOC_DATA_EXT.test(m[0])) { out.add(m[1]!); out.add(m[2]!); }
   }
   return [...out];

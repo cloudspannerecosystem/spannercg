@@ -17,7 +17,7 @@ import { SqliteDatabase } from './sqlite-adapter';
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 10;
+export const CURRENT_SCHEMA_VERSION = 11;
 
 /**
  * Migration definition
@@ -191,6 +191,15 @@ const migrations: Migration[] = [
           occ_count INTEGER NOT NULL DEFAULT 1
         );
         CREATE INDEX IF NOT EXISTS idx_scip_ext_refs_file ON scip_ext_refs(file_path);
+      `);
+    },
+  },
+  {
+    version: 11,
+    description: 'Add unicode_lower(name) index so Cyrillic case-insensitive lookup works',
+    up: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_nodes_unicode_lower ON nodes(unicode_lower(name));
       `);
     },
   },

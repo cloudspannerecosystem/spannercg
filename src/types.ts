@@ -124,6 +124,10 @@ export const LANGUAGES = [
   'vbnet',
   'erlang',
   'terraform',
+  'bsl',
+  'sdbl',
+  'mdo',
+  'form',
   'unknown',
 ] as const;
 

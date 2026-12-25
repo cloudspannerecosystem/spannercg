@@ -19,7 +19,7 @@ import * as fsp from 'fs/promises';
 import { Parser, Language as WasmLanguage } from 'web-tree-sitter';
 import { Language } from '../types';
 
-export type GrammarLanguage = Exclude<Language, 'svelte' | 'vue' | 'astro' | 'liquid' | 'razor' | 'yaml' | 'twig' | 'xml' | 'properties' | 'unknown'>;
+export type GrammarLanguage = Exclude<Language, 'svelte' | 'vue' | 'astro' | 'liquid' | 'razor' | 'yaml' | 'twig' | 'xml' | 'properties' | 'mdo' | 'form' | 'unknown'>;
 
 /**
  * WASM filename map — maps each language to its .wasm grammar file
@@ -58,6 +58,8 @@ const WASM_GRAMMAR_FILES: Record<GrammarLanguage, string> = {
   terraform: 'tree-sitter-terraform.wasm',
   arkts: 'tree-sitter-arkts.wasm',
   nix: 'tree-sitter-nix.wasm',
+  bsl: 'tree-sitter-bsl.wasm',
+  sdbl: 'tree-sitter-sdbl.wasm',
 };
 
 /**
@@ -178,6 +180,13 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.tf': 'terraform',
   '.tfvars': 'terraform',
   '.tofu': 'terraform',
+  // 1C:Enterprise BSL modules and OneScript; EDT metadata and forms.
+  '.bsl': 'bsl',
+  '.os': 'bsl',
+  '.osl': 'bsl',
+  '.sdbl': 'sdbl',
+  '.mdo': 'mdo',
+  '.form': 'form',
 };
 
 /**
@@ -299,6 +308,7 @@ export async function initGrammars(): Promise<void> {
 const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   'pascal', 'scala', 'lua', 'luau', 'csharp', 'r', 'cfml', 'cfscript', 'cfquery',
   'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix',
+  'bsl', 'sdbl',
   'typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go',
   // R7a (C/C++ kernel port prep): tree-sitter-c v0.24.2 (b780e47) +
   // tree-sitter-cpp v0.23.4 (f41e1a0), parser.c/scanner.c sha-matched against
@@ -371,6 +381,10 @@ function expandGrammarLanguages(languages: Language[]): Language[] {
   }
   if (languages.some((l) => l === 'cfml')) {
     languages = [...languages, 'cfscript', 'cfquery'];
+  }
+  // Query strings inside BSL modules are parsed with the SDBL grammar.
+  if (languages.some((l) => l === 'bsl')) {
+    languages = [...languages, 'sdbl'];
   }
   return languages;
 }
@@ -544,6 +558,7 @@ export function isLanguageSupported(language: Language): boolean {
   if (language === 'twig') return true; // file-level tracking only
   if (language === 'xml') return true; // MyBatis mapper extractor
   if (language === 'properties') return true; // Spring config keys
+  if (language === 'mdo' || language === 'form') return true; // 1C EDT metadata / forms
   if (language === 'unknown') return false;
   return language in WASM_GRAMMAR_FILES;
 }
@@ -555,6 +570,7 @@ export function isGrammarLoaded(language: Language): boolean {
   if (language === 'svelte' || language === 'vue' || language === 'astro' || language === 'liquid' || language === 'razor') return true;
   if (language === 'yaml' || language === 'twig') return true; // no WASM grammar needed
   if (language === 'xml' || language === 'properties') return true; // no WASM grammar needed
+  if (language === 'mdo' || language === 'form') return true; // 1C EDT metadata / forms
   return languageCache.has(language);
 }
 
@@ -575,7 +591,7 @@ export function isFileLevelOnlyLanguage(language: Language): boolean {
  * Get all supported languages (those with grammar definitions).
  */
 export function getSupportedLanguages(): Language[] {
-  return [...(Object.keys(WASM_GRAMMAR_FILES) as GrammarLanguage[]), 'svelte', 'vue', 'astro', 'liquid'];
+  return [...(Object.keys(WASM_GRAMMAR_FILES) as GrammarLanguage[]), 'svelte', 'vue', 'astro', 'liquid', 'mdo', 'form'];
 }
 
 /**
@@ -663,6 +679,10 @@ export function getLanguageDisplayName(language: Language): string {
     erlang: 'Erlang',
     terraform: 'Terraform',
     arkts: 'ArkTS',
+    bsl: '1C (BSL)',
+    sdbl: '1C query (SDBL)',
+    mdo: '1C metadata (EDT)',
+    form: '1C form (EDT)',
     unknown: 'Unknown',
   };
   return names[language] || language;

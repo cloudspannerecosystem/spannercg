@@ -111,6 +111,23 @@ function extractSymbolsFromQuery(query: string): string[] {
     }
   }
 
+  // Unicode identifiers, including Cyrillic 1C names and dotted calls.
+  const unicodeIdentPattern = /[\p{L}_$][\p{L}\p{N}_$]{2,}/gu;
+  while ((match = unicodeIdentPattern.exec(query)) !== null) {
+    if (match[0] && /[^\u0000-\u007F]/.test(match[0])) {
+      symbols.add(match[0]);
+    }
+  }
+  const unicodeDotPattern = /[\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)+/gu;
+  while ((match = unicodeDotPattern.exec(query)) !== null) {
+    if (match[0] && /[^\u0000-\u007F]/.test(match[0])) {
+      symbols.add(match[0]);
+      for (const part of match[0].split('.')) {
+        if (part.length >= 2) symbols.add(part);
+      }
+    }
+  }
+
   // Filter out common English words that aren't likely symbol names
   const commonWords = new Set([
     'the', 'and', 'for', 'with', 'from', 'this', 'that', 'have', 'been',
@@ -137,6 +154,12 @@ function extractSymbolsFromQuery(query: string): string[] {
     'check', 'checks', 'checked', 'create', 'creates', 'created',
     'read', 'reads', 'write', 'writes', 'written',
     'start', 'starts', 'stop', 'stops', 'run', 'runs', 'running',
+    'как', 'что', 'где', 'когда', 'почему', 'зачем', 'какой', 'какая', 'какие',
+    'при', 'для', 'или', 'это', 'эта', 'этот', 'эти', 'чем', 'чтобы', 'если',
+    'уже', 'еще', 'ещё', 'его', 'ее', 'её', 'их', 'они', 'она', 'оно',
+    'все', 'всё', 'был', 'была', 'были', 'быть', 'есть', 'нет',
+    'над', 'под', 'про', 'без', 'через', 'после', 'перед', 'между',
+    'также', 'только', 'можно', 'нужно', 'надо',
   ]);
 
   return Array.from(symbols).filter(s => !commonWords.has(s.toLowerCase()));
@@ -907,10 +930,10 @@ export class ContextBuilder {
           // plain lowercase infix can't slip through.
           const idx = name.toLowerCase().indexOf(termKey);
           if (idx <= 0) continue;
-          if (!/[A-Z]/.test(name.charAt(idx))) continue;
+          if (!/\p{Lu}/u.test(name.charAt(idx))) continue;
           // Accept CamelCase boundary (lowercase before match) OR
           // acronym boundary (uppercase before match, e.g., RPCProtocol)
-          if (!/[a-zA-Z]/.test(name.charAt(idx - 1))) continue;
+          if (!/\p{L}/u.test(name.charAt(idx - 1))) continue;
           if (searchIdSet.has(r.node.id)) continue;
           if (isTestFile(r.node.filePath) && !isTestQuery) continue;
 

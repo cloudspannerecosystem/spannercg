@@ -187,7 +187,7 @@ export class MemoryMirrorStore implements GraphStore {
 
   async getNodesByLowerName(lowerName: string): Promise<Node[]> {
     if (await this.remote.hasSearchShim()) return this.remote.getNodesByLowerName(lowerName);
-    return [...(this.byLowerName.get(lowerName) ?? [])];
+    return [...(this.byLowerName.get(lowerName.toLowerCase()) ?? [])];
   }
 
   async getNodesByQualifiedNameExact(qualifiedName: string): Promise<Node[]> {
@@ -350,7 +350,7 @@ export class MemoryMirrorStore implements GraphStore {
   // remotely, ~40ms fully mirrored) ---
 
   private static tokenize(text: string): string[] {
-    return text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+    return text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
   }
 
   private buildFtsIndex(): Map<string, Map<string, number>> {

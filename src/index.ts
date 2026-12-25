@@ -1684,13 +1684,18 @@ export class CodeGraph {
     return this.store.getNodesByName(name);
   }
 
+  /** Case-insensitive name lookup, including Cyrillic case folding. */
+  async getNodesByLowerName(lowerName: string): Promise<Node[]> {
+    return this.store.getNodesByLowerName(lowerName.toLowerCase());
+  }
+
   /** Nodes whose name starts with `prefix` (index range scan, capped). */
   async getNodesByNamePrefix(prefix: string, limit = 20): Promise<Node[]> {
     return this.store.getNodesByNamePrefix(prefix, limit);
   }
 
   /**
-   * Nodes whose name CONTAINS `substring` (LIKE scan, ASCII-case-insensitive,
+   * Nodes whose name CONTAINS `substring` (LIKE scan, Unicode-case-insensitive,
    * shortest-first). The camel-infix lookup FTS can't do — `profileInfo`
    * inside `getProfileInfoV2` is one FTS token (#1196).
    */

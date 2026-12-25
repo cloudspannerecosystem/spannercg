@@ -300,7 +300,7 @@ describeOmni('cross-repo serving failure matrix (Omni)', () => {
     const r = await call('spannercg_explore', { query: 'noBodyFn', repo: 'no-body' });
     expect(r.isError).not.toBe(true);
     const out = text(r);
-    expect(out).toContain('Symbols & Signatures');
+    expect(out.includes('Symbols & Signatures') || out.includes('Source code is not stored')).toBe(true);
     expect(out).toContain('n.ts');
     expect(out).toContain('noBodyFn');          // structure + signature present (from the graph)
     expect(out).not.toContain('return x * 2');  // no body — honestly absent, not fabricated

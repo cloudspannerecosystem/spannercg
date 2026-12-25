@@ -55,6 +55,18 @@ export type SqliteBackend = 'node-sqlite';
  * better-sqlite3 conveniences node:sqlite omits: a `.pragma()` helper, a
  * `.transaction()` helper, and `open` (node:sqlite exposes `isOpen`).
  */
+/**
+ * SQLite's built-in `lower()`, `LIKE`, and `COLLATE NOCASE` fold ASCII only.
+ * 1C / BSL names are Cyrillic, so case-insensitive lookup must go through a
+ * Unicode-aware function registered on every connection.
+ */
+export const SQLITE_UNICODE_LOWER = 'unicode_lower';
+
+function unicodeLower(value: unknown): string | null {
+  if (value == null) return null;
+  return String(value).toLowerCase();
+}
+
 class NodeSqliteAdapter implements SqliteDatabase {
   private _db: any;
   private _txDepth = 0;
@@ -63,6 +75,7 @@ class NodeSqliteAdapter implements SqliteDatabase {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { DatabaseSync } = require('node:sqlite');
     this._db = opts?.readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+    this._db.function(SQLITE_UNICODE_LOWER, { deterministic: true }, unicodeLower);
   }
 
   get open(): boolean {

@@ -1301,15 +1301,16 @@ export class QueryBuilder {
   }
 
   /**
-   * Get nodes by lowercase name match (uses idx_nodes_lower_name expression index)
+   * Get nodes by lowercase name match (uses idx_nodes_unicode_lower so Cyrillic
+   * case folding works; SQLite lower() is ASCII-only)
    */
   getNodesByLowerName(lowerName: string): Node[] {
     if (!this.stmts.getNodesByLowerName) {
       this.stmts.getNodesByLowerName = this.db.prepare(
-        'SELECT * FROM nodes WHERE lower(name) = ?'
+        'SELECT * FROM nodes WHERE unicode_lower(name) = ?'
       );
     }
-    const rows = this.stmts.getNodesByLowerName.all(lowerName) as NodeRow[];
+    const rows = this.stmts.getNodesByLowerName.all(lowerName.toLowerCase()) as NodeRow[];
     return rows.map(rowToNode);
   }
 
@@ -1380,8 +1381,8 @@ export class QueryBuilder {
       const maxFtsScore = Math.max(...results.map(r => r.score));
       const terms = query.split(/\s+/).filter(t => t.length >= 2);
       for (const term of terms) {
-        let sql = 'SELECT * FROM nodes WHERE name = ? COLLATE NOCASE';
-        const params: (string | number)[] = [term];
+        let sql = 'SELECT * FROM nodes WHERE unicode_lower(name) = ?';
+        const params: (string | number)[] = [term.toLowerCase()];
         if (kinds && kinds.length > 0) {
           sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
           params.push(...kinds);
@@ -1610,24 +1611,26 @@ export class QueryBuilder {
     let sql = `
       SELECT nodes.*,
         CASE
-          WHEN name = ? THEN 1.0
-          WHEN name LIKE ? THEN 0.9
-          WHEN name LIKE ? THEN 0.8
-          WHEN qualified_name LIKE ? THEN 0.7
+          WHEN unicode_lower(name) = ? THEN 1.0
+          WHEN unicode_lower(name) LIKE ? THEN 0.9
+          WHEN unicode_lower(name) LIKE ? THEN 0.8
+          WHEN unicode_lower(qualified_name) LIKE ? THEN 0.7
           ELSE 0.5
         END as score
       FROM nodes
       WHERE (
-        name LIKE ? OR
-        qualified_name LIKE ? OR
-        name LIKE ?
+        unicode_lower(name) LIKE ? OR
+        unicode_lower(qualified_name) LIKE ? OR
+        unicode_lower(name) LIKE ?
       )
     `;
 
-    // Pattern variants for better matching
-    const exactMatch = query;
-    const startsWith = `${query}%`;
-    const contains = `%${query}%`;
+    // Pattern variants for better matching. unicode_lower() folds Cyrillic;
+    // SQLite LIKE itself is ASCII-only, so both sides must already be folded.
+    const folded = query.toLowerCase();
+    const exactMatch = folded;
+    const startsWith = `${folded}%`;
+    const contains = `%${folded}%`;
 
     const params: (string | number)[] = [
       exactMatch,     // Exact match score
@@ -1682,8 +1685,8 @@ export class QueryBuilder {
     // Pass 1: Find files containing each queried name, identify distinctive names
     const nameToFiles = new Map<string, Set<string>>();
     for (const name of names) {
-      let sql = 'SELECT DISTINCT file_path FROM nodes WHERE name COLLATE NOCASE = ?';
-      const params: (string | number)[] = [name];
+      let sql = 'SELECT DISTINCT file_path FROM nodes WHERE unicode_lower(name) = ?';
+      const params: (string | number)[] = [name.toLowerCase()];
       if (kinds && kinds.length > 0) {
         sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
         params.push(...kinds);
@@ -1710,9 +1713,9 @@ export class QueryBuilder {
       let sql = `
         SELECT nodes.*, 1.0 as score
         FROM nodes
-        WHERE name COLLATE NOCASE = ?
+        WHERE unicode_lower(name) = ?
       `;
-      const params: (string | number)[] = [name];
+      const params: (string | number)[] = [name.toLowerCase()];
 
       if (kinds && kinds.length > 0) {
         sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
@@ -1767,14 +1770,15 @@ export class QueryBuilder {
     let sql = `
       SELECT nodes.*, 1.0 as score
       FROM nodes
-      WHERE name LIKE ?
+      WHERE unicode_lower(name) LIKE ?
     `;
-    const params: (string | number)[] = [`%${substring}%`];
+    const folded = substring.toLowerCase();
+    const params: (string | number)[] = [`%${folded}%`];
 
     // Exclude prefix matches (handled by FTS-based prefix search in Step 2b)
     if (excludePrefix) {
-      sql += ` AND name NOT LIKE ?`;
-      params.push(`${substring}%`);
+      sql += ` AND unicode_lower(name) NOT LIKE ?`;
+      params.push(`${folded}%`);
     }
 
     if (kinds && kinds.length > 0) {

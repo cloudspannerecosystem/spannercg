@@ -254,6 +254,7 @@ export class DatabaseConnection {
     'idx_nodes_language',
     'idx_nodes_file_line',
     'idx_nodes_lower_name',
+    'idx_nodes_unicode_lower',
     'idx_unresolved_from_node',
     'idx_unresolved_name',
     'idx_unresolved_file_path',

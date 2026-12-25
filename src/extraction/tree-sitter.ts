@@ -38,6 +38,10 @@ import { DfmExtractor } from './dfm-extractor';
 import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
+import { BslExtractor } from './bsl-extractor';
+import { MdoExtractor } from './mdo-extractor';
+import { FormExtractor } from './form-extractor';
+import { SdblExtractor } from './sdbl-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
 import {
   getAllFrameworkResolvers,
@@ -6701,6 +6705,18 @@ export function extractFromSource(
     // Custom extractor for MyBatis mapper XML. Non-mapper XML returns just a
     // file node so the watcher tracks it without emitting symbols.
     const extractor = new MyBatisExtractor(filePath, source);
+    result = extractor.extract();
+  } else if (detectedLanguage === 'bsl') {
+    const extractor = new BslExtractor(filePath, source);
+    result = extractor.extract();
+  } else if (detectedLanguage === 'mdo') {
+    const extractor = new MdoExtractor(filePath, source);
+    result = extractor.extract();
+  } else if (detectedLanguage === 'form') {
+    const extractor = new FormExtractor(filePath, source);
+    result = extractor.extract();
+  } else if (detectedLanguage === 'sdbl') {
+    const extractor = new SdblExtractor(filePath, source);
     result = extractor.extract();
   } else if (detectedLanguage === 'cfml' || detectedLanguage === 'cfscript') {
     // Custom extractor for CFML (.cfc/.cfm) — dialect-switches between the

@@ -2299,12 +2299,14 @@ program
   .option('-p, --path <path>', 'Project path')
   .option('--repo <name>', 'Explore ANOTHER repo indexed on the shared instance instead of the local project (e.g. --repo intellij). Same resolution + output as the MCP tool\'s repo argument.')
   .option('--max-files <number>', 'Maximum number of files to include source from')
+  .option('--mode <mode>', 'Explore shape: auto (default), precise, or full')
   .option('--no-daemon', 'Serve this call in-process instead of through the shared background helper')
-  .action(async (queryParts: string[], options: { path?: string; repo?: string; maxFiles?: string; daemon?: boolean }) => {
+  .action(async (queryParts: string[], options: { path?: string; repo?: string; maxFiles?: string; mode?: string; daemon?: boolean }) => {
     const projectPath = resolveProjectPath(options.path);
     const args: Record<string, unknown> = { query: queryParts.join(' ') };
     if (options.repo) args.repo = options.repo;
     if (options.maxFiles) args.maxFiles = parseInt(options.maxFiles, 10);
+    if (options.mode) args.mode = options.mode;
 
     // ── Warm path: the shared daemon (spawned if absent). ──
     const daemonAllowed = options.daemon !== false && process.env.SPANNERCG_NO_DAEMON !== '1';

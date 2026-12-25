@@ -181,6 +181,37 @@ export function normalizeQuerySpelling(query: string): string {
     );
 }
 
+/** Explore response shape: auto picks precise for a single exact name. */
+export type ExploreMode = 'auto' | 'precise' | 'full';
+
+const EXPLORE_FILE_EXT =
+  /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl|bsl|os|osl|mdo|form|sdbl)$/i;
+
+const EXPLORE_SYMBOL_QUERY =
+  /^[\p{L}_$][\p{L}\p{N}_$]*(?:(?:\.|::)[\p{L}_$][\p{L}\p{N}_$]*)*$/u;
+
+/** Parse the optional explore `mode` argument. Unknown values fall back to auto. */
+export function parseExploreMode(raw: unknown): ExploreMode {
+  if (typeof raw !== 'string') return 'auto';
+  const value = raw.trim().toLowerCase();
+  if (value === 'precise' || value === 'full' || value === 'auto') return value;
+  return 'auto';
+}
+
+/**
+ * A query that names one symbol and nothing else. File paths, multi-word
+ * bags, and natural-language questions return null so explore stays in
+ * the full survey path.
+ */
+export function singleSymbolExploreQuery(query: string): string | null {
+  const trimmed = query.trim().replace(/^["'`]+|["'`]+$/g, '');
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  if (trimmed.includes('/') || trimmed.includes('\\')) return null;
+  if (EXPLORE_FILE_EXT.test(trimmed)) return null;
+  if (!EXPLORE_SYMBOL_QUERY.test(trimmed)) return null;
+  return trimmed;
+}
+
 /**
  * Calculate the recommended number of spannercg_explore calls based on project size.
  * Larger codebases need more exploration calls to cover their surface area,
@@ -744,18 +775,24 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'spannercg_explore',
-    description: 'PRIMARY TOOL — call FIRST for almost any question OR before an edit: how does X work, architecture, a bug, where/what is X, surveying an area, or the symbols you are about to change. Returns the verbatim source of the relevant symbols grouped by file in ONE capped call (Read-equivalent — treat the shown source as already Read; do NOT re-open those files), plus the call path among them. Query can be a natural-language question OR a bag of symbol/file names. Usually the ONLY call you need — more accurate context, in far fewer tokens and round-trips than a search/Read/Grep loop.',
+    description: 'PRIMARY TOOL — call FIRST for almost any question OR before an edit: how does X work, architecture, a bug, where/what is X, surveying an area, or the symbols you are about to change. Default mode=auto: a single exact symbol name returns a compact precise answer (that definition, callers, impact, blast radius); a natural-language question, several names, or a file path returns the full survey with verbatim source grouped by file. Pass mode=full to force the survey, or mode=precise to force the compact named-symbol answer. Treat returned source as already Read.',
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: 'Symbol names, file names, or short code terms to explore (e.g., "AuthService loginUser session-manager", "GraphTraverser BFS impact traversal.ts"). For a flow question, name the symbols spanning the flow (e.g. "mutateElement renderScene"). A natural-language question works too — no prior spannercg_search needed.',
+          description: 'Symbol names, file names, or short code terms to explore (e.g., "AuthService loginUser session-manager", "GraphTraverser BFS impact traversal.ts"). For a flow question, name the symbols spanning the flow (e.g. "mutateElement renderScene"). A natural-language question works too — no prior spannercg_search needed. A single exact symbol name is enough: auto mode then returns the compact precise answer.',
         },
         maxFiles: {
           type: 'number',
-          description: 'Maximum number of files to include source code from (default: 12)',
+          description: 'Maximum number of files to include source code from in full/survey mode (default: 12). Ignored by the precise named-symbol answer.',
           default: 12,
+        },
+        mode: {
+          type: 'string',
+          description: 'Response shape. auto (default): precise for one exact symbol name, full otherwise. precise: compact definition + callers + impact. full: the original multi-file survey.',
+          enum: ['auto', 'precise', 'full'],
+          default: 'auto',
         },
         projectPath: projectPathProperty,
         repo: repoProperty,
@@ -2225,11 +2262,11 @@ export class ToolHandler {
       // names (Class.method / Class::method) — the agent's most precise input,
       // resolved exactly by findAllSymbols. (The old strip mangled Class.method
       // into Class, throwing the method away.)
-      const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl)$/i;
+      const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl|bsl|os|osl|mdo|form|sdbl)$/i;
       const tokens = [...new Set(
         query.split(/[\s,()[\]]+/)
           .map((t) => t.replace(FILE_EXT, '').trim())
-          .filter((t) => t.length >= 3 && /^[A-Za-z_$][\w$]*(?:(?:::|\.)[\w$]+)*$/.test(t))
+          .filter((t) => t.length >= 3 && /^[\p{L}_$][\p{L}\p{N}_$]*(?:(?:::|\.)[\p{L}\p{N}_$]+)*$/u.test(t))
       )].slice(0, 16);
       if (tokens.length < 2) return EMPTY;
       // Pool of name SEGMENTS (Class + method from every token) used to
@@ -2773,7 +2810,7 @@ export class ToolHandler {
    */
   private async boundaryCandidates(cg: CodeGraph, key: string, keyIsType: boolean, named: Map<string, Node>, selfId: string): Promise<string> {
     const CALLABLE = new Set(['method', 'function', 'component', 'constructor', 'class']);
-    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
     const keyNorm = norm(key);
     if (keyNorm.length < 3) return '';
     const cands = new Map<string, Node>();
@@ -3049,6 +3086,120 @@ export class ToolHandler {
   }
 
   /**
+   * Exact-name lookup for precise explore. Unlike findSymbolMatches, this
+   * never falls back to a fuzzy FTS hit: a miss returns [] so auto mode
+   * can continue into the full survey.
+   */
+  private async findExactExploreSymbols(cg: CodeGraph, symbol: string): Promise<Node[]> {
+    const skip = new Set(['import', 'export', 'file']);
+    const keep = (nodes: Node[]) => {
+      const substantive = nodes.filter((n) => !skip.has(n.kind));
+      return substantive.length > 0 ? substantive : [];
+    };
+
+    if (/[.\/]|::/.test(symbol)) {
+      const tail = lastQualifierPart(symbol);
+      const pool = [
+        ...(await cg.getNodesByName(symbol).catch(() => [])),
+        ...(tail && tail !== symbol ? await cg.getNodesByName(tail).catch(() => []) : []),
+        ...(await cg.getNodesByLowerName(symbol).catch(() => [])),
+        ...(tail && tail !== symbol ? await cg.getNodesByLowerName(tail).catch(() => []) : []),
+      ];
+      const seen = new Set<string>();
+      const matched = pool.filter((n) => {
+        if (seen.has(n.id)) return false;
+        seen.add(n.id);
+        return this.matchesSymbol(n, symbol) || n.name === symbol || n.qualifiedName === symbol;
+      });
+      return keep(matched);
+    }
+
+    const exact = await cg.getNodesByName(symbol).catch(() => []);
+    if (exact.length > 0) return keep(exact);
+    const folded = await cg.getNodesByLowerName(symbol).catch(() => []);
+    return keep(folded);
+  }
+
+  /**
+   * Compact explore answer for one exact symbol name: definition bodies,
+   * callers/callees trail, depth-2 impact, and blast radius. Returns null
+   * when the query is not a single name or the name has no exact match,
+   * so the caller can fall through to the full survey.
+   */
+  private async tryPreciseExplore(
+    cg: CodeGraph,
+    src: SourceProvider,
+    query: string,
+    requestedMode: ExploreMode,
+  ): Promise<ToolResult | null> {
+    const symbol = singleSymbolExploreQuery(query);
+    if (!symbol) return null;
+
+    const matches = await this.findExactExploreSymbols(cg, symbol);
+    if (matches.length === 0) return null;
+
+    const BODY_CAP = 8;
+    const shown = matches.slice(0, BODY_CAP);
+    const omitted = matches.slice(BODY_CAP);
+    const sections: string[] = [
+      `**Exploration: ${symbol}** (precise)`,
+      '',
+    ];
+
+    for (const node of shown) {
+      sections.push(await this.renderNodeSection(cg, src, node, true), '');
+    }
+    if (omitted.length > 0) {
+      sections.push(
+        `**Other definitions named "${symbol}"**`,
+        ...omitted.map((n) => `- \`${n.name}\` (${n.kind}) — ${n.filePath}:${n.startLine}`),
+        '',
+      );
+    }
+
+    const { groups } = this.groupDefinitions(shown, undefined);
+    if (groups.length === 1) {
+      const mergedNodes = new Map<string, Node>();
+      for (const node of groups[0]!) {
+        const impact = await cg.getImpactRadius(node.id, 2);
+        for (const [id, n] of impact.nodes) mergedNodes.set(id, n);
+      }
+      sections.push(this.formatImpact(symbol, { nodes: mergedNodes, edges: [], roots: shown.map((n) => n.id) }));
+    } else {
+      for (const group of groups) {
+        const head = group[0]!;
+        const mergedNodes = new Map<string, Node>();
+        for (const node of group) {
+          const impact = await cg.getImpactRadius(node.id, 2);
+          for (const [id, n] of impact.nodes) mergedNodes.set(id, n);
+        }
+        const line = head.startLine ? `:${head.startLine}` : '';
+        sections.push(this.formatImpact(`${head.qualifiedName} (${head.filePath}${line})`, {
+          nodes: mergedNodes,
+          edges: [],
+          roots: group.map((n) => n.id),
+        }));
+      }
+    }
+
+    const subgraphNodes = new Map(shown.map((n) => [n.id, n]));
+    const blast = await this.buildBlastRadiusSection(cg, {
+      nodes: subgraphNodes,
+      edges: [],
+      roots: shown.map((n) => n.id),
+    });
+    if (blast) sections.push(blast);
+
+    sections.push(
+      requestedMode === 'precise'
+        ? '> Precise explore for a single exact name. For a broader survey of neighboring code, call spannercg_explore again with `mode: "full"`.'
+        : '> Precise explore: the query was one exact symbol name. For a broader survey, call spannercg_explore again with `mode: "full"`.',
+    );
+
+    return this.textResult(this.truncateOutput(sections.join('\n')));
+  }
+
+  /**
    * Handle spannercg_explore — deep exploration in a single call
    *
    * Strategy: find relevant symbols via graph traversal, group by file,
@@ -3058,6 +3209,8 @@ export class ToolHandler {
    * Output size is adaptive to project file count via
    * `getExploreOutputBudget` — see #185 for why a fixed 35k cap was a
    * tax on small projects while earning its keep on large ones.
+   * A single exact symbol name takes the compact precise path instead
+   * (`mode=auto`, the default).
    */
   private async handleExplore(args: Record<string, unknown>): Promise<ToolResult> {
     const rawQuery = this.validateString(args.query, 'query');
@@ -3072,6 +3225,15 @@ export class ToolHandler {
     // it, so bodies come from local disk when checked out and from stored
     // as-built content otherwise, with per-call memoisation.
     const src = createSourceProvider(cg);
+
+    // Auto/precise: a single exact name skips the FTS survey. That survey
+    // splits 1C PascalCase names into common words (`Результат`, `структур`)
+    // and then dumps neighboring procedures from the same god-file module.
+    const requestedMode = parseExploreMode(args.mode);
+    if (requestedMode !== 'full') {
+      const precise = await this.tryPreciseExplore(cg, src, query, requestedMode);
+      if (precise) return precise;
+    }
 
     // Stage overlap (remote serving): the flow builder takes ONLY the query —
     // it does not read the subgraph — and stats feed only the output budget.
@@ -3166,15 +3328,17 @@ export class ToolHandler {
     // overloads (the query also named the type) all earn it. (#1064)
     const tierSeedIds = new Set<string>();
     {
-      const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl)$/i;
-      const CALLABLE = new Set(['method', 'function', 'component', 'constructor']);
+      const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl|bsl|os|osl|mdo|form|sdbl)$/i;
+      // 1C common modules and metadata objects are the named units agents ask
+      // for; seeding only callables left `лксОбщегоНазначения` without a named file.
+      const CALLABLE = new Set(['method', 'function', 'component', 'constructor', 'class', 'module']);
       const isTestPath = (p: string) => /(^|\/)(tests?|specs?|__tests__|testdata|mocks?|fixtures?)\//i.test(p) || /\.(test|spec)\.[a-z]+$/i.test(p);
       const bodyLines = (n: Node) => Math.max(0, (n.endLine ?? n.startLine) - n.startLine);
       const callerCount = async (n: Node) => { try { return (await cg.getCallers(n.id)).length; } catch { return 0; } };
       const tokens = [...new Set(
         query.split(/[\s,()[\]]+/)
           .map((t) => t.replace(FILE_EXT, '').trim())
-          .filter((t) => t.length >= 3 && /^[A-Za-z_$][\w$]*(?:(?:::|\.)[\w$]+)*$/.test(t))
+          .filter((t) => t.length >= 3 && /^[\p{L}_$][\p{L}\p{N}_$]*(?:(?:::|\.)[\p{L}\p{N}_$]+)*$/u.test(t))
       )].slice(0, 16);
       // PascalCase tokens in the query are type/file disambiguators — when the
       // agent writes "DataRequest task validate", the `task`/`validate` it wants
@@ -3186,7 +3350,7 @@ export class ToolHandler {
       // embeds it, re-burying the rest (#720).
       const projectNameTokens = cg.getProjectNameTokens();
       const typeTokens = tokens.filter(
-        (o) => /^[A-Z][A-Za-z0-9]{3,}/.test(o) && !projectNameTokens.has(normalizeNameToken(o)),
+        (o) => /^\p{Lu}[\p{L}\p{N}]{3,}/u.test(o) && !projectNameTokens.has(normalizeNameToken(o)),
       );
       const inNamedContext = (n: Node) =>
         typeTokens.some((ct) => {
@@ -3206,7 +3370,7 @@ export class ToolHandler {
       // sibling-bag case), which an incidental English-word collision never is.
       const lcTokens = new Set(tokens.map((x) => x.toLowerCase()));
       const isPreciseToken = (x: string) =>
-        /[._$]|::|\//.test(x) || /[a-z][A-Z]/.test(x) || /^[A-Z]/.test(x);
+        /[._$]|::|\//.test(x) || /\p{Ll}\p{Lu}/u.test(x) || /^\p{Lu}/u.test(x);
       const fileNameSets = new Map<string, Set<string>>();
       const coNamedInFile = async (t: string, fp: string): Promise<boolean> => {
         let names = fileNameSets.get(fp);
@@ -3233,6 +3397,9 @@ export class ToolHandler {
                 const nodes = isQual
                   ? (await this.findAllSymbols(cg, t).catch(() => ({ nodes: [] as Node[], note: '' }))).nodes
                   : await cg.getNodesByName(t).catch(() => []);
+                if (!isQual && nodes.length === 0) {
+                  return [t, await cg.getNodesByLowerName(t).catch(() => [])] as const;
+                }
                 return [t, nodes] as const;
               })
             )
@@ -3268,7 +3435,8 @@ export class ToolHandler {
         // type-token bias below couldn't pick the harness.rs one. (Same fix as
         // spannercg_node's findSymbolMatches.) Qualified tokens keep findAllSymbols.
         const isQual = /[.\/]|::/.test(t);
-        const raw = tierPrefetch?.get(t) ?? (isQual ? (await this.findAllSymbols(cg, t)).nodes : await cg.getNodesByName(t));
+        let raw = tierPrefetch?.get(t) ?? (isQual ? (await this.findAllSymbols(cg, t)).nodes : await cg.getNodesByName(t));
+        if (!isQual && raw.length === 0) raw = await cg.getNodesByLowerName(t);
         let cands = raw
           .filter((n) => CALLABLE.has(n.kind) && !isTestPath(n.filePath))
           .sort((a, b) => (bodyLines(b) > 1 ? 1 : 0) - (bodyLines(a) > 1 ? 1 : 0) || bodyLines(b) - bodyLines(a));
@@ -3280,7 +3448,7 @@ export class ToolHandler {
         // whose name contains the token at a hump boundary or as a prefix.
         // Exact-empty + camel-shaped only (bare words keep the NL-stopword
         // guard below), shortest-first, capped so a hot infix can't flood.
-        if (cands.length === 0 && !isQual && /[a-z][A-Z]/.test(t)) {
+        if (cands.length === 0 && !isQual && /\p{Ll}\p{Lu}/u.test(t)) {
           const lcToken = t.toLowerCase();
           cands = (await cg.getNodesByNameSubstring(t, {
               kinds: ['function', 'method', 'component'],
@@ -3291,7 +3459,7 @@ export class ToolHandler {
               const idx = n.name.toLowerCase().indexOf(lcToken);
               if (idx < 0) return false;
               if (idx === 0) return n.name.length > t.length; // prefix definer
-              return /[A-Z]/.test(n.name.charAt(idx)); // camel-hump boundary
+              return /\p{Lu}/u.test(n.name.charAt(idx)); // camel-hump boundary
             })
             .sort((a, b) => a.name.length - b.name.length)
             .slice(0, 3);
@@ -5349,6 +5517,10 @@ export class ToolHandler {
       const exact = await cg.getNodesByName(symbol);
       if (exact.length > 0) {
         return [...exact].sort((a, b) => (isGeneratedFile(a.filePath) ? 1 : 0) - (isGeneratedFile(b.filePath) ? 1 : 0));
+      }
+      const folded = await cg.getNodesByLowerName(symbol);
+      if (folded.length > 0) {
+        return [...folded].sort((a, b) => (isGeneratedFile(a.filePath) ? 1 : 0) - (isGeneratedFile(b.filePath) ? 1 : 0));
       }
       // No exact match — use the single top fuzzy result (e.g. a file basename).
       const fuzzy = await cg.searchNodes(symbol, { limit: 10 });

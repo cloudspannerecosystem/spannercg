@@ -16,9 +16,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Node } from '../types';
 
-/** Normalize a name to a comparable token: lowercase, alphanumerics only. */
+/** Normalize a name to a comparable token: lowercase, letters and digits only. */
 export function normalizeNameToken(raw: string): string {
-  return raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return raw.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 }
 
 /**
@@ -83,6 +83,13 @@ export const STOP_WORDS = new Set([
   // Code-specific noise (avoid filtering common symbol names like get/set/add/build/find/list)
   'code', 'file', 'files', 'function', 'method', 'class', 'type',
   'fix', 'bug', 'called',
+  // Russian function words — 1C queries are often prose plus a Cyrillic symbol.
+  'как', 'что', 'где', 'когда', 'почему', 'зачем', 'какой', 'какая', 'какие',
+  'при', 'для', 'или', 'это', 'эта', 'этот', 'эти', 'чем', 'чтобы', 'если',
+  'уже', 'еще', 'ещё', 'его', 'ее', 'её', 'их', 'они', 'она', 'оно',
+  'все', 'всё', 'был', 'была', 'были', 'быть', 'есть', 'нет',
+  'над', 'под', 'про', 'без', 'через', 'после', 'перед', 'между',
+  'также', 'только', 'можно', 'нужно', 'надо',
 ]);
 
 /**
@@ -93,6 +100,8 @@ export const STOP_WORDS = new Set([
 export function getStemVariants(term: string): string[] {
   const variants = new Set<string>();
   const t = term.toLowerCase();
+  // English suffix stripping is meaningless for Cyrillic and other non-Latin names.
+  if (/[^\u0000-\u007F]/.test(t)) return [];
 
   // -ing: caching→cach/cache, handling→handl/handle, running→run
   if (t.endsWith('ing') && t.length > 5) {
@@ -183,16 +192,26 @@ export function extractSearchTerms(query: string, options?: { stems?: boolean })
     }
   }
 
+  // Keep whole Unicode identifiers (Cyrillic 1C names, etc.) before splitting.
+  const unicodeIdentPattern = /[\p{L}_$][\p{L}\p{N}_$]{2,}/gu;
+  while ((match = unicodeIdentPattern.exec(query)) !== null) {
+    const ident = match[0];
+    if (ident && ident.length >= 3 && /[^\u0000-\u007F]/.test(ident)) {
+      const lower = ident.toLowerCase();
+      if (!STOP_WORDS.has(lower)) tokens.add(lower);
+    }
+  }
+
   // Split camelCase / PascalCase: "getUserName" → "get User Name"
   const camelSplit = query
-    .replace(/([a-z])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+    .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
+    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, '$1 $2');
 
   // Replace underscores and dots with spaces (snake_case, dot.notation)
   const normalised = camelSplit.replace(/[_.]+/g, ' ');
 
-  // Split on any non-alphanumeric character
-  const words = normalised.split(/[^a-zA-Z0-9]+/).filter(Boolean);
+  // Split on any non-letter / non-digit character, including Cyrillic.
+  const words = normalised.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 
   for (const word of words) {
     const lower = word.toLowerCase();
@@ -353,7 +372,7 @@ export function nameMatchBonus(nodeName: string, query: string): number {
 
   // Split query into word-level terms (handles "CacheBuilder build" → ["cache","builder","build"])
   const rawTerms = query
-    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
     .split(/[\s_.\-]+/)
     .map(t => t.toLowerCase())
     .filter(t => t.length >= 2);
@@ -443,7 +462,7 @@ export function isDistinctiveIdentifier(token: string): boolean {
   // snake_case / SCREAMING_SNAKE, or an embedded digit → a deliberate identifier.
   if (/[_0-9]/.test(token)) return true;
   // An uppercase letter anywhere AFTER the first char → a camelCase/PascalCase
-  // boundary (setLastEmail, OrgUserStore) or an acronym (REST, HTTP).
-  if (/[A-Z]/.test(token.slice(1))) return true;
+  // boundary (setLastEmail, OrgUserStore, лксОбщегоНазначения) or an acronym.
+  if (/\p{Lu}/u.test(token.slice(1))) return true;
   return false;
 }

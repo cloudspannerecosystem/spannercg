@@ -24,7 +24,7 @@ You never index anything. You read graphs that the platform team already publish
 
 ## How your agent uses SpannerCG
 
-Your agent gets one tool, `spannercg_explore`. The tool takes a question or a few symbol names and returns the relevant source code, the call paths between the symbols, and a list of what depends on them. One call usually replaces a long chain of file reads and searches. A second tool, `spannercg_list_repos`, lets the agent list every repo on the instance.
+Your agent gets one tool, `spannercg_explore`. The tool takes a question or a few symbol names and returns the relevant source code, the call paths between the symbols, and a list of what depends on them. A single exact symbol name returns a compact precise answer automatically; a broader question returns the full survey. One call usually replaces a long chain of file reads and searches. A second tool, `spannercg_list_repos`, lets the agent list every repo on the instance.
 
 You don't call these tools yourself. The agent picks them up automatically after you configure it.
 
