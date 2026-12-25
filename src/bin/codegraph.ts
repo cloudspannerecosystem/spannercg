@@ -3416,8 +3416,9 @@ program
   .option('-d, --depth <number>', 'Max dependency traversal depth', '5')
   .option('-f, --filter <glob>', 'Custom glob filter for test files (e.g. "e2e/*.spec.ts")')
   .option('-j, --json', 'Output as JSON')
+  .option('--explain', 'With --json, add selection metadata: the tests are picked from the indexed graph, so runtime-only dependencies may be missed and completeness is unknown')
   .option('-q, --quiet', 'Only output file paths, no decoration')
-  .action(async (fileArgs: string[], options: { path?: string; repo?: string; stdin?: boolean; depth?: string; filter?: string; json?: boolean; quiet?: boolean }) => {
+  .action(async (fileArgs: string[], options: { path?: string; repo?: string; stdin?: boolean; depth?: string; filter?: string; json?: boolean; explain?: boolean; quiet?: boolean }) => {
     const projectPath = resolveProjectPath(options.path);
 
     try {
@@ -3456,12 +3457,34 @@ program
           : normalizeIndexPath(f, projectPath))
         .filter(Boolean);
 
+      const maxDepth = parseInt(options.depth || '5', 10);
+
+      // Selection metadata for --explain (#37): the test list comes from the
+      // indexed graph alone, so a dependency that only exists at runtime
+      // (dynamic import by name, env-selected module, ...) can be missing
+      // from it. Scripts can use this to avoid treating the list — empty or
+      // not — as proof that every affected test was found.
+      const selection = {
+        basis: 'indexed-graph',
+        completeness: 'unknown',
+        depth: maxDepth,
+        filter: options.filter ?? null,
+      };
+
       if (changedFiles.length === 0) {
-        if (!options.quiet) info('No files provided. Use file arguments or --stdin.');
+        if (options.json && options.explain) {
+          console.log(JSON.stringify({
+            changedFiles,
+            affectedTests: [],
+            totalDependentsTraversed: 0,
+            selection,
+          }, null, 2));
+        } else if (!options.quiet) {
+          info('No files provided. Use file arguments or --stdin.');
+        }
+        cg.destroy();
         process.exit(0);
       }
-
-      const maxDepth = parseInt(options.depth || '5', 10);
 
       // Common test file patterns
       const defaultTestPatterns = [
@@ -3533,18 +3556,24 @@ program
           changedFiles,
           affectedTests: sortedTests,
           totalDependentsTraversed: allDependents.size,
+          ...(options.explain ? { selection } : {}),
         }, null, 2));
       } else if (options.quiet) {
         for (const t of sortedTests) console.log(t);
       } else {
         if (sortedTests.length === 0) {
-          info('No test files affected by the changed files.');
+          info(options.explain
+            ? 'No matching tests found in the indexed graph. Runtime-only dependencies are not in the graph, so this does not prove no test is affected.'
+            : 'No test files affected by the changed files.');
         } else {
           console.log(chalk.bold(`\nAffected test files (${sortedTests.length}):\n`));
           for (const t of sortedTests) {
             console.log('  ' + chalk.cyan(t));
           }
           console.log();
+          if (options.explain) {
+            info('Selection basis: indexed graph (completeness unknown — runtime-only dependencies may be missed).');
+          }
         }
       }
 
