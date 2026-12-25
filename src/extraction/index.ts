@@ -2740,6 +2740,10 @@ export class ExtractionOrchestrator {
     let reconcileChecks = 0;
     for (const tracked of trackedFiles) {
       if (!currentSet.has(tracked.path) || !fs.existsSync(path.join(this.rootDir, tracked.path))) {
+        // Removals write during reconciliation. Invalidate before the first
+        // write so an interrupted sync cannot leave a trusted SCIP stamp.
+        if (filesRemoved === 0) this.queries.dropScipCorpusMemo();
+
         // Before the cascade deletes them, resurrect incoming cross-file
         // resolution edges as their original refs (#1240 removal case): the
         // callers live in files this sync will NOT revisit, so this is their
@@ -2841,6 +2845,8 @@ export class ExtractionOrchestrator {
         currentFile: filePath,
       });
 
+      // With no removals, this is the first write. A no-op sync keeps the stamp.
+      if (i === 0 && filesRemoved === 0) this.queries.dropScipCorpusMemo();
       const result = await this.indexFile(filePath);
       nodesUpdated += result.nodes.length;
     }
