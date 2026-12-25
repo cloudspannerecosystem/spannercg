@@ -24,7 +24,8 @@ import * as path from 'path';
 import { JsonRpcRequest, JsonRpcNotification, JsonRpcTransport, ErrorCodes } from './transport';
 import { MCPEngine } from './engine';
 import { tools } from './tools';
-import { SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS_NO_ROOT_INDEX } from './server-instructions';
+import { SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS_LOCAL_REPOS, SERVER_INSTRUCTIONS_NO_ROOT_INDEX } from './server-instructions';
+import { localReposConfigured } from '../local-repos';
 import { CodeGraphPackageVersion } from './version';
 import { findNearestCodeGraphRoot } from '../directory';
 import { resolveRegistryCoords } from '../db/attach-resolver';
@@ -222,8 +223,13 @@ export class MCPSession {
     // workspaceFolders (LSP-style), else the --path the server was launched
     // with. cwd is NOT used here — we defer it so a roots/list answer can
     // win over it. See issue #196.
+    const localRepos = localReposConfigured();
     let explicitPath: string | null = null;
-    if (params?.rootUri) {
+    if (localRepos) {
+      // Client workspace folders are host paths. The container resolves repos
+      // by the mounted names from spannercg_list_repos, not by those host paths.
+      explicitPath = null;
+    } else if (params?.rootUri) {
       explicitPath = fileUriToPath(params.rootUri);
     } else if (params?.workspaceFolders?.[0]?.uri) {
       explicitPath = fileUriToPath(params.workspaceFolders[0].uri);
@@ -249,8 +255,14 @@ export class MCPSession {
     // this machine has shared-instance coords, at least announce the capability + point
     // to spannercg_list_repos. All synchronous — never blocks the handshake
     // (an unknown `repo` also self-heals with the full list on first use).
-    const reposNote = this.engine.servedReposNote() ?? crossRepoCapabilityNote(explicitPath);
-    let instructions = initializeInstructions(indexed ? SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS_NO_ROOT_INDEX);
+    const reposNote = localRepos ? null : (this.engine.servedReposNote() ?? crossRepoCapabilityNote(explicitPath));
+    let instructions = initializeInstructions(
+      localRepos
+        ? SERVER_INSTRUCTIONS_LOCAL_REPOS
+        : indexed
+          ? SERVER_INSTRUCTIONS
+          : SERVER_INSTRUCTIONS_NO_ROOT_INDEX,
+    );
     if (reposNote) instructions = `${instructions}\n\n${reposNote}`;
 
     // Respond to the handshake BEFORE doing any heavy init — see issue #172.

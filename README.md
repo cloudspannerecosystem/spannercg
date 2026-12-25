@@ -89,7 +89,7 @@ Windows paths in JSON need doubled backslashes, for example `D:\\git\\spannercg\
 
 ## Docker launch
 
-The image is self-contained. Build it from a clone, mount the codebase at **`/codebase`**, and the container indexes that tree on start.
+The image is self-contained. Build it from a clone, mount one or more codebases, and the container indexes every mounted tree on start. You do not run `spannercg index` by hand.
 
 ```bash
 docker build -t spannercg:local .
@@ -111,11 +111,22 @@ docker run -d --name spannercg `
   spannercg:local
 ```
 
-The mount must be writable. The container uses the local SQLite graph only.
+The mount must be writable. The container uses the local SQLite graph only. On the first start it builds the index. On later starts it refreshes that index.
+
+Several repositories: mount each host folder at its own in-container path and list those paths in `SPANNERCG_CODEBASE`, separated by commas. The repository name is the folder name inside the container.
+
+```powershell
+docker run -d --name spannercg `
+  -v D:\absolute\path\to\repo-a:/repos/repo-a `
+  -v D:\absolute\path\to\repo-b:/repos/repo-b `
+  -e SPANNERCG_CODEBASE=/repos/repo-a,/repos/repo-b `
+  spannercg:local
+```
 
 Query the running container:
 
 ```bash
+docker exec spannercg spannercg repos
 docker exec spannercg spannercg query MyProcedure --path /codebase
 docker exec spannercg spannercg explore MyProcedure --path /codebase --no-daemon
 docker exec spannercg spannercg status /codebase
@@ -142,7 +153,7 @@ Build the image first. Cursor starts the container itself over stdio, so do not 
         "-i",
         "--rm",
         "-e",
-        "SPANNERCG_MCP_TOOLS=explore,node,callers,impact",
+        "SPANNERCG_MCP_TOOLS=explore,node,callers,impact,list_repos",
         "-v",
         "/absolute/path/to/your-repo:/codebase",
         "spannercg:local",
@@ -153,7 +164,7 @@ Build the image first. Cursor starts the container itself over stdio, so do not 
 }
 ```
 
-On Windows use a host path such as `D:\\absolute\\path\\to\\your-repo:/codebase`. The container mounts that tree at `/codebase` and indexes it on start. The same four tools are listed as in the local CLI setup: `spannercg_explore`, `spannercg_node`, `spannercg_callers`, and `spannercg_impact`.
+On Windows use a host path such as `D:\\absolute\\path\\to\\your-repo:/codebase`. The container mounts that tree at `/codebase` and indexes it on start. For several repositories, add one `-v` per folder and set `SPANNERCG_CODEBASE` to the comma-separated in-container paths. MCP then lists `spannercg_list_repos`, and every query tool requires `repo` with one of those names. A single `/codebase` mount is named `codebase`.
 
 Compose:
 

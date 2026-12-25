@@ -37,7 +37,7 @@ ENV NODE_ENV=production \
     SPANNERCG_CODEBASE=/codebase \
     SPANNERCG_NO_DAEMON=1 \
     SPANNERCG_NO_WATCH=1 \
-    SPANNERCG_MCP_TOOLS=explore,node,callers,impact
+    SPANNERCG_MCP_TOOLS=explore,node,callers,impact,list_repos
 
 WORKDIR /codebase
 

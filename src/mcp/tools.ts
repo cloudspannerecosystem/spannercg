@@ -48,6 +48,14 @@ import { clamp, validateProjectPath, isConfigLeafNode, CONFIG_LEAF_LANGUAGES } f
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { scanDynamicDispatch } from './dynamic-boundaries';
 import { createSourceProvider, type SourceProvider } from './source-provider';
+import {
+  formatLocalRepoList,
+  listLocalRepos,
+  localRepoRequiredMessage,
+  localRepoUnknownMessage,
+  localReposConfigured,
+  resolveLocalRepo,
+} from '../local-repos';
 import { RepoRouter, RegistryUnavailableError, type RepoInfo } from './repo-router';
 import { AttachResolutionError } from '../db/attach-resolver';
 import { getUpdateNotice } from '../upgrade/update-check';
@@ -889,6 +897,37 @@ function withRequiredProjectPath(defs: ToolDefinition[]): ToolDefinition[] {
   });
 }
 
+const LOCAL_REPO_PROPERTY: PropertySchema = {
+  type: 'string',
+  description: 'Name of the mounted repository to search. Call spannercg_list_repos and pass one of the returned names. Required on every query tool.',
+};
+
+/** Local multi-repo surface: list_repos stays visible, and every query tool requires `repo`. */
+function withLocalRepoSurface(defs: ToolDefinition[]): ToolDefinition[] {
+  const listed = defs.some((tool) => tool.name === 'spannercg_list_repos')
+    ? defs
+    : [...defs, tools.find((tool) => tool.name === 'spannercg_list_repos')!];
+  return listed.map((tool) => {
+    if (tool.name === 'spannercg_list_repos') {
+      return {
+        ...tool,
+        description: 'List the repositories mounted in this server. Call this first, then pass one returned name as `repo` to every query tool.',
+        inputSchema: { type: 'object', properties: {} },
+      };
+    }
+    if (!tool.inputSchema.properties.repo) return tool;
+    const required = tool.inputSchema.required ?? [];
+    return {
+      ...tool,
+      inputSchema: {
+        ...tool.inputSchema,
+        properties: { ...tool.inputSchema.properties, repo: LOCAL_REPO_PROPERTY },
+        required: required.includes('repo') ? required : [...required, 'repo'],
+      },
+    };
+  });
+}
+
 /**
  * Allowlist-filtered tool definitions WITHOUT an engine — the static surface the
  * proxy answers `tools/list` with before any project is open. Mirrors
@@ -897,11 +936,14 @@ function withRequiredProjectPath(defs: ToolDefinition[]): ToolDefinition[] {
  */
 export function getStaticTools(): ToolDefinition[] {
   const raw = process.env.SPANNERCG_MCP_TOOLS;
+  let visible: ToolDefinition[];
   if (!raw || !raw.trim()) {
-    return tools.filter(t => DEFAULT_MCP_TOOLS.has(t.name.replace(/^spannercg_/, '')));
+    visible = tools.filter(t => DEFAULT_MCP_TOOLS.has(t.name.replace(/^spannercg_/, '')));
+  } else {
+    const allow = new Set(raw.split(',').map(s => s.trim().replace(/^spannercg_/, '')).filter(Boolean));
+    visible = allow.size ? tools.filter(t => allow.has(t.name.replace(/^spannercg_/, ''))) : tools;
   }
-  const allow = new Set(raw.split(',').map(s => s.trim().replace(/^spannercg_/, '')).filter(Boolean));
-  return allow.size ? tools.filter(t => allow.has(t.name.replace(/^spannercg_/, ''))) : tools;
+  return localReposConfigured() ? withLocalRepoSurface(visible) : visible;
 }
 
 /**
@@ -1086,6 +1128,7 @@ export class ToolHandler {
 
   /** Whether a tool name passes the SPANNERCG_MCP_TOOLS allowlist (if any). */
   private isToolAllowed(name: string): boolean {
+    if (localReposConfigured() && name.replace(/^spannercg_/, '') === 'list_repos') return true;
     const allow = this.toolAllowlist();
     return !allow || allow.has(name.replace(/^spannercg_/, ''));
   }
@@ -1111,6 +1154,10 @@ export class ToolHandler {
     if (this.repoRouter && !allow) {
       const lr = tools.find(t => t.name === 'spannercg_list_repos');
       if (lr && !visible.some(t => t.name === lr.name)) visible = [...visible, lr];
+    }
+    if (localReposConfigured()) {
+      visible = withLocalRepoSurface(visible);
+      if (!this.cg) return visible;
     }
     // No default project loaded → no-root-index case (#993): a gateway server
     // started outside any repo, or a monorepo root whose indexes live in
@@ -1624,6 +1671,12 @@ export class ToolHandler {
    */
   async execute(toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
     try {
+      if (localReposConfigured()) {
+        const routed = this.routeLocalRepoCall(toolName, args);
+        if ('result' in routed) return routed.result;
+        args = routed.args;
+        if (toolName === 'spannercg_list_repos') return this.handleLocalListRepos();
+      }
       // Block the first tool call on the engine's post-open reconcile so we
       // never serve rows for files deleted/edited while no MCP server was
       // running. The wait is time-boxed (#905): a huge-repo reconcile takes
@@ -1805,8 +1858,45 @@ export class ToolHandler {
     }
   }
 
+  /** Resolve a local mounted repo before the usual projectPath open. */
+  private routeLocalRepoCall(
+    toolName: string,
+    args: Record<string, unknown>,
+  ): { args: Record<string, unknown> } | { result: ToolResult } {
+    if (toolName === 'spannercg_list_repos') return { args };
+    let repos;
+    try {
+      repos = listLocalRepos();
+    } catch (err) {
+      return { result: this.textResult(err instanceof Error ? err.message : String(err)) };
+    }
+    const repo = typeof args.repo === 'string' ? args.repo.trim() : '';
+    if (!repo) return { result: this.textResult(localRepoRequiredMessage(repos)) };
+    const resolved = resolveLocalRepo(repo);
+    if (!resolved) return { result: this.textResult(localRepoUnknownMessage(repo, repos)) };
+    if (!resolved.indexed) {
+      return {
+        result: this.textResult(
+          `Repository "${resolved.name}" is mounted at ${resolved.path} but is not indexed yet. The container indexes mounted repositories on start.`,
+        ),
+      };
+    }
+    const next: Record<string, unknown> = { ...args, projectPath: resolved.path };
+    delete next.repo;
+    return { args: next };
+  }
+
+  private handleLocalListRepos(): ToolResult {
+    try {
+      return this.textResult(formatLocalRepoList(listLocalRepos()));
+    } catch (err) {
+      return this.textResult(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   /** Handle spannercg_list_repos — the served-repo directory (E3 / task #54). */
   private async handleListRepos(): Promise<ToolResult> {
+    if (localReposConfigured()) return this.handleLocalListRepos();
     if (!this.repoRouter) {
       throw new RepoGuidanceError(
         'This spannercg server is not bound to a shared instance, so there are no other repos to list. ' +

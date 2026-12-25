@@ -53,6 +53,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
 import { getCodeGraphDir, setCodeGraphDirOverride, hasCodeGraphDirOverride, isInitialized, isSpannerAttachRoot, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, hasStructuralKeyword, extractCodeTokens } from '../directory';
+import { formatLocalRepoList, listLocalRepos, localReposConfigured } from '../local-repos';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
 import { createShimmerProgress } from '../ui/shimmer-progress';
@@ -2443,6 +2444,15 @@ program
   .option('-j, --json', 'Output as JSON')
   .action(async (options: { json?: boolean }) => {
     try {
+      if (localReposConfigured()) {
+        const repos = listLocalRepos();
+        if (options.json) {
+          console.log(JSON.stringify(repos, null, 2));
+          return;
+        }
+        console.log(formatLocalRepoList(repos));
+        return;
+      }
       const router = await buildCliRepoRouter();
       if (!router) {
         error('No shared instance is configured on this machine — run `spannercg setup` (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');

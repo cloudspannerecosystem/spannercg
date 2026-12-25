@@ -61,6 +61,17 @@ Use \`spannercg_explore\` BEFORE \`Read\` or \`Grep\` in onboarded repositories 
  * tools afterward). Instead of an "inactive" note, this variant tells the agent
  * spannercg works **per project** and across served repos.
  */
+export const SERVER_INSTRUCTIONS_LOCAL_REPOS = `# SpannerCG — several local repositories
+
+This server indexes every repository folder mounted at start. There is no default repository.
+
+- Call \`spannercg_list_repos\` to see the mounted names.
+- Pass that name as \`repo\` on every query, including \`spannercg_explore\`.
+- Use \`spannercg_explore\` before Read or Grep. One exact symbol name returns the compact precise answer.
+
+Indexing runs when the container starts. Do not run \`spannercg index\` yourself.
+`;
+
 export const SERVER_INSTRUCTIONS_NO_ROOT_INDEX = `# SpannerCG — available (per-project and cross-repo)
 
 SpannerCG serves a pre-computed code graph: one \`spannercg_explore\` call returns verbatim, line-numbered source PLUS call paths and blast-radius dependents — replacing a grep + Read loop in one round-trip. A single exact symbol name uses the compact precise answer automatically.
