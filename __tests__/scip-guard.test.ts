@@ -624,6 +624,37 @@ describe('scip-guard real lifecycle', () => {
     }
   }
 
+  it('re-applies the same SCIP artifact after sync is interrupted between files', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scip-between-files-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const scip = writeAmbiguousFixture(dir);
+    const cg = await CodeGraph.init(dir, { index: false });
+    cleanups.push(() => cg.destroy());
+    await cg.indexAll({ scipIndexPath: scip });
+    const expected = [{ tgt: 'zeta.ts', prov: 'scip' }];
+    expect(callerCalls(cg)).toEqual(expected);
+
+    // Re-indexing zeta.ts removes the incoming SCIP call. Interrupt before
+    // the second file is stored, while the extraction loop is still running.
+    fs.appendFileSync(path.join(dir, 'zeta.ts'), '// edit\n');
+    const scratch = path.join(dir, 'scratch.ts');
+    fs.writeFileSync(scratch, 'export const x = 1;\n');
+    await expect(cg.sync({
+      paths: ['zeta.ts', 'scratch.ts'],
+      scipIndexPath: scip,
+      onProgress: (p) => {
+        if (p.phase === 'parsing' && p.currentFile === 'scratch.ts') throw new Error('interrupted');
+      },
+    })).rejects.toThrow('interrupted');
+    expect(callerCalls(cg)).toEqual([]);
+
+    // Discard the unindexed file so no source change forces a refresh.
+    fs.unlinkSync(scratch);
+    const retry = await cg.sync({ scipIndexPath: scip });
+    expect(retry).toMatchObject({ filesAdded: 0, filesModified: 0, filesRemoved: 0 });
+    expect(callerCalls(cg)).toEqual(expected);
+  });
+
   it('an interrupted `sync --scip` drops the corpus stamp first, so a same-artifact retry re-applies the overlay', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scip-interrupt-'));
     const refDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scip-interrupt-ref-'));

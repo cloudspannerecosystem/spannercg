@@ -3016,6 +3016,13 @@ export class QueryBuilder {
     ).run(key, value, Date.now());
   }
 
+  /** Force the next sync with the same SCIP artifact to re-apply its overlay. */
+  dropScipCorpusMemo(): void {
+    if (this.getMetadata('scip_corpus_hash')) {
+      this.setMetadata('scip_corpus_hash', '');
+    }
+  }
+
   /**
    * Get all metadata as a key-value record
    */

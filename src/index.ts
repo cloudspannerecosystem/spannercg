@@ -609,15 +609,11 @@ export class CodeGraph {
     return this.projectRoot;
   }
 
-  /**
-   * Drop the cached `scip_corpus_hash` memo so a later `sync --scip` with the
-   * same artifact re-applies the overlay instead of skipping it as a no-op.
-   */
+  // Full indexing and clear treat metadata as advisory. Incremental sync
+  // calls QueryBuilder directly so invalidation failures stop the write.
   private dropScipCorpusMemo(): void {
     try {
-      if (this.queries.getMetadata('scip_corpus_hash')) {
-        this.queries.setMetadata('scip_corpus_hash', '');
-      }
+      this.queries.dropScipCorpusMemo();
     } catch { /* advisory */ }
   }
 
@@ -1029,16 +1025,6 @@ export class CodeGraph {
         })();
 
         const result = await this.orchestrator.sync(options.onProgress, options.paths);
-
-        // Marker-first SCIP memo invalidation: ANY sync that re-extracted or
-        // removed files (with or without --scip) drops `scip_corpus_hash`
-        // before anything else can fail, so an interrupted run (Ctrl-C, crash,
-        // overlay error) never leaves a stamp vouching for SCIP edges it has
-        // already invalidated. A `--scip` run re-stamps it marker-last after
-        // its overlay fully applies; no-op syncs keep the stamp untouched.
-        if (result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0) {
-          this.dropScipCorpusMemo();
-        }
 
         // Fold the store phase's WAL BEFORE the post-store reads below
         // (resolution reads on the main thread) — same rationale as
