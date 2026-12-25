@@ -3,8 +3,7 @@
 #
 #   docker compose up --build
 #
-# Local SQLite mode needs no key. For Cloud Spanner, also set the variables
-# documented in DOCKER.md and mount the service-account JSON key.
+# Local SQLite only. Cloud graph access is not used.
 
 services:
   spannercg:
@@ -13,12 +12,7 @@ services:
     environment:
       SPANNERCG_CODEBASE: /codebase
       SPANNERCG_MODE: serve
-      # Optional Cloud Spanner (omit for independent local mode):
-      # SPANNERCG_SPANNER_BACKEND: cloud
-      # SPANNERCG_SPANNER_PROJECT: my-gcp-project
-      # SPANNERCG_SPANNER_INSTANCE: spanner-code-knowledge
-      # GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/gcp-key.json
+      SPANNERCG_MCP_TOOLS: explore,node,callers,impact
     volumes:
       - ${SPANNERCG_HOST_CODEBASE:-.}:/codebase
-      # - ${SPANNERCG_HOST_GCP_KEY}:/run/secrets/gcp-key.json:ro
     stdin_open: false

@@ -2,7 +2,9 @@
 
 Code graph for a local codebase, including 1C (BSL). Index a repository, then query symbols, explore call paths, or serve the same graph to an AI agent over MCP.
 
-Local mode stores the graph in SQLite under `.spannercg/` in the indexed tree. It needs no SpannerCG API key, no Google Cloud project, and no Spanner Omni.
+Local mode stores the graph in SQLite under `.spannercg/` in the indexed tree.
+
+The cloud dependency was removed so a local run does not try to reach a remote graph service and fail. Indexing and MCP work entirely on this machine.
 
 ## What to install
 
@@ -72,11 +74,16 @@ Index the target repo first. Then add a Cursor MCP server. For this project only
         "--mcp",
         "--path",
         "/absolute/path/to/your-repo"
-      ]
+      ],
+      "env": {
+        "SPANNERCG_MCP_TOOLS": "explore,node,callers,impact"
+      }
     }
   }
 }
 ```
+
+Without `SPANNERCG_MCP_TOOLS`, Cursor sees only `spannercg_explore`. The allowlist above also exposes `spannercg_node`, `spannercg_callers`, and `spannercg_impact`. On a repo with fewer than 500 indexed files, `callers` and `impact` stay hidden even with the allowlist.
 
 Windows paths in JSON need doubled backslashes, for example `D:\\git\\spannercg\\dist\\bin\\codegraph.js`. After `npm link`, `command` can be `spannercg` and `args` can be `["serve", "--mcp", "--path", "/absolute/path/to/your-repo"]`. Restart the Cursor MCP server after saving.
 
@@ -104,7 +111,7 @@ docker run -d --name spannercg `
   spannercg:local
 ```
 
-The mount must be writable. Local Docker mode needs **no SpannerCG API key**.
+The mount must be writable. The container uses the local SQLite graph only.
 
 Query the running container:
 
@@ -134,6 +141,8 @@ Build the image first. Cursor starts the container itself over stdio, so do not 
         "run",
         "-i",
         "--rm",
+        "-e",
+        "SPANNERCG_MCP_TOOLS=explore,node,callers,impact",
         "-v",
         "/absolute/path/to/your-repo:/codebase",
         "spannercg:local",
@@ -144,7 +153,7 @@ Build the image first. Cursor starts the container itself over stdio, so do not 
 }
 ```
 
-On Windows use a host path such as `D:\\absolute\\path\\to\\your-repo:/codebase`. The container mounts that tree at `/codebase` and indexes it on start. Local Docker MCP needs no SpannerCG API key.
+On Windows use a host path such as `D:\\absolute\\path\\to\\your-repo:/codebase`. The container mounts that tree at `/codebase` and indexes it on start. The same four tools are listed as in the local CLI setup: `spannercg_explore`, `spannercg_node`, `spannercg_callers`, and `spannercg_impact`.
 
 Compose:
 
@@ -153,16 +162,6 @@ SPANNERCG_HOST_CODEBASE=/absolute/path/to/your-repo docker compose up --build
 ```
 
 Stop the container with `docker rm -f spannercg`. More Docker flags are in [DOCKER.md](DOCKER.md).
-
-## Optional Cloud Spanner
-
-Cloud Spanner is optional. Local CLI and local Docker work without it.
-
-If you do publish to Cloud Spanner, the runtime uses Google credentials, not a SpannerCG API key:
-
-- `GOOGLE_APPLICATION_CREDENTIALS` — path to a service-account JSON key
-- `SPANNERCG_SPANNER_PROJECT`
-- `SPANNERCG_SPANNER_INSTANCE`
 
 ## License
 

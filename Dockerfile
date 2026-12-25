@@ -35,7 +35,8 @@ RUN chmod +x /usr/local/bin/spannercg-entrypoint /opt/spannercg/dist/bin/codegra
 ENV NODE_ENV=production \
     SPANNERCG_CODEBASE=/codebase \
     SPANNERCG_NO_DAEMON=1 \
-    SPANNERCG_NO_WATCH=1
+    SPANNERCG_NO_WATCH=1 \
+    SPANNERCG_MCP_TOOLS=explore,node,callers,impact
 
 WORKDIR /codebase
 

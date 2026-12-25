@@ -1,23 +1,8 @@
 # SpannerCG in Docker
 
-Clone this repository, build the image, mount a codebase, and the container indexes and serves that graph on its own. The default path stores the graph in local SQLite inside the mounted tree (`.spannercg/`). It does not use a host SpannerCG daemon and does not use Spanner Omni.
+Clone this repository, build the image, mount a codebase, and the container indexes and serves that graph on its own. The graph is stored in local SQLite inside the mounted tree (`.spannercg/`).
 
-## What key is required
-
-**Local Docker mode needs no key.** Indexing, `query`, `explore`, `status`, and MCP over stdio all run against the local SQLite graph. There is no SpannerCG API key, license key, or token in the runtime.
-
-A key is required only when you opt into **Google Cloud Spanner**:
-
-| Setting | Role |
-|---|---|
-| `GOOGLE_APPLICATION_CREDENTIALS` | Path **inside the container** to a Google service-account JSON key. This is the credential name the Spanner client already uses. |
-| `SPANNERCG_SPANNER_PROJECT` | Google Cloud project id |
-| `SPANNERCG_SPANNER_INSTANCE` | Cloud Spanner instance id |
-| `SPANNERCG_SPANNER_BACKEND=cloud` | Optional; Cloud is the default when an instance is set |
-
-Spanner Omni needs no Google credentials, but this image cannot talk to a **host** Omni container: SpannerCG accepts only a loopback Omni endpoint (`localhost` / `127.0.0.1` / `::1`), and Omni binds its API to loopback. Independent container use is the local SQLite path.
-
-The live `status --dashboard` portal also needs a Spanner (Cloud or Omni) backend and binds to `127.0.0.1` only, so it is not the Docker serving path. Use CLI commands or MCP instead.
+The cloud dependency was removed so a local container run does not try to reach a remote graph service and fail. Indexing and MCP work inside the container.
 
 ## Build
 
@@ -78,7 +63,7 @@ docker compose up --build
 
 ### MCP (stdio)
 
-MCP is a stdio server. Keep stdin open (`-i`) and set `SPANNERCG_MODE=mcp` (pass `mcp` as the container command):
+MCP is a stdio server. Keep stdin open (`-i`) and pass `mcp` as the container command:
 
 ```bash
 docker run -i --rm \
@@ -87,7 +72,7 @@ docker run -i --rm \
   spannercg:local mcp
 ```
 
-Point the agent at that `docker run -i …` command instead of a host `spannercg serve --mcp`.
+The image sets `SPANNERCG_MCP_TOOLS=explore,node,callers,impact`, so MCP lists `spannercg_explore`, `spannercg_node`, `spannercg_callers`, and `spannercg_impact`. Cursor setup is in [README.md](README.md).
 
 ### One-shot index
 
@@ -99,21 +84,6 @@ docker run --rm \
 
 Skip re-index on later starts with `-e SPANNERCG_SKIP_INDEX=1` if `.spannercg/` is already present.
 
-### Optional Cloud Spanner
-
-```bash
-docker run -d --name spannercg \
-  -v /absolute/path/to/your-repo:/codebase \
-  -v /absolute/path/to/gcp-key.json:/run/secrets/gcp-key.json:ro \
-  -e GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/gcp-key.json \
-  -e SPANNERCG_SPANNER_BACKEND=cloud \
-  -e SPANNERCG_SPANNER_PROJECT=my-gcp-project \
-  -e SPANNERCG_SPANNER_INSTANCE=spanner-code-knowledge \
-  spannercg:local
-```
-
-The local SQLite index is still built first. Publishing to Cloud Spanner uses the existing `SPANNERCG_SPANNER_*` environment contract.
-
 ## Environment
 
 | Variable | Default | Meaning |
@@ -123,8 +93,6 @@ The local SQLite index is still built first. Publishing to Cloud Spanner uses th
 | `SPANNERCG_SKIP_INDEX` | unset | Set to `1` to skip indexing at start |
 | `SPANNERCG_NO_DAEMON` | `1` | Serve in-process; do not spawn a background daemon |
 | `SPANNERCG_NO_WATCH` | `1` | Disable the file watcher (bind mounts, especially on Docker Desktop) |
-| `GOOGLE_APPLICATION_CREDENTIALS` | unset | Cloud Spanner service-account key path inside the container |
-| `SPANNERCG_SPANNER_PROJECT` | unset | Cloud Spanner project |
-| `SPANNERCG_SPANNER_INSTANCE` | unset | Cloud Spanner instance |
+| `SPANNERCG_MCP_TOOLS` | `explore,node,callers,impact` | MCP tools listed to the agent |
 
 Container commands: `serve` (default), `index`, `mcp`, or any `spannercg` CLI argument list.
