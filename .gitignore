@@ -9,6 +9,8 @@ dist/
 # IDE
 .idea/
 .vscode/
+.cursor/
+.serena/
 *.swp
 *.swo
 *~

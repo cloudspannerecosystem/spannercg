@@ -56,6 +56,30 @@ You can put the CLI on `PATH` with `npm link` after the build; then the same com
 
 `index` writes `.spannercg/` into the target repo. Local SQLite mode does not need `spannercg setup`.
 
+### Connect MCP to Cursor (local CLI)
+
+Index the target repo first. Then add a Cursor MCP server. For this project only, create `.cursor/mcp.json` in the spannercg clone or in the repo you are asking about. `.cursor/` is gitignored, so this file stays on your machine.
+
+```json
+{
+  "mcpServers": {
+    "spannercg": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "/absolute/path/to/spannercg/dist/bin/codegraph.js",
+        "serve",
+        "--mcp",
+        "--path",
+        "/absolute/path/to/your-repo"
+      ]
+    }
+  }
+}
+```
+
+Windows paths in JSON need doubled backslashes, for example `D:\\git\\spannercg\\dist\\bin\\codegraph.js`. After `npm link`, `command` can be `spannercg` and `args` can be `["serve", "--mcp", "--path", "/absolute/path/to/your-repo"]`. Restart the Cursor MCP server after saving.
+
 ## Docker launch
 
 The image is self-contained. Build it from a clone, mount the codebase at **`/codebase`**, and the container indexes that tree on start.
@@ -95,6 +119,32 @@ MCP over stdio:
 ```bash
 docker run -i --rm -v /absolute/path/to/your-repo:/codebase spannercg:local mcp
 ```
+
+### Connect MCP to Cursor (Docker)
+
+Build the image first. Cursor starts the container itself over stdio, so do not leave a separate `docker run -d` MCP process. Put this in Cursor MCP settings or in a local `.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "spannercg": {
+      "type": "stdio",
+      "command": "docker",
+      "args": [
+        "run",
+        "-i",
+        "--rm",
+        "-v",
+        "/absolute/path/to/your-repo:/codebase",
+        "spannercg:local",
+        "mcp"
+      ]
+    }
+  }
+}
+```
+
+On Windows use a host path such as `D:\\absolute\\path\\to\\your-repo:/codebase`. The container mounts that tree at `/codebase` and indexes it on start. Local Docker MCP needs no SpannerCG API key.
 
 Compose:
 
