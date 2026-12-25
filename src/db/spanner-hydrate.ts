@@ -295,14 +295,24 @@ export async function hydrateScratchFromRemote(opts: {
   const { extractFromSource } = await import('../extraction');
   // The pre-parse runs before the sync has initialized anything — load the
   // grammar runtime explicitly or extractFromSource yields empty results.
-  const { initGrammars, loadAllGrammars } = await import('../extraction/grammars');
+  const { initGrammars, loadAllGrammars, detectLanguage } = await import('../extraction/grammars');
+  const { loadExtensionOverrides } = await import('../project-config');
+  const { markdownLinkFiles } = await import('../resolution/markdown-refs');
+  const overrides = loadExtensionOverrides(projectRoot);
+  const linkedFiles = new Set<string>();
   await initGrammars();
   await loadAllGrammars();
   const parseTargets = [...changed, ...added].filter((p) => fs.existsSync(path.join(projectRoot, p)));
   for (const rel of parseTargets) {
     try {
-      const res = extractFromSource(rel, fs.readFileSync(path.join(projectRoot, rel), 'utf8'));
+      const source = fs.readFileSync(path.join(projectRoot, rel), 'utf8');
+      const language = detectLanguage(rel, source, overrides);
+      const res = extractFromSource(rel, source, language);
       for (const r of res.unresolvedReferences) {
+        if (language === 'markdown' && r.referenceName.startsWith('/')) {
+          for (const file of markdownLinkFiles(r.referenceName)) linkedFiles.add(file);
+          continue;
+        }
         referenced.add(r.referenceName);
         const tail = r.referenceName.split(/::|\./).pop();
         if (tail) referenced.add(tail);
@@ -322,6 +332,10 @@ export async function hydrateScratchFromRemote(opts: {
   const pCandidates = referenced.size > 0
     ? armed(streamFan('candidates', [...referenced],
         (c) => store.streamNodesByNames(c, nodeSink)))
+    : null;
+  // Markdown links name a path, not a symbol: pull the linked files' nodes.
+  const pLinked = linkedFiles.size > 0
+    ? armed(streamFan('linkedFiles', [...linkedFiles], (c) => store.streamNodesByFilePaths(c, nodeSink)))
     : null;
   // #1240 retry rows: buffered (narrow rows; written at a barrier after their
   // from-nodes). Sorted by seq to keep the retry order independent of chunk
@@ -366,6 +380,7 @@ export async function hydrateScratchFromRemote(opts: {
   }
 
   if (pCandidates) await pCandidates;
+  if (pLinked) await pLinked;
 
   if (pRetry) {
     // A retry row's from-node usually lives in an UNCHANGED file (that's the

@@ -36,6 +36,7 @@ import { loadWorkspacePackages, type WorkspacePackages } from './workspace-packa
 import { logDebug } from '../errors';
 import type { ReExport } from './types';
 import { LRUCache } from './lru-cache';
+import { isMarkdownHeading, resolveMarkdownRef } from './markdown-refs';
 
 /** Node kinds that can declare supertypes (extends/implements). */
 const SUPERTYPE_BEARING_KINDS = new Set<Node['kind']>([
@@ -460,7 +461,7 @@ export class ReferenceResolver {
         if (this.knownNames && !this.knownNames.has(name)) return EMPTY_NODES;
         const cached = this.nameCache.get(name);
         if (cached !== undefined) return cached;
-        const result = this.queries.getNodesByName(name);
+        const result = this.queries.getNodesByName(name).filter((n) => !isMarkdownHeading(n));
         this.nameCache.set(name, result);
         return result;
       },
@@ -607,7 +608,7 @@ export class ReferenceResolver {
       getNodesByLowerName: (lowerName: string) => {
         const cached = this.lowerNameCache.get(lowerName);
         if (cached !== undefined) return cached;
-        const result = this.queries.getNodesByLowerName(lowerName);
+        const result = this.queries.getNodesByLowerName(lowerName).filter((n) => !isMarkdownHeading(n));
         this.lowerNameCache.set(lowerName, result);
         return result;
       },
@@ -894,6 +895,12 @@ export class ReferenceResolver {
       (ref.referenceName.includes('.') || ref.referenceName.includes('/'))
     ) {
       return this.resolveCfmlComponentPath(ref);
+    }
+
+    // Markdown links are repository paths and snippet identifiers need a unique
+    // match, so neither goes through the name-matching strategies below.
+    if (ref.language === 'markdown') {
+      return resolveMarkdownRef(ref, this.context);
     }
 
     // Fast pre-filter: skip if no symbol with this name exists anywhere
