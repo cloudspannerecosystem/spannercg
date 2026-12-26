@@ -223,6 +223,12 @@ export function withByteMeter<T extends object>(
 
 const MESSAGE_SIZE_RE = /message larger than max|Sent message larger|Received message larger|exceeds maximum.*size/i;
 const TRANSIENT_TRANSPORT_RE = /UNAVAILABLE|Connection dropped|Stream removed|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|RST_STREAM/i;
+// Spanner/Omni interleaved-child visibility lag between nodes (stage 1) and
+// edges (stage 2) reports NOT_FOUND (5) — or defensively FAILED_PRECONDITION (9) —
+// with "Parent row for row [...] in table <t> is missing" (#50). Because all
+// BatchWrite mutations are idempotent upserts with deterministic keys, retrying
+// only the affected child groups with backoff recovers without re-running the push.
+const MISSING_INTERLEAVED_PARENT_RE = /Parent row for row .* is missing/i;
 
 export function extractNumericGrpcCode(err: unknown): number | undefined {
   if (!err || typeof err !== 'object') return undefined;
@@ -244,7 +250,9 @@ export function isRetryableBatchWriteStatus(code: number | undefined, message: s
   if (MESSAGE_SIZE_RE.test(message)) return false;
   const codeRetryable =
     code !== undefined && (code === 4 || code === 8 || code === 10 || code === 13 || code === 14);
-  return codeRetryable || TRANSIENT_TRANSPORT_RE.test(message);
+  const missingParentRetryable =
+    (code === 5 || code === 9) && MISSING_INTERLEAVED_PARENT_RE.test(message);
+  return codeRetryable || missingParentRetryable || TRANSIENT_TRANSPORT_RE.test(message);
 }
 
 export function isRetryableSpannerError(err: unknown): boolean {
@@ -339,10 +347,11 @@ export async function runBatchWriteChunkWithRetry<G extends object>(opts: {
         const code = resp.status?.code ?? 0;
         const msg = resp.status?.message ?? 'unknown';
         if (resp.indexes === undefined) {
-          // Compatibility with minimal test streams that omit `indexes`:
-          if (code === 0) {
-            for (let r = 0; r < reqGroups.length; r++) ackedRel.add(r);
-          } else {
+          // Never treat a code=0 response without `indexes` as acknowledging
+          // every group in the request (#50): unacknowledged groups must stay
+          // in `remaining` until explicitly confirmed by index so stage 1
+          // (nodes) cannot resolve before every parent row has committed.
+          if (code !== 0) {
             const origIdx = attemptOrigIndices[0]!;
             const entry = { origIdx, code, message: msg };
             if (isRetryableBatchWriteStatus(code, msg)) {

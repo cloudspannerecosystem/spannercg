@@ -193,6 +193,22 @@ describe('isRetryableBatchWriteStatus & isRetryableSpannerError', () => {
     expect(isRetryableSpannerError(Object.assign(new Error('2 UNKNOWN: Stream removed'), { code: 2 }))).toBe(true);
     expect(isRetryableSpannerError(Object.assign(new Error('2 UNKNOWN: read ECONNRESET'), { code: 2 }))).toBe(true);
     expect(isRetryableSpannerError(Object.assign(new Error('Row already exists'), { code: 6 }))).toBe(false);
+    // Spanner/Omni interleaved missing-parent visibility lag (#50) retries only
+    // for the specific "Parent row for row ... is missing" shape on codes 5 / 9,
+    // while generic code 5 / 9 errors remain permanent.
+    expect(
+      isRetryableBatchWriteStatus(
+        5,
+        'Parent row for row [n1,n2,calls,1,0] in table edges is missing. Row cannot be written.',
+      )
+    ).toBe(true);
+    expect(
+      isRetryableBatchWriteStatus(
+        9,
+        'Parent row for row [n1,n2,calls,1,0] in table edges is missing. Row cannot be written.',
+      )
+    ).toBe(true);
+    expect(isRetryableBatchWriteStatus(5, 'Database not found')).toBe(false);
   });
 });
 
@@ -422,6 +438,116 @@ describe('runBatchWriteChunkWithRetry', () => {
     ).rejects.toThrow(
       /13 INTERNAL: RST_STREAM \(1 retryable group failure\(s\) before stream termination: \[group#0 code=10 table=nodes, key=g0: Aborted mid-stream\]\)/
     );
+  });
+
+  it('does not treat a code=0 response without indexes as acknowledging all groups (#50)', async () => {
+    const groups = [{ id: 'n0' }, { id: 'n1' }];
+    const seenCalls: string[][] = [];
+
+    await runBatchWriteChunkWithRetry({
+      label: 'Spanner',
+      chunk: groups,
+      maxAttempts: 3,
+      backoffMs: () => 1,
+      openStream: (reqGroups) => {
+        seenCalls.push(reqGroups.map((g) => g.id));
+        if (seenCalls.length === 1) {
+          // Response with omitted `indexes` must NOT mark groups as committed.
+          return makeStream([
+            { type: 'data', resp: { status: { code: 0 } } },
+            { type: 'end' },
+          ]);
+        }
+        return makeStream([
+          { type: 'data', resp: { indexes: [0, 1], status: { code: 0 } } },
+          { type: 'end' },
+        ]);
+      },
+    });
+    expect(seenCalls).toEqual([['n0', 'n1'], ['n0', 'n1']]);
+
+    // Exhausting attempts when indexes are never provided fails with incomplete ack error.
+    await expect(
+      runBatchWriteChunkWithRetry({
+        label: 'Spanner',
+        chunk: groups,
+        maxAttempts: 2,
+        backoffMs: () => 1,
+        openStream: () =>
+          makeStream([
+            { type: 'data', resp: { status: { code: 0 } } },
+            { type: 'end' },
+          ]),
+      })
+    ).rejects.toThrow(/batchWrite incomplete after 2 attempts: 2 of 2 group\(s\) received no acknowledgement/);
+  });
+
+  it('retries only edge groups that fail with NOT_FOUND missing interleave parent (#50)', async () => {
+    const groups = [{ id: 'e0' }, { id: 'e1' }, { id: 'e2' }];
+    const targets = new Map(groups.map((g) => [g, [{ table: 'edges', key: g.id }]]));
+    const seenCalls: string[][] = [];
+
+    await runBatchWriteChunkWithRetry({
+      label: 'Spanner',
+      chunk: groups,
+      maxAttempts: 4,
+      backoffMs: () => 1,
+      getGroupTargets: (g) => targets.get(g),
+      openStream: (reqGroups) => {
+        seenCalls.push(reqGroups.map((g) => g.id));
+        if (seenCalls.length === 1) {
+          return makeStream([
+            { type: 'data', resp: { indexes: [0, 2], status: { code: 0 } } },
+            {
+              type: 'data',
+              resp: {
+                indexes: [1],
+                status: {
+                  code: 5,
+                  message: 'Parent row for row [n1,n2,calls,1,0] in table edges is missing. Row cannot be written.',
+                },
+              },
+            },
+            { type: 'end' },
+          ]);
+        }
+        return makeStream([
+          { type: 'data', resp: { indexes: [0], status: { code: 0 } } },
+          { type: 'end' },
+        ]);
+      },
+    });
+
+    expect(seenCalls).toEqual([['e0', 'e1', 'e2'], ['e1']]);
+
+    // Persistent genuine missing parent still surfaces code=5 diagnostics after maxAttempts.
+    let persistentAttempts = 0;
+    await expect(
+      runBatchWriteChunkWithRetry({
+        label: 'Spanner',
+        chunk: [groups[1]!],
+        maxAttempts: 2,
+        backoffMs: () => 1,
+        getGroupTargets: (g) => targets.get(g),
+        openStream: () => {
+          persistentAttempts++;
+          return makeStream([
+            {
+              type: 'data',
+              resp: {
+                indexes: [0],
+                status: {
+                  code: 5,
+                  message: 'Parent row for row [n1,n2,calls,1,0] in table edges is missing. Row cannot be written.',
+                },
+              },
+            },
+            { type: 'end' },
+          ]);
+        },
+      })
+    ).rejects.toThrow(/after 2 attempts.*code 5; \[group#0 code=5 table=edges, key=e1: Parent row for row/);
+    expect(persistentAttempts).toBe(2);
   });
 });
 
