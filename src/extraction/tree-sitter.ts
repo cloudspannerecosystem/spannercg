@@ -4506,6 +4506,24 @@ export class TreeSitterExtractor {
               // Go receivers resolve strictly via validated field-hop
               // inference (see matchGoFieldChainCall) or stay unresolved.
               calleeName = `${getNodeText(receiver, this.source).replace(/\s+/g, '')}.${methodName}`;
+            } else if (
+              (this.language === 'typescript' || this.language === 'tsx') &&
+              receiver &&
+              (receiver.type === 'member_expression' ||
+                (receiver.type === 'non_null_expression' && receiver.namedChild(0)?.type === 'member_expression'))
+            ) {
+              // TypeScript class-property call `this._userRepository.save(...)`
+              // (including `this.repo!.save(...)` / `this.repo?.save(...)`):
+              // keep `this.<prop>.<method>` so resolution can infer the
+              // property's declared type from the enclosing class's fields,
+              // constructor parameter properties, or constructor assignments
+              // (#52) rather than falling back to a bare method name that can
+              // link to the wrong class when method names collide.
+              const innerRecv = receiver.type === 'non_null_expression' ? receiver.namedChild(0)! : receiver;
+              const compact = getNodeText(innerRecv, this.source).replace(/\s+/g, '').replace(/\?\./g, '.');
+              calleeName = /^this\.#?[A-Za-z_$][\w$]*$/.test(compact)
+                ? `${compact}.${methodName}`
+                : methodName;
             } else {
               calleeName = methodName;
             }

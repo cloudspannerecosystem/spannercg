@@ -56,6 +56,9 @@ const CHAIN_SHAPE = /^(.+)\(\)\.(\w+)$/;
 /** PHP `$this->prop->method()` encoded as `this->prop.method` — no `()`, so CHAIN_SHAPE misses it. */
 const PHP_PROP_SHAPE = /^this->\w+\.\w+$/;
 
+/** TypeScript `this.<prop>.method()` encoded as `this.<prop>.<method>` (#52). */
+const TS_PROP_SHAPE = /^this\.#?[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*$/;
+
 /**
  * Cache size limits. Each per-resolver cache is bounded so memory
  * stays flat on large codebases (20k+ files). Sizes were chosen to
@@ -1057,12 +1060,13 @@ export class ReferenceResolver {
       ) {
         this.deferredChainRefs.push(ref);
       } else if (
-        // PHP `$this->prop->method()` (encoded `this->prop.method`): its method
-        // may live on the property's declared supertype, resolvable only once
-        // implements/extends edges exist — defer to the same conformance pass.
+        // PHP `$this->prop->method()` (encoded `this->prop.method`) and
+        // TypeScript `this.<prop>.method()` (#52): the method may live on the
+        // property's declared supertype, resolvable only once implements/extends
+        // edges exist — defer to the same conformance pass.
         ref.referenceKind === 'calls' &&
-        ref.language === 'php' &&
-        PHP_PROP_SHAPE.test(ref.referenceName)
+        ((ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName)) ||
+          ((ref.language === 'typescript' || ref.language === 'tsx') && TS_PROP_SHAPE.test(ref.referenceName)))
       ) {
         this.deferredChainRefs.push(ref);
       }
@@ -1309,7 +1313,9 @@ export class ReferenceResolver {
       // inference + resolveMethodOnType conformance walk); `::`-receiver
       // languages (Rust) split on `::` (matchScopedCallChain); other
       // dotted-receiver languages on `.` (matchDottedCallChain).
-      const chainMatch = (ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName))
+      const chainMatch =
+        ((ref.language === 'php' && PHP_PROP_SHAPE.test(ref.referenceName)) ||
+          ((ref.language === 'typescript' || ref.language === 'tsx') && TS_PROP_SHAPE.test(ref.referenceName)))
         ? matchMethodCall(ref, this.context)
         : SCOPED_CHAIN_LANGUAGES.has(ref.language)
         ? matchScopedCallChain(ref, this.context)

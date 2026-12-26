@@ -12,6 +12,7 @@
  * Handles symbol name matching for reference resolution.
  */
 
+import * as path from 'path';
 import { Language, Node } from '../types';
 import { UnresolvedRef, ResolvedRef, ResolutionContext } from './types';
 
@@ -660,12 +661,27 @@ export function resolveMethodOnType(
   }
 
   if (matches.length > 1 && preferredFqn) {
-    const ext = ref.language === 'kotlin' ? '.kt' : '.java';
-    const fqnPath = preferredFqn.replace(/\./g, '/') + ext;
-    const chosen = matches.find((m) => {
-      const fp = m.filePath.replace(/\\/g, '/');
-      return fp.endsWith(fqnPath) || fp.endsWith('/' + fqnPath);
-    });
+    let chosen: Node | undefined;
+    if (ref.language === 'typescript' || ref.language === 'tsx') {
+      const wantPath = preferredFqn.replace(/\\/g, '/').replace(/\.(?:[cm]?ts|[cm]?js|tsx|jsx)$/, '');
+      chosen = matches.find((m) => {
+        const fp = m.filePath.replace(/\\/g, '/');
+        const fpNoExt = fp.replace(/\.(?:[cm]?ts|[cm]?js|tsx|jsx)$/, '');
+        return (
+          fpNoExt === wantPath ||
+          fpNoExt.endsWith('/' + wantPath) ||
+          fpNoExt === wantPath + '/index' ||
+          fpNoExt.endsWith('/' + wantPath + '/index')
+        );
+      });
+    } else {
+      const ext = ref.language === 'kotlin' ? '.kt' : '.java';
+      const fqnPath = preferredFqn.replace(/\./g, '/') + ext;
+      chosen = matches.find((m) => {
+        const fp = m.filePath.replace(/\\/g, '/');
+        return fp.endsWith(fqnPath) || fp.endsWith('/' + fqnPath);
+      });
+    }
     if (chosen) {
       return {
         original: ref,
@@ -1693,6 +1709,141 @@ function inferPhpAssignedPropertyType(
 }
 
 /**
+ * TypeScript/TSX: recover the declared type of a class property referenced as
+ * `this.<prop>.method()` from the enclosing class (#52). Covers:
+ *   1. Constructor parameter properties (`constructor(private _repo: UserRepository)`,
+ *      including `readonly`, `public`, `protected`, optional `?`, and `@Inject(...)`
+ *      decorators).
+ *   2. Typed class fields (`private readonly _repo!: UserRepository;`,
+ *      `#repo: UserRepository;`, `repo?: UserRepository | null;`).
+ *   3. Direct `new` initializers (`private _repo = new UserRepository()` or
+ *      `this._repo = new UserRepository()`).
+ *   4. Classic constructor assignments (`constructor(repo: UserRepository) { this._repo = repo; }`).
+ *
+ * Scoped strictly to the enclosing class and skips non-constructor method bodies
+ * for bare `prop: Type` declarations so an unrelated local variable in another
+ * method or class cannot mis-type the field. Ambiguous multi-class unions
+ * (`UserService | AdminService`) return null rather than guessing.
+ */
+function inferTsPropertyType(
+  propName: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+): string | null {
+  const lines = context.getFileLines
+    ? context.getFileLines(ref.filePath)
+    : (context.readFile(ref.filePath)?.split(/\r?\n/) ?? null);
+  if (!lines || lines.length === 0) return null;
+
+  const inFile = context.getNodesInFile(ref.filePath);
+
+  // Scope strictly to the tightest enclosing class when one is indexed.
+  let enclosing: Node | null = null;
+  for (const n of inFile) {
+    if (n.kind !== 'class') continue;
+    const end = n.endLine ?? n.startLine;
+    if (n.startLine <= ref.line && end >= ref.line) {
+      if (!enclosing || n.startLine >= enclosing.startLine) enclosing = n;
+    }
+  }
+
+  const scopeStartLine = enclosing ? enclosing.startLine : 1;
+  const scopeEndLine = enclosing ? (enclosing.endLine ?? lines.length) : lines.length;
+  const startIdx = Math.max(0, scopeStartLine - 1);
+  const endIdx = Math.min(lines.length - 1, scopeEndLine - 1);
+
+  const nonCtorMethodSpans: Array<{ start: number; end: number }> = [];
+  for (const n of inFile) {
+    if (n.kind !== 'method' && n.kind !== 'function') continue;
+    if (n.name === 'constructor') continue;
+    const mEnd = n.endLine ?? n.startLine;
+    if (n.startLine >= scopeStartLine && mEnd <= scopeEndLine) {
+      nonCtorMethodSpans.push({ start: n.startLine, end: mEnd });
+    }
+  }
+  const isInsideNonCtorMethod = (lineNum1Based: number): boolean => {
+    for (const span of nonCtorMethodSpans) {
+      if (lineNum1Based >= span.start && lineNum1Based <= span.end) return true;
+    }
+    return false;
+  };
+
+  const escaped = propName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Typed field or constructor parameter property. Rejects multi-class unions
+  // (`A | B`), while permitting nullable unions (`A | null | undefined`) and
+  // generic arguments (`Repository<User>`).
+  const typedDeclRe = new RegExp(
+    `(?:^|[^\\w$#.])${escaped}\\s*[?!]?\\s*:\\s*(?:readonly\\s+)?([A-Z][\\w.$]*)(?:<[^>()]*>)?(?:\\s*\\|\\s*(?:null|undefined))*(?=\\s*(?:[=,;){}\\r\\n]|$))`,
+  );
+  // Direct initializer on field or `this.<prop> = new Type(...)`.
+  const fieldNewRe = new RegExp(
+    `(?:^|[^\\w$#.])${escaped}\\s*(?:[?!]?\\s*:[^=]+)?=\\s*new\\s+([A-Z][\\w.$]*)`,
+  );
+  const thisNewRe = new RegExp(
+    `\\bthis\\.${escaped}\\s*=\\s*new\\s+([A-Z][\\w.$]*)`,
+  );
+
+  // Pass 1: typed field / constructor parameter property / field `= new Type()`.
+  for (let i = startIdx; i <= endIdx; i++) {
+    const line = lines[i];
+    if (!line || line.length > 10_000) continue;
+    if (isInsideNonCtorMethod(i + 1)) continue;
+    const mTyped = line.match(typedDeclRe);
+    if (mTyped && mTyped[1]) {
+      const type = normalizeInferredTypeName(mTyped[1]);
+      if (type) return type;
+    }
+    const mNew = line.match(fieldNewRe);
+    if (mNew && mNew[1]) {
+      const type = normalizeInferredTypeName(mNew[1]);
+      if (type) return type;
+    }
+  }
+
+  // Pass 2: `this.<prop> = new Type(...)` anywhere inside the enclosing class.
+  for (let i = startIdx; i <= endIdx; i++) {
+    const line = lines[i];
+    if (!line || line.length > 10_000) continue;
+    const mThisNew = line.match(thisNewRe);
+    if (mThisNew && mThisNew[1]) {
+      const type = normalizeInferredTypeName(mThisNew[1]);
+      if (type) return type;
+    }
+  }
+
+  // Pass 3: classic constructor assignment `this.<prop> = <varName>` where
+  // `<varName>` has a typed parameter or local initializer in the same method.
+  const assignRe = new RegExp(`\\bthis\\.${escaped}\\s*=\\s*([A-Za-z_$][\\w$]*)\\s*[;\\r\\n]?`);
+  for (let i = startIdx; i <= endIdx; i++) {
+    const line = lines[i];
+    if (!line || line.length > 10_000) continue;
+    const mAssign = line.match(assignRe);
+    if (!mAssign || !mAssign[1]) continue;
+    const varName = mAssign[1];
+    if (NON_TYPE_RECEIVER_TOKENS.has(varName)) continue;
+
+    const escapedVar = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const varTypedRe = new RegExp(
+      `(?:^|[^\\w$#.])${escapedVar}\\s*[?!]?\\s*:\\s*(?:readonly\\s+)?([A-Z][\\w.$]*)(?:<[^>()]*>)?(?:\\s*\\|\\s*(?:null|undefined))*(?=\\s*(?:[=,;){}\\r\\n]|$))`,
+    );
+    const varNewRe = new RegExp(`\\b${escapedVar}\\b\\s*=\\s*new\\s+([A-Z][\\w.$]*)`);
+    for (let j = i; j >= startIdx; j--) {
+      const l = lines[j];
+      if (l && l.length <= 10_000) {
+        const vt = l.match(varTypedRe) ?? l.match(varNewRe);
+        if (vt && vt[1]) {
+          const type = normalizeInferredTypeName(vt[1]);
+          if (type) return type;
+        }
+      }
+      if (l && /\bconstructor\s*\(/.test(l)) break;
+    }
+  }
+
+  return null;
+}
+
+/**
  * Try to resolve by method name on a class/object
  */
 export function matchMethodCall(
@@ -1756,6 +1907,54 @@ export function matchMethodCall(
       'instance-method',
       importedFqnOf(inferredType, ref, context),
     );
+  }
+
+  // TypeScript/TSX property receiver: `this.<prop>.method()` reaches the
+  // resolver as `this.<prop>.<method>` (#52). Resolve EXCLUSIVELY through the
+  // property's declared/inferred type + resolveMethodOnType validation so a
+  // same-named method on the enclosing class or an unrelated service is never
+  // linked by accident.
+  const tsThisPropMatch =
+    (ref.language === 'typescript' || ref.language === 'tsx')
+      ? ref.referenceName.match(/^this\.(#?[A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)$/)
+      : null;
+  if (tsThisPropMatch) {
+    const [, propName, tsMethodName] = tsThisPropMatch;
+    const inferredType = inferTsPropertyType(propName!, ref, context);
+    if (!inferredType) return null;
+    const imp = context
+      .getImportMappings(ref.filePath, ref.language)
+      .find((i) => i.localName === inferredType);
+    const targetType =
+      imp && imp.exportedName && !imp.isDefault && !imp.isNamespace
+        ? imp.exportedName
+        : inferredType;
+    let preferredPath = imp?.resolvedPath?.replace(/\\/g, '/');
+    if (!preferredPath && imp?.source && imp.source.startsWith('.')) {
+      const callerDir = path.posix.dirname(ref.filePath.replace(/\\/g, '/'));
+      preferredPath = path.posix.normalize(path.posix.join(callerDir, imp.source));
+    }
+    const direct = resolveMethodOnType(
+      targetType,
+      tsMethodName!,
+      ref,
+      context,
+      0.9,
+      'instance-method',
+      preferredPath,
+    );
+    if (direct) return direct;
+    const siblingLang: Language = ref.language === 'tsx' ? 'typescript' : 'tsx';
+    const crossExt = resolveMethodOnType(
+      targetType,
+      tsMethodName!,
+      { ...ref, language: siblingLang },
+      context,
+      0.9,
+      'instance-method',
+      preferredPath,
+    );
+    return crossExt ? { ...crossExt, original: ref } : null;
   }
 
   const match = dotMatch || colonMatch || luaColonMatch || rDollarMatch;

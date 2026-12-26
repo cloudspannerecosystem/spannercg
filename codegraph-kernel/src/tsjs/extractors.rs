@@ -1078,9 +1078,42 @@ impl<'t> Walker<'t> {
                         } else {
                             callee_name = method_name.to_string();
                         }
+                    } else if self.variant.is_ts()
+                        && receiver.is_some_and(|r| {
+                            r.kind() == "member_expression"
+                                || (r.kind() == "non_null_expression"
+                                    && r.named_child(0)
+                                        .is_some_and(|c| c.kind() == "member_expression"))
+                        })
+                    {
+                        let inner_recv = {
+                            let r = receiver.unwrap();
+                            if r.kind() == "non_null_expression" {
+                                r.named_child(0).unwrap()
+                            } else {
+                                r
+                            }
+                        };
+                        let compact: String = self
+                            .text(inner_recv)
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                            .replace("?.", ".");
+                        let is_this_prop = compact.strip_prefix("this.").is_some_and(|prop| {
+                            let ident = prop.strip_prefix('#').unwrap_or(prop);
+                            let mut chars = ident.chars();
+                            chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+                                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                        });
+                        if is_this_prop {
+                            callee_name = format!("{compact}.{method_name}");
+                        } else {
+                            callee_name = method_name.to_string();
+                        }
                     } else {
                         // (the call-receiver re-encode branches are other
-                        // languages'; TS/JS keeps the bare method name)
+                        // languages'; JS keeps the bare method name)
                         callee_name = method_name.to_string();
                     }
                 }
