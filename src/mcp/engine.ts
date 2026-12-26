@@ -78,7 +78,9 @@ export class MCPEngine {
   // project is open — workers each hold their own WAL read connection.
   private queryPool: QueryPool | null = null;
   private configChecked = false;
-  private configMtimeMs: number | null = null;
+  private configFingerprint: string | null = null;
+  private configWatchTimer: ReturnType<typeof setInterval> | null = null;
+  private toolsListListeners = new Set<() => void>();
 
   constructor(opts: MCPEngineOptions = {}) {
     this.opts = { watch: opts.watch ?? true, queryPool: opts.queryPool ?? false };
@@ -133,19 +135,57 @@ export class MCPEngine {
     return this.toolHandler;
   }
 
-  private readConfigMtimeMs(): number | null {
+  private readConfigFingerprint(): string | null {
     try {
-      return fs.statSync(globalConfigPath()).mtimeMs;
+      const st = fs.statSync(globalConfigPath());
+      return `${st.mtimeMs}:${st.size}`;
     } catch {
       return null;
     }
   }
 
-  /** Re-run `configureRepoRouter` when `~/.config/spannercg/config.json` mtimeMs changes. */
-  refreshConfigIfChanged(): void {
-    if (this.closed || !this.configChecked) return;
-    const current = this.readConfigMtimeMs();
-    if (current === this.configMtimeMs) return;
+  /** Subscribe to tool-list surface changes (e.g. mid-session config.json hot-reload). */
+  onToolsListChanged(listener: () => void): () => void {
+    this.toolsListListeners.add(listener);
+    return () => {
+      this.toolsListListeners.delete(listener);
+    };
+  }
+
+  private notifyToolsListChanged(): void {
+    for (const listener of this.toolsListListeners) {
+      try { listener(); } catch { /* ignore listener failure */ }
+    }
+  }
+
+  /**
+   * Poll `~/.config/spannercg/config.json` (by stat fingerprint) so a
+   * mid-session `spannercg connect` / `spannercg setup` rebinds the router and
+   * notifies connected MCP clients without requiring a restart (#40).
+   * Safe when `~/.config/spannercg/` does not exist yet; unref'd so it never
+   * keeps the process alive on shutdown.
+   */
+  startConfigWatch(): void {
+    if (this.closed || this.configWatchTimer) return;
+    if (!this.configChecked) {
+      this.configureRepoRouter(this.projectPath ?? process.cwd());
+    }
+    const raw = process.env.SPANNERCG_CONFIG_WATCH_MS;
+    const parsed = raw !== undefined ? Number(raw) : 1000;
+    const intervalMs = Number.isFinite(parsed) ? parsed : 1000;
+    if (intervalMs <= 0) return;
+    this.configWatchTimer = setInterval(() => {
+      this.refreshConfigIfChanged();
+    }, intervalMs);
+    this.configWatchTimer.unref?.();
+  }
+
+  /** Re-run `configureRepoRouter` when `~/.config/spannercg/config.json` changes. */
+  refreshConfigIfChanged(): boolean {
+    if (this.closed || !this.configChecked) return false;
+    const current = this.readConfigFingerprint();
+    if (current === this.configFingerprint) return false;
+    const hadRouter = this.toolHandler.hasRepoRouter();
     clearAttachCaches();
     if (this.cg?.isAttached()) {
       try {
@@ -157,6 +197,10 @@ export class MCPEngine {
       this.toolHandler.clearDefaultCodeGraph();
     }
     this.configureRepoRouter(this.projectPath ?? process.cwd());
+    if (this.toolHandler.hasRepoRouter() !== hadRouter) {
+      this.notifyToolsListChanged();
+    }
+    return true;
   }
 
   /** Whether the default project's SpannerCG is open. */
@@ -241,7 +285,7 @@ export class MCPEngine {
    */
   private configureRepoRouter(_root: string): void {
     this.configChecked = true;
-    this.configMtimeMs = this.readConfigMtimeMs();
+    this.configFingerprint = this.readConfigFingerprint();
     try {
       const coords = resolveRegistryCoords();
       const router = coords ? new RepoRouter(coords) : null;
@@ -268,6 +312,11 @@ export class MCPEngine {
   stop(): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.configWatchTimer) {
+      clearInterval(this.configWatchTimer);
+      this.configWatchTimer = null;
+    }
+    this.toolsListListeners.clear();
     // Detach + terminate the worker pool first so no tool call routes to a
     // worker mid-teardown; outstanding pool calls resolve with graceful guidance.
     this.toolHandler.setQueryPool(null);
@@ -317,6 +366,7 @@ export class MCPEngine {
       if (err instanceof Error && err.name === 'AttachResolutionError') {
         this.toolHandler.setDefaultOpenFailure(msg);
       }
+      this.configureRepoRouter(resolvedRoot);
       process.stderr.write(`[SpannerCG MCP] Failed to open project at ${resolvedRoot}: ${msg}\n`);
     }
   }

@@ -38,6 +38,7 @@ import { CodeGraphPackageVersion } from './version';
 import { SERVER_INFO, PROTOCOL_VERSION, initializeInstructions } from './session';
 import { SERVER_INSTRUCTIONS } from './server-instructions';
 import { getStaticTools } from './tools';
+import { clearAttachCaches } from '../db/attach-resolver';
 import type { MCPEngine } from './engine';
 
 /** Default poll cadence for the PPID watchdog (same as the direct server). */
@@ -252,7 +253,13 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
     process.exit(0);
   };
   const ensureEngine = (): Promise<void> => {
-    if (!engine) engine = deps.makeEngine();
+    if (!engine) {
+      engine = deps.makeEngine();
+      engine.onToolsListChanged(() => {
+        if (!shuttingDown) writeClient({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+      });
+      engine.startConfigWatch();
+    }
     if (!engineReady) engineReady = engine.ensureInitialized(deps.root).catch(() => { /* degraded */ });
     return engineReady;
   };
@@ -304,9 +311,10 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
       let msg: JsonRpc; try { msg = JSON.parse(line) as JsonRpc; } catch { routeToDaemon(line); continue; }
       if (msg.method === 'initialize') {
         clientInitId = msg.id;
-        writeClient({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: initializeInstructions(SERVER_INSTRUCTIONS) } });
+        writeClient({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: PROTOCOL_VERSION, capabilities: { tools: { listChanged: true } }, serverInfo: SERVER_INFO, instructions: initializeInstructions(SERVER_INSTRUCTIONS) } });
         routeToDaemon(line); // prime the daemon so it resolves the project (its reply is suppressed below)
       } else if (msg.method === 'tools/list') {
+        clearAttachCaches();
         writeClient({ jsonrpc: '2.0', id: msg.id, result: { tools: getStaticTools() } });
       } else if (msg.method === 'resources/list') {
         // No resources exposed — answer the probe locally so it never reaches

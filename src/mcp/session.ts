@@ -137,6 +137,8 @@ export class MCPSession {
   private rootsAttempted = false;
   private resolvePromise: Promise<void> | null = null;
   private explicitProjectPath: string | null;
+  private initialized = false;
+  private unsubscribeToolsChanged: (() => void) | null = null;
 
   constructor(
     private transport: JsonRpcTransport,
@@ -151,6 +153,12 @@ export class MCPSession {
    * session lives for as long as the transport is open.
    */
   start(): void {
+    this.unsubscribeToolsChanged?.();
+    this.unsubscribeToolsChanged = this.engine.onToolsListChanged(() => {
+      if (this.initialized) {
+        this.transport.notify('notifications/tools/list_changed');
+      }
+    });
     this.transport.start(this.handleMessage.bind(this));
   }
 
@@ -159,6 +167,9 @@ export class MCPSession {
    * other sessions) or call `process.exit` (the daemon decides when to exit).
    */
   stop(): void {
+    this.unsubscribeToolsChanged?.();
+    this.unsubscribeToolsChanged = null;
+    this.initialized = false;
     this.transport.stop();
   }
 
@@ -256,10 +267,12 @@ export class MCPSession {
     // Respond to the handshake BEFORE doing any heavy init — see issue #172.
     this.transport.sendResult(request.id, {
       protocolVersion: PROTOCOL_VERSION,
-      capabilities: { tools: {} },
+      capabilities: { tools: { listChanged: true } },
       serverInfo: SERVER_INFO,
       instructions,
     });
+    this.initialized = true;
+    this.engine.startConfigWatch();
 
     if (explicitPath) {
       // Kick off engine init in the background. If another session in the

@@ -16,6 +16,7 @@ import type CodeGraph from '../index';
 import { SpannerBackendError } from '../errors';
 import type { QueryPool } from './query-pool';
 import { findNearestCodeGraphRoot } from '../directory';
+import { resolveRegistryCoords } from '../db/attach-resolver';
 import { GraphTraverser } from '../graph/traversal';
 import { StaticSubgraphStore } from '../db/static-subgraph';
 // Lazy-load the heavy SpannerCG chain off the MCP startup path — see the same
@@ -861,7 +862,18 @@ function withRequiredProjectPath(defs: ToolDefinition[]): ToolDefinition[] {
 export function getStaticTools(): ToolDefinition[] {
   const raw = process.env.SPANNERCG_MCP_TOOLS;
   if (!raw || !raw.trim()) {
-    return tools.filter(t => DEFAULT_MCP_TOOLS.has(t.name.replace(/^spannercg_/, '')));
+    let visible = tools.filter(t => DEFAULT_MCP_TOOLS.has(t.name.replace(/^spannercg_/, '')));
+    let hasRegistry = false;
+    try {
+      hasRegistry = resolveRegistryCoords() !== null;
+    } catch {
+      hasRegistry = false;
+    }
+    if (hasRegistry) {
+      const lr = tools.find(t => t.name === 'spannercg_list_repos');
+      if (lr && !visible.some(t => t.name === lr.name)) visible = [...visible, lr];
+    }
+    return visible;
   }
   const allow = new Set(raw.split(',').map(s => s.trim().replace(/^spannercg_/, '')).filter(Boolean));
   return allow.size ? tools.filter(t => allow.has(t.name.replace(/^spannercg_/, ''))) : tools;
@@ -1259,6 +1271,11 @@ export class ToolHandler {
       try { this.repoRouter.closeAll(); } catch { /* best effort */ }
     }
     this.repoRouter = router;
+  }
+
+  /** Whether a shared-instance cross-repo router is currently bound. */
+  hasRepoRouter(): boolean {
+    return this.repoRouter !== null;
   }
 
   /** One-line served-repo note for the initialize instructions (★ maintainer
