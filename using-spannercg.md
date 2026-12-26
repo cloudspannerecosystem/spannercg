@@ -370,12 +370,15 @@ spannercg daemon
 
 | Option | Commands | Purpose |
 |---|---|---|
+| `--project ID`, `--instance ID`, `--registry-db NAME` | `connect`, `setup` | Pass Google Cloud coordinates non-interactively (`--registry-db` defaults to `codegraph-registry`). |
+| `--backend omni`, `--endpoint HOST:PORT` | `setup` | Configure a local Spanner Omni backend (default endpoint `localhost:15000`). |
+| `--reconfigure` | `connect`, `setup` | Re-prompt or overwrite saved connection settings even when this machine is already configured. |
 | `--target IDS`, `--location WHERE`, `--yes` | `install`, `uninstall` | Choose agents, choose global or per-repo scope, skip prompts. |
 | `--print-config ID` | `install` | Print an agent's configuration block without writing files. |
 | `--no-permissions` | `install` | Skip the auto-allow permission list (Claude Code only). |
 | `--repo NAME` | `explore`, `status`, `query`, `node`, `callers`, `callees`, `impact`, `files`, `affected` | Query another repo on the instance, no checkout needed. |
 | `--json` | `repos`, `status`, `query` | Machine-readable output. |
-| `SPANNERCG_MCP_TOOLS` | environment | Expose more MCP tools to agents, such as `explore,node,search,callers`. The default is `explore` only. |
+| `SPANNERCG_MCP_TOOLS` | environment | Expose more MCP tools to agents, such as `explore,node,search,callers`. By default, agents see `spannercg_explore` (and `spannercg_list_repos` when connected to a shared instance). |
 
 Your connection settings live in `~/.config/spannercg/config.json` (`%APPDATA%\spannercg` on Windows). The file holds coordinates only; credentials stay with gcloud.
 

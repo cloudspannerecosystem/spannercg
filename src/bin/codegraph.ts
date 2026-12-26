@@ -69,6 +69,9 @@ import { installFatalHandlers } from './fatal-handler';
 import { relaunchWithWasmRuntimeFlagsIfNeeded } from '../extraction/wasm-runtime-flags';
 import { installCommandSupervision } from './command-supervision';
 import { EXTRACTION_VERSION } from '../extraction/extraction-version';
+import { ALL_TARGETS } from '../installer/targets/registry';
+
+const REGISTERED_TARGET_NAMES = ALL_TARGETS.map((t) => t.displayName).join(', ');
 
 // Decided once, before `--color`/`--no-color` are stripped from argv below
 // (#1281). Piped/redirected stdout, NO_COLOR, or --no-color -> plain output.
@@ -3560,7 +3563,7 @@ program
  */
 program
   .command('install')
-  .description('Install spannercg MCP server into one or more agents (Claude Code, Cursor, Codex CLI, opencode, Hermes Agent)')
+  .description(`Install spannercg MCP server into one or more agents (${REGISTERED_TARGET_NAMES})`)
   .option('-t, --target <ids>', 'Target agent(s): comma-separated ids, or "auto"|"all"|"none". Default: prompt')
   .option('-l, --location <where>', 'Install location: "global" or "local". Default: prompt')
   .option('-y, --yes', 'Non-interactive: defaults to --location=global --target=auto, auto-allow on')
@@ -3660,7 +3663,7 @@ program
  */
 program
   .command('uninstall')
-  .description('Remove spannercg from your agents (Claude Code, Cursor, Codex CLI, opencode, Hermes Agent)')
+  .description(`Remove spannercg from your agents (${REGISTERED_TARGET_NAMES})`)
   .option('-t, --target <ids>', 'Target agent(s): comma-separated ids, or "all". Default: all')
   .option('-l, --location <where>', 'Uninstall location: "global" or "local". Default: prompt')
   .option('-y, --yes', 'Non-interactive: defaults to --location=global --target=all')

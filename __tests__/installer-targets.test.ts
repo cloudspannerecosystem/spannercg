@@ -27,6 +27,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { ALL_TARGETS, getTarget, resolveTargetFlag } from '../src/installer/targets/registry';
+import { SPANNERCG_INSTRUCTIONS_BLOCK } from '../src/installer/instructions-template';
 import { uninstallTargets, refreshTargets } from '../src/installer';
 import { upsertTomlTable, removeTomlTable, buildTomlTable } from '../src/installer/targets/toml';
 import { cleanupLegacyHooks, writePromptHookEntry, removePromptHookEntry } from '../src/installer/targets/claude';
@@ -1954,5 +1955,21 @@ describe.runIf(process.platform !== 'win32')('antigravity: absolute command reso
     const cfg = JSON.parse(fs.readFileSync(
       path.join(tmpHome, '.gemini', 'antigravity', 'mcp_config.json'), 'utf-8'));
     expect(cfg.mcpServers.spannercg.command).toBe('spannercg');
+  });
+});
+
+describe('instructions template & CLI target list parity (#42)', () => {
+  it('SPANNERCG_INSTRUCTIONS_BLOCK recognizes spannercg.json alongside .spannercg/', () => {
+    expect(SPANNERCG_INSTRUCTIONS_BLOCK).toContain('spannercg.json');
+    expect(SPANNERCG_INSTRUCTIONS_BLOCK).toContain('.spannercg/');
+    expect(SPANNERCG_INSTRUCTIONS_BLOCK).toMatch(/neither `spannercg\.json` nor `\.spannercg\/`/);
+  });
+
+  it('install and uninstall CLI help list every registered target from ALL_TARGETS', () => {
+    const cliSrc = fs.readFileSync(path.resolve(__dirname, '../src/bin/codegraph.ts'), 'utf-8');
+    expect(cliSrc).toContain('ALL_TARGETS.map((t) => t.displayName)');
+    for (const expected of ['Gemini CLI', 'Antigravity IDE', 'Kiro']) {
+      expect(ALL_TARGETS.some((t) => t.displayName === expected)).toBe(true);
+    }
   });
 });
