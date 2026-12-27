@@ -911,12 +911,12 @@ function extractPythonImports(content: string): ImportMapping[] {
   const mappings: ImportMapping[] = [];
 
   // from X import Y
-  const fromImportRegex = /from\s+([\w.]+)\s+import\s+([^#\n]+)/g;
+  const fromImportRegex = /from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^#\n]+)/g;
   let match;
 
   while ((match = fromImportRegex.exec(content)) !== null) {
     const [, source, imports] = match;
-    const names = imports!.split(',').map((s) => s.trim());
+    const names = imports!.replace(/#.*|[()]/g, '').split(',').map((s) => s.trim());
 
     for (const name of names) {
       const aliasMatch = name.match(/(\w+)\s+as\s+(\w+)/);
@@ -1510,6 +1510,11 @@ export function resolveViaImport(
     if (moduleFile) return moduleFile;
   }
 
+  if (ref.language === 'python') {
+    const pySymbol = resolvePythonFromImport(ref, imports, context);
+    if (pySymbol) return pySymbol;
+  }
+
   // Check if the reference name matches any import
   for (const imp of imports) {
     if (imp.localName === ref.referenceName || ref.referenceName.startsWith(imp.localName + '.')) {
@@ -1634,21 +1639,91 @@ function resolvePythonModuleMember(
     }
     if (!resolvedPath || resolvedPath === ref.filePath) continue;
 
-    // Find the member as a top-level definition in the module file. Exclude
-    // `method` so `mod.foo` never lands on a same-named class method.
-    const target = context.getNodesInFile(resolvedPath).find(
-      (n) =>
-        n.name === member &&
-        (n.kind === 'function' ||
-          n.kind === 'class' ||
-          n.kind === 'variable' ||
-          n.kind === 'constant')
-    );
+    const target = findPythonModuleSymbol(resolvedPath, member, context);
     if (target) {
       return { original: ref, targetNodeId: target.id, confidence: 0.85, resolvedBy: 'import' };
     }
   }
   return null;
+}
+
+/**
+ * A definition in a Python module file. Excludes `method` so `mod.foo` never
+ * lands on a same-named class method.
+ */
+function findPythonModuleSymbol(filePath: string, name: string, context: ResolutionContext): Node | undefined {
+  return context.getNodesInFile(filePath).find(
+    (n) =>
+      n.name === name &&
+      (n.kind === 'function' ||
+        n.kind === 'class' ||
+        n.kind === 'variable' ||
+        n.kind === 'constant')
+  );
+}
+
+/**
+ * Resolve a bare name bound by `from X import Y [as Z]` to Y's definition in
+ * module X (#36). The generic lookup in `resolveViaImport` only sees nodes
+ * flagged `isExported`, which Python definitions never are. Returns null when X
+ * is external, ambiguous, or only re-exports Y, leaving those to name matching.
+ */
+function resolvePythonFromImport(
+  ref: UnresolvedRef,
+  imports: ImportMapping[],
+  context: ResolutionContext
+): ResolvedRef | null {
+  // An unindented definition in this file rebinds the name. An indented one is
+  // nested or an `except ImportError` fallback, so the import still wins.
+  // shortcut: assumes the definition follows the import, revisit if ImportMapping gains line numbers.
+  if (
+    ref.referenceKind !== 'imports' &&
+    context.getNodesInFile(ref.filePath).some(
+      (n) =>
+        n.name === ref.referenceName &&
+        n.startColumn === 0 &&
+        (n.kind === 'function' || n.kind === 'class' || n.kind === 'variable' || n.kind === 'constant')
+    )
+  ) {
+    return null;
+  }
+
+  for (const imp of imports) {
+    if (imp.isNamespace || imp.localName !== ref.referenceName) continue;
+
+    const file = imp.source.startsWith('.')
+      ? resolveImportPath(imp.source, ref.filePath, ref.language, context)
+      : findPythonAbsoluteModulePath(imp.source, ref.filePath, context);
+    const target = file && findPythonModuleSymbol(file, imp.exportedName, context);
+    if (target) {
+      return { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import' };
+    }
+  }
+  return null;
+}
+
+/**
+ * Map an absolute dotted module to one file: the nearest ancestor directory of
+ * the importer that contains it, else the only indexed file with that path
+ * suffix (`tests/` importing from `src/`). Ambiguous suffixes return null.
+ */
+function findPythonAbsoluteModulePath(
+  mod: string,
+  fromFile: string,
+  context: ResolutionContext
+): string | null {
+  const rel = mod.replace(/\./g, '/');
+  const dirs = fromFile.split('/').slice(0, -1);
+  for (let depth = dirs.length; depth >= 0; depth--) {
+    const base = [...dirs.slice(0, depth), rel].join('/');
+    for (const ext of EXTENSION_RESOLUTION.python!) {
+      if (base + ext !== fromFile && context.fileExists(base + ext)) return base + ext;
+    }
+  }
+  const matches = context
+    .getNodesByName(`${rel.split('/').pop()}.py`)
+    .filter((n) => n.kind === 'file' && n.filePath !== fromFile && n.filePath.endsWith(`/${rel}.py`));
+  return matches.length === 1 ? matches[0]!.filePath : null;
 }
 
 /**
