@@ -19,7 +19,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -90,6 +90,23 @@ describe('spannercg affected — --json --explain selection metadata (#37)', () 
     expect(out.affectedTests).toEqual(['src/helper.test.ts']);
     expect(out).not.toHaveProperty('selection');
   });
+
+  it.each(['abc', '-3', '0', '2.5'])(
+    'rejects a --depth that is not a positive integer (%s)',
+    (depth) => {
+      const result = spawnSync(
+        process.execPath,
+        [BIN, 'affected', 'src/util.ts', '--json', '--explain', '--depth', depth, '-p', tempDir],
+        {
+          encoding: 'utf-8',
+          env: { ...process.env, SPANNERCG_NO_DAEMON: '1', SPANNERCG_WASM_RELAUNCHED: '1' },
+        },
+      );
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(`Invalid --depth "${depth}"`);
+      expect(result.stdout).toBe('');
+    },
+  );
 
   it('--quiet output is unchanged (file paths only)', () => {
     const out = runAffected(tempDir, ['src/util.ts', '--quiet', '--explain']);

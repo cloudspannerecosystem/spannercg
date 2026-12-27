@@ -3419,6 +3419,17 @@ program
   .option('--explain', 'With --json, add selection metadata: the tests are picked from the indexed graph, so runtime-only dependencies may be missed and completeness is unknown')
   .option('-q, --quiet', 'Only output file paths, no decoration')
   .action(async (fileArgs: string[], options: { path?: string; repo?: string; stdin?: boolean; depth?: string; filter?: string; json?: boolean; explain?: boolean; quiet?: boolean }) => {
+    // Reject a --depth that is not a positive integer before doing any work:
+    // parseInt('abc') is NaN, and `current.depth >= NaN` is never true, so
+    // the traversal would silently run unbounded while --explain reported
+    // selection.depth as null; a negative depth silently finds nothing.
+    const depthArg = options.depth || '5';
+    const maxDepth = /^\d+$/.test(depthArg) ? parseInt(depthArg, 10) : NaN;
+    if (!Number.isSafeInteger(maxDepth) || maxDepth < 1) {
+      error(`Invalid --depth "${depthArg}": expected a positive integer.`);
+      process.exit(1);
+    }
+
     const projectPath = resolveProjectPath(options.path);
 
     try {
@@ -3456,8 +3467,6 @@ program
           ? f.trim().replace(/\\/g, '/').replace(/^\.\//, '')
           : normalizeIndexPath(f, projectPath))
         .filter(Boolean);
-
-      const maxDepth = parseInt(options.depth || '5', 10);
 
       // Selection metadata for --explain (#37): the test list comes from the
       // indexed graph alone, so a dependency that only exists at runtime
