@@ -17,10 +17,7 @@
 //! - impl blocks push NO scope: members re-dispatch at file scope, so an impl
 //!   associated `const` becomes a FILE-level `variable`, and the method↔owner
 //!   `contains` edge is a source-order name scan (an impl ABOVE its struct
-//!   gets no edge). `impl Trait for Generic<T>`'s receiver resolves to the
-//!   TRAIT (the only direct type_identifier), and methods get QN
-//!   `Trait::method` — preserve, never "fix" via the grammar's trait:/type:
-//!   fields.
+//!   gets no edge). The receiver comes from the grammar's `type` field.
 //! - `const_item`/`static_item` ride the generic extractVariable fallback:
 //!   kind is always `variable`, no signature, and EVERY direct `identifier`
 //!   child mints a node (`const MAX: u32 = OTHER;` → two nodes, `MAX` + the
@@ -406,32 +403,35 @@ impl<'t> Walker<'t> {
     }
 
     /// rustExtractor.getReceiverType: parent-walk to the nearest impl_item;
-    /// LAST direct type_identifier child wins (for `impl Trait for Generic<T>`
-    /// that's the TRAIT — bug preserved); else the first generic_type's inner
-    /// type_identifier.
+    /// its `type` field is the implementing type. `&Type` and `Type<T>` are
+    /// unwrapped, `path::Type` is named by `Type`, any other shape has none.
     fn receiver_type_of(&self, node: Node) -> Option<String> {
         let mut parent = node.parent();
         while let Some(p) = parent {
             if p.kind() == "impl_item" {
-                let type_idents: Vec<Node> = (0..p.named_child_count())
-                    .filter_map(|i| p.named_child(i))
-                    .filter(|c| c.kind() == "type_identifier")
-                    .collect();
-                if let Some(last) = type_idents.last() {
-                    return Some(self.text(*last).to_string());
+                let target = p.child_by_field_name("type")?;
+                let mut ty = target;
+                while matches!(ty.kind(), "reference_type" | "generic_type") {
+                    ty = ty.child_by_field_name("type")?;
                 }
-                let generic = (0..p.named_child_count())
-                    .filter_map(|i| p.named_child(i))
-                    .find(|c| c.kind() == "generic_type");
-                if let Some(g) = generic {
-                    let inner = (0..g.named_child_count())
-                        .filter_map(|i| g.named_child(i))
-                        .find(|c| c.kind() == "type_identifier");
-                    if let Some(inner) = inner {
-                        return Some(self.text(inner).to_string());
-                    }
+                if ty.kind() == "scoped_type_identifier" {
+                    ty = ty.child_by_field_name("name")?;
                 }
-                return None;
+                if ty.kind() != "type_identifier" {
+                    return None;
+                }
+                let name = self.text(ty);
+                // `impl<T> Trait for &T` names no type: `T::method` would catch calls on any `T`.
+                let is_type_param = p.child_by_field_name("type_parameters").is_some_and(|params| {
+                    (0..params.named_child_count())
+                        .filter_map(|i| params.named_child(i))
+                        .filter_map(|c| c.child_by_field_name("name"))
+                        .any(|n| self.text(n) == name)
+                });
+                if target.kind() == "reference_type" && is_type_param {
+                    return None;
+                }
+                return Some(name.to_string());
             }
             parent = p.parent();
         }

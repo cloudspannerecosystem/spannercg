@@ -93,32 +93,23 @@ export const rustExtractor: LanguageExtractor = {
     let parent = node.parent;
     while (parent) {
       if (parent.type === 'impl_item') {
-        // For `impl Type { ... }` — the type is a direct type_identifier child
-        // For `impl Trait for Type { ... }` — the type is the LAST type_identifier
-        // (the first is part of the trait path)
-        const children = parent.namedChildren;
-        // Find all direct type_identifier children (not nested in scoped paths)
-        const typeIdents = children.filter(
-          (c: SyntaxNode) => c.type === 'type_identifier'
-        );
-        if (typeIdents.length > 0) {
-          // Last type_identifier is always the implementing type
-          const typeNode = typeIdents[typeIdents.length - 1]!;
-          return source.substring(typeNode.startIndex, typeNode.endIndex);
+        // The grammar's `type` field is the implementing type, with or without
+        // a trait. Unwrap `&Type` and `Type<T>`; `path::Type` is named by `Type`.
+        const target = getChildByField(parent, 'type');
+        let typeNode = target;
+        while (typeNode?.type === 'reference_type' || typeNode?.type === 'generic_type') {
+          typeNode = getChildByField(typeNode, 'type');
         }
-        // Handle generic types: impl<T> MyStruct<T> { ... }
-        const genericType = children.find(
-          (c: SyntaxNode) => c.type === 'generic_type'
-        );
-        if (genericType) {
-          const innerType = genericType.namedChildren.find(
-            (c: SyntaxNode) => c.type === 'type_identifier'
-          );
-          if (innerType) {
-            return source.substring(innerType.startIndex, innerType.endIndex);
-          }
+        if (typeNode?.type === 'scoped_type_identifier') {
+          typeNode = getChildByField(typeNode, 'name');
         }
-        return undefined;
+        if (typeNode?.type !== 'type_identifier') return undefined;
+        const name = getNodeText(typeNode, source);
+        // `impl<T> Trait for &T` names no type: `T::method` would catch calls on any `T`.
+        const isTypeParam = getChildByField(parent, 'type_parameters')?.namedChildren.some(
+          (param) => getChildByField(param, 'name')?.text === name
+        );
+        return target?.type === 'reference_type' && isTypeParam ? undefined : name;
       }
       parent = parent.parent;
     }

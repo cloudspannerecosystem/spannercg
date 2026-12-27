@@ -1139,6 +1139,56 @@ impl Cache for MyCache {
     expect(implRef?.fromNodeId).toBe(myCacheNode?.id);
   });
 
+  it('should name impl methods after the implementing type, not the trait', () => {
+    const code = `
+pub trait Shape { fn area(&self) -> f64; }
+pub struct Life<'a> { r: &'a f64 }
+pub struct Gen<T> { r: T }
+pub struct Plain { r: f64 }
+pub mod geo { pub struct Dot { r: f64 } }
+
+impl<'a> Shape for Life<'a> { fn area(&self) -> f64 { 1.0 } }
+impl<T> Shape for Gen<T> { fn area(&self) -> f64 { 2.0 } }
+impl Shape for &Plain { fn area(&self) -> f64 { 3.0 } }
+impl Shape for geo::Dot { fn area(&self) -> f64 { 4.0 } }
+impl<T> std::ops::Add<Plain> for &Gen<T> { fn add(self, o: Plain) {} }
+`;
+    const result = extractFromSource('shapes.rs', code);
+    const owners = result.nodes
+      .filter((n) => n.kind === 'method')
+      .map((n) => {
+        const edge = result.edges.find((e) => e.kind === 'contains' && e.target === n.id && !e.source.startsWith('file:'));
+        return [n.qualifiedName, result.nodes.find((o) => o.id === edge?.source)?.name];
+      });
+
+    expect(owners).toEqual([
+      ['Shape::area', 'Shape'],
+      ['Life::area', 'Life'],
+      ['Gen::area', 'Gen'],
+      ['Plain::area', 'Plain'],
+      ['Dot::area', 'Dot'],
+      ['Gen::add', 'Gen'],
+    ]);
+  });
+
+  it('should not name impl methods after the trait when the target has no type name', () => {
+    const code = `
+pub trait Shape { fn area(&self) -> f64; }
+impl Shape for (u8, u8) { fn area(&self) -> f64 { 1.0 } }
+impl Shape for [u8] { fn area(&self) -> f64 { 2.0 } }
+impl Shape for u32 { fn area(&self) -> f64 { 3.0 } }
+`;
+    const result = extractFromSource('shapes.rs', code);
+    const areas = result.nodes.filter((n) => n.name === 'area');
+
+    expect(areas.map((n) => `${n.kind} ${n.qualifiedName}`)).toEqual([
+      'method Shape::area',
+      'function area',
+      'function area',
+      'function area',
+    ]);
+  });
+
   it('should extract trait supertraits as extends references', () => {
     const code = `
 pub trait Display {}
@@ -9002,6 +9052,49 @@ describe('Rust cross-module recall', () => {
       cg.resolveReferences();
       // implements edge (Mine -> Render) makes types.rs a dependent of consumer.rs's struct.
       expect((await cg.getFileDependents('src/types.rs'))).toContain('src/consumer.rs');
+      cg.destroy();
+    } finally { cleanupTempDir(dir); }
+  });
+
+  it('finds the callers of a trait method implemented for a type with parameters', async () => {
+    const dir = rustProject({
+      'lib.rs': `
+pub trait Shape { fn area(&self) -> f64; }
+pub struct Circle<'a> { r: &'a f64 }
+impl<'a> Shape for Circle<'a> { fn area(&self) -> f64 { *self.r } }
+pub fn measure(c: &Circle<'_>) -> f64 { Circle::area(c) }
+`,
+    });
+    try {
+      const cg = CodeGraph.initSync(dir, { config: { include: ['src/**/*.rs'], exclude: [] } });
+      await cg.indexAll();
+      cg.resolveReferences();
+      const area = (await cg.getNodesByKind('method')).find((n) => n.qualifiedName === 'Circle::area');
+      expect(area).toBeDefined();
+      // `measure` calls it directly, `Shape::area` through trait dispatch.
+      const callers = (await cg.getCallers(area!.id)).map((c) => c.node.qualifiedName);
+      expect(callers.sort()).toEqual(['Shape::area', 'measure']);
+      cg.destroy();
+    } finally { cleanupTempDir(dir); }
+  });
+
+  it('keeps calls on a type parameter at the trait when the trait is implemented for `&mut R`', async () => {
+    const dir = rustProject({
+      'lib.rs': `
+pub trait Read { fn discard(&mut self); }
+pub struct Slice;
+impl Read for Slice { fn discard(&mut self) {} }
+impl<R: Read> Read for &mut R { fn discard(&mut self) { R::discard(self) } }
+pub fn skip<R: Read>(read: &mut R) { read.discard(); }
+`,
+    });
+    try {
+      const cg = CodeGraph.initSync(dir, { config: { include: ['src/**/*.rs'], exclude: [] } });
+      await cg.indexAll();
+      cg.resolveReferences();
+      const declaration = (await cg.getNodesByKind('method')).find((n) => n.qualifiedName === 'Read::discard');
+      const callers = (await cg.getCallers(declaration!.id)).map((c) => c.node.qualifiedName);
+      expect(callers).toEqual(['skip']);
       cg.destroy();
     } finally { cleanupTempDir(dir); }
   });
