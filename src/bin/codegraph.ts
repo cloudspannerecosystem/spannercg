@@ -811,7 +811,7 @@ async function runConnectFlow(opts: {
     registryDatabase: opts.registryDatabase,
     nonInteractive: opts.nonInteractive,
   });
-  if (result.status === 'auth-required' || result.status === 'probe-failed') process.exitCode = 1;
+  if (result.status !== 'complete' && result.status !== 'cancelled') process.exitCode = 1;
 }
 
 /**

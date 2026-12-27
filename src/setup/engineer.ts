@@ -66,7 +66,7 @@ export interface EngineerSetupDeps {
   nonInteractive?: boolean;
 }
 
-export type EngineerSetupStatus = 'complete' | 'cancelled' | 'auth-required' | 'probe-failed';
+export type EngineerSetupStatus = 'complete' | 'cancelled' | 'missing-coordinates' | 'auth-required' | 'probe-failed';
 
 export interface EngineerSetupResult {
   status: EngineerSetupStatus;
@@ -233,7 +233,13 @@ export async function runEngineerSetup(deps: EngineerSetupDeps): Promise<Enginee
   }
 
   const coords = coordsFrom(config);
-  if (!coords) return { status: 'cancelled' };
+  if (!coords) {
+    // Only reachable non-interactively: the prompts above always yield an instance.
+    prompt.error('No Spanner instance configured, and this session cannot prompt for one. Re-run with:\n' +
+      '  spannercg connect --project <id> --instance <id> [--registry-db <name>]\n' +
+      'or, for local Spanner Omni:\n  spannercg setup --backend omni');
+    return { status: 'missing-coordinates' };
+  }
 
   // 3 · Auth preflight — Cloud Spanner requires active Google Cloud credentials.
   const accounts = await prompt.task('Checking Google Cloud credentials…', () => deps.activeAccounts());

@@ -14,6 +14,10 @@
  * machine config stores coordinates only.
  */
 import { describe, it, expect } from 'vitest';
+import { spawnSync } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import {
   runEngineerSetup,
   probeRemedy,
@@ -23,6 +27,8 @@ import {
   type ProbeResult,
 } from '../src/setup/engineer';
 import type { GlobalSpannerConfig } from '../src/setup/global-config';
+
+const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 
 /** Scripted prompter: answers pop in order; records everything said to it. */
 function makePrompter(script: Array<string | boolean | typeof ENGINEER_CANCEL>) {
@@ -170,6 +176,36 @@ describe('runEngineerSetup', () => {
     const res = await runEngineerSetup(d);
     expect(res.status).toBe('cancelled');
     expect(d.written).toHaveLength(0);
+  });
+});
+
+describe('non-interactive connect without coordinates (#41)', () => {
+  it('names the required flags and writes nothing', async () => {
+    const { prompt, log } = makePrompter([]);
+    const d = deps({ prompt, nonInteractive: true });
+    const res = await runEngineerSetup(d);
+    expect(res.status).toBe('missing-coordinates');
+    expect(log.find((l) => l.startsWith('error:'))).toContain('--project <id> --instance <id>');
+    expect(d.written).toHaveLength(0);
+  });
+
+  it('still succeeds when the machine is already configured', async () => {
+    const { prompt } = makePrompter([]);
+    const d = deps({ prompt, nonInteractive: true, readConfig: () => ({ backend: 'cloud', project: 'p', instance: 'i' }) });
+    expect((await runEngineerSetup(d)).status).toBe('complete');
+  });
+
+  it('exits 1 from the CLI', () => {
+    const xdg = fs.mkdtempSync(path.join(os.tmpdir(), 'spannercg-connect-'));
+    try {
+      const env = { ...process.env, XDG_CONFIG_HOME: xdg, APPDATA: xdg };
+      const res = spawnSync(process.execPath, [BIN, 'connect'], { env, input: '', encoding: 'utf8' });
+      expect(res.stdout + res.stderr).toContain('--instance');
+      expect(res.status).toBe(1);
+      expect(fs.readdirSync(xdg)).toEqual([]);
+    } finally {
+      fs.rmSync(xdg, { recursive: true, force: true });
+    }
   });
 });
 
