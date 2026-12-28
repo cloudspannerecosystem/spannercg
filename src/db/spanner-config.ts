@@ -43,6 +43,8 @@ export interface SpannerBackendConfig {
   instance: string;
   /** Database id for this repo's graph. */
   database: string;
+  /** Required for an explicitly shared graph placement. */
+  repoId?: string;
   /** Local Spanner Omni endpoint (host:port on loopback, e.g. localhost:15000).
    *  Plaintext, credential-free; for local single-machine Omni only. */
   endpoint?: string;

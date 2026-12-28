@@ -35,7 +35,7 @@ import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Node, Edge, FileRecord } from '../types';
+import { Node, Edge, FileRecord, type GraphStats } from '../types';
 import type { QueryBuilder } from './queries';
 import { SpannerStore } from './spanner-store';
 import { shouldStoreSource, type SpannerBackendConfig } from './spanner-config';
@@ -241,6 +241,7 @@ export async function pushGraphToSpanner(opts: {
    *  remote files-inventory pull — the claim + fence guarantee nothing
    *  wrote between the caller's diff and this push. */
   diff?: PushDiff;
+  onStats?: (stats: GraphStats) => void;
   /** Explicit override for whether to store source bodies in `file_contents`. */
   storeSource?: boolean;
 }): Promise<PushResult> {
@@ -258,7 +259,7 @@ export async function pushGraphToSpanner(opts: {
   const changedSet = new Set(allChanged);
 
   if (allChanged.length === 0 && removed.length === 0) {
-    if (isSingleton) await stampMetadata(store, queries, projectRoot, [], { storeSource });
+    if (isSingleton) await stampMetadata(store, queries, projectRoot, [], opts);
     return { filesPushed: 0, filesDeleted: removed.length, edgesRestored: 0, unchanged, splitPointsAdded: 0 };
   }
 
@@ -371,7 +372,7 @@ export async function pushGraphToSpanner(opts: {
   //    shards land, and the stamp values are identical across workers.
   if (isSingleton) {
     try { queries.setMetadata('push_dirty_files', '[]'); } catch { /* advisory */ }
-    await stampMetadata(store, queries, projectRoot, [...allChanged, ...removed], { storeSource });
+    await stampMetadata(store, queries, projectRoot, [...allChanged, ...removed], opts);
   }
 
   // filesDeleted reports files REMOVED FROM DISK — a user fact. Changed
@@ -419,6 +420,8 @@ export function computeFingerprint(
     .update(contentHash).update('\0')
     .update(ver ?? '').update('\0')
     .update(scipHash ?? '')
+    // Older registry receipts predate version_ref. Republish SCIP files once.
+    .update(scipHash ? '\0version_ref:1' : '')
     .digest('hex');
 }
 
@@ -646,7 +649,7 @@ export async function stampMetadata(
   queries: QueryBuilder,
   projectRoot: string,
   changedFiles?: string[],
-  opts?: { storeSource?: boolean }
+  opts?: Partial<Parameters<typeof pushGraphToSpanner>[0]>
 ): Promise<void> {
   // Mirror the local lifecycle metadata (index_state, versions, …) so
   // attached clones see the same status surface, then add push provenance.
@@ -698,6 +701,8 @@ export async function stampMetadata(
   } catch { /* reader falls back to the live aggregate */ }
   try {
     const stats = queries.getStats();
+    try { opts?.onStats?.(stats); } catch { /* the overview falls back to live reads */ }
+
     await store.setMetadata('agg_graph_stats', JSON.stringify(stats));
   } catch { /* ditto */ }
   try {

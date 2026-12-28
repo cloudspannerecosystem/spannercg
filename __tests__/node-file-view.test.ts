@@ -13,7 +13,7 @@
  * header. `symbolsOnly` returns the structural map instead. Config/data files
  * are summarized by key, never dumped (#383).
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -62,6 +62,23 @@ describe('spannercg_node file-view (Read replacement)', () => {
 
   const text = async (args: Record<string, unknown>): Promise<string> =>
     (await h.execute('spannercg_node', args)).content.map((c) => c.text).join('\n');
+
+  it('takes the point read for an exact path, preserving fuzzy and case-folded lookup', async () => {
+    const scan = vi.spyOn(cg, 'getFiles');
+    const exact = await text({ file: './src/a.ts' });
+    expect(exact).toContain('export function helper');
+    expect(scan).not.toHaveBeenCalled();
+    expect(await text({ file: 'SRC/A.TS' })).toBe(exact);
+    expect(await text({ file: 'a.ts' })).toBe(exact);
+    expect(scan).toHaveBeenCalledTimes(2);
+  });
+
+  it('prefers the exact spelling when indexed paths differ only by case', async () => {
+    const file = await cg.getFile('src/a.ts');
+    const scan = vi.spyOn(cg, 'getFiles').mockResolvedValue([{ ...file!, path: 'src/A.ts' }, file!]);
+    expect(await text({ file: 'src/a.ts' })).toContain('export function helper');
+    expect(scan).not.toHaveBeenCalled();
+  });
 
   it('reads a whole file like Read by default — `<n>\\t<line>` lines (no pad), imports + gaps included', async () => {
     const out = await text({ file: 'b.ts' }); // no includeCode needed — content is the default
