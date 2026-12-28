@@ -11,10 +11,11 @@ import { createHash } from 'crypto';
 import fs, { readFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
+import { createDatabase } from '../src/db/sqlite-adapter';
 import { CodeGraph, QueryBuilder } from '../src';
 import { hydrateScratchFromRemote } from '../src/db/spanner-hydrate';
 import { computePushDiff } from '../src/db/spanner-push';
-import type { SpannerStore } from '../src/db/spanner-store';
+import { SpannerStore } from '../src/db/spanner-store';
 
 vi.mock('fs', async (importOriginal) => {
   const original = await importOriginal<typeof import('fs')>();
@@ -22,7 +23,7 @@ vi.mock('fs', async (importOriginal) => {
 });
 
 const cleanup: Array<() => void> = [];
-afterEach(() => { vi.restoreAllMocks(); while (cleanup.length) cleanup.pop()!(); });
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); while (cleanup.length) cleanup.pop()!(); });
 
 async function fixture(count = 2) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scg-git-base-'));
@@ -48,9 +49,10 @@ async function fixture(count = 2) {
   const queries = (cg as unknown as { queries: QueryBuilder }).queries;
   const raw = (queries as unknown as { db: Parameters<typeof computePushDiff>[0] }).db;
   const inventory = vi.fn(async () => files);
+  const orphans = vi.fn(async (): Promise<string[]> => []);
   let generation = 'ready:first';
   const store = {
-    publicationId: generation, pinPublication: async () => {}, getAllFiles: inventory,
+    publicationId: generation, pinPublication: async () => {}, getAllFiles: inventory, getUnreceiptedPaths: orphans,
     getMetadata: async (key: string) => key === 'clean_git_base' ? base : generation,
     getIncomingEdgesForFiles: async () => [], getFailedRefsByTails: async () => [],
     streamNodesByFilePaths: async () => ({ rows: 0, firstRowMs: 0, procMs: 0 }),
@@ -58,7 +60,7 @@ async function fixture(count = 2) {
   const hydrate = () => hydrateScratchFromRemote({ queries, store, projectRoot: root });
   const diff = () => computePushDiff(raw, queries, store);
   const advance = (next = 'ready:second') => { generation = next; };
-  return { root, git, files, base, hydrate, diff, inventory, advance, cg };
+  return { root, git, files, base, hydrate, diff, inventory, orphans, advance, cg };
 }
 
 describe('stateless inventory', () => {
@@ -85,14 +87,45 @@ describe('stateless inventory', () => {
     expect((await hydrate()).changed).toEqual(['source0.ts']);
     advance();
     await expect(diff()).rejects.toThrow('changed during stateless sync');
+    await expect(diff()).rejects.toThrow('changed during stateless sync');
+  });
+
+  it('never borrows the clean status of a different checkout selected by Git environment variables', async () => {
+    const { root, git, hydrate } = await fixture();
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), 'scg-second-root-'));
+    cleanup.push(() => fs.rmSync(other, { recursive: true, force: true }));
+    git('clone', '-q', '.', other);
+    fs.writeFileSync(path.join(root, 'source0.ts'), 'export const n0 = 2;\n');
+    vi.stubEnv('GIT_DIR', path.join(other, '.git'));
+    vi.stubEnv('GIT_WORK_TREE', other);
+    expect((await hydrate()).changed).toEqual(['source0.ts']);
   });
 
   it('repairs every interrupted stateful bundle even when its fingerprint survived', async () => {
-    const { diff, advance, cg } = await fixture();
+    const { diff, advance, cg, orphans } = await fixture();
     await cg.sync();
     expect((await diff()).allChanged).toHaveLength(0);
+    expect(orphans).not.toHaveBeenCalled();
     advance('writing:unfinished:123');
-    expect((await diff()).allChanged.sort()).toEqual(['source0.ts', 'source1.ts']);
+    orphans.mockResolvedValue(['deleted-before-retry.ts']);
+    const repaired = await diff();
+    expect(repaired.allChanged.sort()).toEqual(['source0.ts', 'source1.ts']);
+    expect(repaired.removed).toEqual(['deleted-before-retry.ts']);
+  });
+
+  it('finds stage-one residue even if only a retry row landed', async () => {
+    const { db } = createDatabase(':memory:');
+    cleanup.push(() => db.close());
+    db.exec(`CREATE TABLE files(path TEXT PRIMARY KEY);
+      CREATE TABLE nodes(file_path TEXT);
+      CREATE TABLE unresolved_refs(file_path TEXT);
+      INSERT INTO files VALUES ('complete');
+      INSERT INTO nodes VALUES ('complete'), ('partial'), ('partial');
+      INSERT INTO unresolved_refs VALUES ('complete'), ('partial'), ('ref-only');`);
+    const store = Object.assign(Object.create(SpannerStore.prototype), {
+      q: async (sql: string) => db.prepare(sql).all(),
+    }) as SpannerStore;
+    expect((await store.getUnreceiptedPaths()).sort()).toEqual(['partial', 'ref-only']);
   });
 
   it('starts empty for a takeover or extractor upgrade that needs complete bundles', async () => {

@@ -6,7 +6,7 @@
  * https://opensource.org/licenses/MIT.
  */
 import { execFileSync } from 'child_process';
-import { statSync } from 'fs';
+import { realpathSync, statSync } from 'fs';
 import { join } from 'path';
 import type { FileRecord } from '../types';
 
@@ -23,7 +23,10 @@ function git(cwd: string, args: string[], input?: string): string {
  * Untracked additions are still handled by the regular corpus scanner. */
 export function cleanCheckout(root: string, files?: Iterable<FileRecord>): string | null {
   try {
-    if (git(root, ['rev-parse', '--show-prefix']).trim()) return null;
+    // Hooks can export GIT_DIR/GIT_WORK_TREE for another checkout. An
+    // empty --show-prefix alone doesn't prove Git is inspecting our files.
+    const top = git(root, ['rev-parse', '--show-toplevel']).replace(/\r?\n$/, '');
+    if (realpathSync(top) !== realpathSync(root)) return null;
     const head = git(root, ['rev-parse', '--verify', 'HEAD']).trim();
     const autocrlf = git(root, ['config', '--get-regexp', '^core\\.(autocrlf|repositoryformatversion)$']);
     if (/^core\.autocrlf (?!false$)/im.test(autocrlf)) return null;
