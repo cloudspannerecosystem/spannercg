@@ -52,6 +52,8 @@ CREATE TABLE symbol_refs (
   edge_kind    STRING(32) NOT NULL,
   symbol_norm  STRING(MAX) NOT NULL,
   version_ref  STRING(128),
+  -- Caller/version detail for collisions on the aggregate key.
+  sites        STRING(MAX),
   node_id      STRING(64) NOT NULL,
   occ_count    INT64 NOT NULL,
   first_line   INT64,

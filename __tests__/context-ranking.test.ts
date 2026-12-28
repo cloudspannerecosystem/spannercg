@@ -175,6 +175,23 @@ export function downloadDataset(name: string): string { return name; }
     expect(sg.confidence).toBe('high');
   });
 
+  it('keeps a second topic visible when one method name fills the entry budget', async () => {
+    for (let i = 0; i < 8; i++) {
+      fs.writeFileSync(path.join(testDir, 'writer' + i + '.ts'),
+        'export class Writer' + i + ' { index() {} }');
+    }
+    fs.writeFileSync(path.join(testDir, 'batch.ts'), 'export class BulkRequest {}');
+    await cg.indexAll();
+    const roots = async (query: string) => {
+      const result = await cg.findRelevantContext(query, { searchLimit: 4 });
+      return result.roots.map(id => result.nodes.get(id)?.name);
+    };
+    const names = await roots('How does bulk indexing work?');
+    expect(names[0]).toBe('index');
+    expect(names).toContain('BulkRequest');
+    expect(await roots('index')).toEqual(['index', 'index', 'index', 'index']);
+  });
+
   it('flags low confidence and emits the handoff when only common words match', async () => {
     const query = 'flat object thing';
     const sg = await cg.findRelevantContext(query);

@@ -15,9 +15,8 @@
 import type CodeGraph from '../index';
 import { SpannerBackendError } from '../errors';
 import type { QueryPool } from './query-pool';
+import { traceEndpointPath } from '../graph/endpoint-path';
 import { findNearestCodeGraphRoot } from '../directory';
-import { GraphTraverser } from '../graph/traversal';
-import { StaticSubgraphStore } from '../db/static-subgraph';
 // Lazy-load the heavy SpannerCG chain off the MCP startup path — see the same
 // helper in engine.ts. ToolHandler must load to answer tools/list (static
 // schemas), but it must NOT drag in sqlite/query layers before the daemon binds;
@@ -42,7 +41,7 @@ import {
 } from '../sync/worktree';
 import type { PendingFile } from '../sync';
 import type { Node, Edge, SearchResult, Subgraph, NodeKind } from '../types';
-import { isTestFile, normalizeNameToken } from '../search/query-utils';
+import { isTestSource, normalizeNameToken } from '../search/query-utils';
 import { existsSync } from 'fs';
 import { clamp, validateProjectPath, isConfigLeafNode, CONFIG_LEAF_LANGUAGES } from '../utils';
 import { isGeneratedFile } from '../extraction/generated-detection';
@@ -757,6 +756,11 @@ export const tools: ToolDefinition[] = [
           description: 'Maximum number of files to include source code from (default: 12)',
           default: 12,
         },
+        includeConsumers: {
+          type: 'boolean',
+          description: 'With an explicit repo, show indexed references from other repositories to up to five entry symbols. Coverage depends on the published SCIP indexes.',
+          default: false,
+        },
         projectPath: projectPathProperty,
         repo: repoProperty,
       },
@@ -1279,7 +1283,8 @@ export class ToolHandler {
    *  ambiguous names and a missing router raise RepoGuidanceError — a
    *  success-shaped list the agent corrects from in one round trip. */
   private async getRepoGraph(repo: string): Promise<CodeGraph> {
-    if (!this.repoRouter) {
+    const router = this.repoRouter;
+    if (!router) {
       throw new RepoGuidanceError(
         `Cross-repo queries aren't available here — this spannercg server isn't bound to a shared ` +
         `instance. Query the local project (omit \`repo\`), or point the server at an instance ` +
@@ -1288,14 +1293,15 @@ export class ToolHandler {
     }
     let res;
     try {
-      res = await this.repoRouter.resolve(repo);
+      res = await router.resolve(repo);
     } catch (err) {
       // Registry unreachable → environmental, not a malfunction. Success-shaped
       // so the agent retries later instead of abandoning the toolset.
       if (err instanceof RegistryUnavailableError) {
+        if (repo.includes('::')) throw new RepoGuidanceError(err.message);
         const detail = err.message ? `\n${err.message}` : '';
         throw new RepoGuidanceError(
-          `Can't reach the shared instance (${this.repoRouter.instanceLabel}) to look up "${repo}" right now — ` +
+          `Can't reach the shared instance (${router.instanceLabel}) to look up "${repo}" right now — ` +
           `the registry is unavailable. The local project still works; retry the cross-repo query shortly.${detail}`
         );
       }
@@ -1303,7 +1309,7 @@ export class ToolHandler {
     }
     if (res.ok) {
       try {
-        return await this.repoRouter.open(res.repo);
+        return await router.open(res.repo);
       } catch (err) {
         // The repo resolves, but its graph isn't servable yet — never created,
         // mid-first-push, or being rebuilt (schema_version not stamped). An
@@ -1312,22 +1318,25 @@ export class ToolHandler {
         // tool with an "internal error". A raw backend outage (SpannerBackendError)
         // rethrows and is handled success-shaped by execute's own catch.
         if (err instanceof SpannerBackendError) throw err;
+        if (res.repo.catalog) throw new RepoGuidanceError(
+          `Unable to open "${res.repo.repoId}". Verify graph access and publication status in that catalog.`
+        );
         throw new RepoGuidanceError(
-          `"${res.repo.repoId}" is on instance ${this.repoRouter.instanceLabel} but isn't servable right now — ` +
+          `"${res.repo.repoId}" is on instance ${router.instanceLabel} but isn't servable right now — ` +
           `it's likely mid-index or being rebuilt. Try again shortly; spannercg_list_repos shows what's ready.`
         );
       }
     }
     if (res.reason === 'ambiguous') {
       throw new RepoGuidanceError(
-        `"${repo}" matches more than one repo on instance ${this.repoRouter.instanceLabel} — pass one of:\n` +
+        `"${repo}" matches more than one repo on instance ${router.instanceLabel} — pass one of:\n` +
         formatRepoList(res.candidates)
       );
     }
     throw new RepoGuidanceError(
       res.candidates.length === 0
-        ? `Instance ${this.repoRouter.instanceLabel} has no indexed repos yet.`
-        : `No repo "${repo}" on instance ${this.repoRouter.instanceLabel}. It serves:\n` +
+        ? `Instance ${router.instanceLabel} has no indexed repos yet.`
+        : `No repo "${repo}" on instance ${router.instanceLabel}. It serves:\n` +
           formatRepoList(res.candidates)
     );
   }
@@ -1666,7 +1675,9 @@ export class ToolHandler {
       // a worker (whose read connection has no watcher). It also skips the
       // auto-banner wrapper to avoid duplicating its own pending-files section.
       if (toolName === 'spannercg_status') {
-        return await this.handleStatus(args);
+        return await (this.repoRouter && args.repo
+          ? this.repoRouter.withRequest(() => this.handleStatus(args))
+          : this.handleStatus(args));
       }
 
       // Read tools: off-load the CPU-heavy dispatch to the worker pool when one
@@ -1691,6 +1702,8 @@ export class ToolHandler {
       const result = (!crossRepo && this.queryPool && this.queryPool.healthy && this.queryPool.ready)
         ? await this.queryPool.run(toolName, args)
         : await this.executeReadTool(toolName, args);
+      // The local checkout's watcher and worktree say nothing about a routed graph.
+      if (crossRepo) return result;
       const withWorktree = await this.withWorktreeNotice(result, args.projectPath as string | undefined);
       return await this.withStalenessNotice(withWorktree, args.projectPath as string | undefined);
     } catch (err) {
@@ -1747,7 +1760,9 @@ export class ToolHandler {
    */
   async executeReadTool(toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
     try {
-      return await this.dispatchTool(toolName, args);
+      return await (this.repoRouter && args.repo
+        ? this.repoRouter.withRequest(() => this.dispatchTool(toolName, args))
+        : this.dispatchTool(toolName, args));
     } catch (err) {
       if (err instanceof NotIndexedError) {
         return this.textResult(err.message);
@@ -1775,6 +1790,15 @@ export class ToolHandler {
     }
   }
 
+  /** Reset the search memo on the graph the handler will actually use.
+   * An eager lookup here and a second lookup inside the handler could silently
+   * retry a denied request or switch catalogs after a configuration reload. */
+  private async getReadGraph(args: Record<string, unknown>): Promise<CodeGraph> {
+    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    (cg.getRemoteGraphOps?.() as unknown as { beginRequest?: () => void } | null)?.beginRequest?.();
+    return cg;
+  }
+
   /**
    * Pure dispatch over the read tools — the switch, with no gate, no notices, no
    * allowlist/validation (the caller owns those). `spannercg_status` is handled
@@ -1782,14 +1806,14 @@ export class ToolHandler {
    * NotIndexed/PathRefusal, which {@link executeReadTool} classifies.
    */
   private async dispatchTool(toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
-    // Remote serving: per-request memo hygiene (see BatchingStore.beginRequest)
-    // — cross-request SEARCH memoization is output-affecting and, with the
-    // local search shim, saves nothing. No-op on local backends.
-    try {
-      const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
-      (cg.getRemoteGraphOps?.() as unknown as { beginRequest?: () => void } | null)?.beginRequest?.();
-    } catch {
-      // Not attached / not indexed — the tool handler below reports it.
+    // Validate the opt-in before resolving a repository.
+    if (toolName === 'spannercg_explore' && args.includeConsumers !== undefined) {
+      if (typeof args.includeConsumers !== 'boolean') return this.errorResult('includeConsumers must be a boolean');
+      if (args.includeConsumers) {
+        const repo = this.validateString(args.repo, 'repo for includeConsumers');
+        if (typeof repo !== 'string') return repo;
+        if (!repo.trim()) return this.errorResult('includeConsumers requires an explicit, non-empty repo name.');
+      }
     }
     switch (toolName) {
       case 'spannercg_search': return await this.handleSearch(args);
@@ -1829,7 +1853,7 @@ export class ToolHandler {
     const query = this.validateString(args.query, 'query');
     if (typeof query !== 'string') return query;
 
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     const rawKind = args.kind as string | undefined;
     // The schema enum says 'type' (what agents naturally reach for); the
     // NodeKind is 'type_alias'. Without the mapping, kind: "type" silently
@@ -1908,7 +1932,7 @@ export class ToolHandler {
     const symbol = this.validateString(args.symbol, 'symbol');
     if (typeof symbol !== 'string') return symbol;
 
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     const limit = clamp((args.limit as number) || 20, 1, 100);
     const fileFilter = typeof args.file === 'string' ? args.file : undefined;
 
@@ -1981,7 +2005,7 @@ export class ToolHandler {
     const symbol = this.validateString(args.symbol, 'symbol');
     if (typeof symbol !== 'string') return symbol;
 
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     const limit = clamp((args.limit as number) || 20, 1, 100);
     const fileFilter = typeof args.file === 'string' ? args.file : undefined;
 
@@ -2051,7 +2075,7 @@ export class ToolHandler {
     const symbol = this.validateString(args.symbol, 'symbol');
     if (typeof symbol !== 'string') return symbol;
 
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     const depth = clamp((args.depth as number) || 2, 1, 10);
     const fileFilter = typeof args.file === 'string' ? args.file : undefined;
 
@@ -2204,17 +2228,18 @@ export class ToolHandler {
    * Flow-from-named-symbols: an agent's spannercg_explore query is a bag of
    * symbol names that usually spans the flow it's investigating (e.g.
    * "PmsProductController getList PmsProductService list PmsProductServiceImpl").
-   * Surface the longest call chain AMONG those named symbols — scoped to what the
+   * Trace two exact endpoints in query order. For a bag of more symbols,
+   * surface the longest call chain AMONG those named symbols — scoped to what the
    * agent explicitly named, so (unlike a fuzzy relevance set) there's no
    * wrong-feature wandering. Rides synthesized edges, so controller→service-
-   * interface→impl shows up. Returns '' if no chain of >=3 nodes exists.
+   * interface→impl shows up.
    *
    * Ambiguous tokens (Java `list` → dozens of nodes) are disambiguated by
    * CO-NAMING: the agent names the class too, so we keep only `list` candidates
    * whose qualifiedName contains another named token (`PmsProductServiceImpl::list`),
    * dropping unrelated `OmsOrderService::list`.
    */
-  private async buildFlowFromNamedSymbols(cg: CodeGraph, src: SourceProvider, query: string): Promise<{ text: string; pathNodeIds: Set<string>; namedNodeIds: Set<string>; uniqueNamedNodeIds: Set<string>; spineCallSites: Map<string, number> }> {
+  private async buildFlowFromNamedSymbols(cg: CodeGraph, src: SourceProvider, query: string): Promise<{ text: string; pathNodeIds: Set<string>; namedNodeIds: Set<string>; uniqueNamedNodeIds: Set<string>; spineCallSites: Map<string, number>; endpointNodes?: Node[] }> {
     // spineCallSites: for each spine node, the line where it CALLS the next hop —
     // lets the source assembler window an oversize spine method (e.g. n8n's 962-line
     // processRunExecutionData) to the call site instead of dumping the whole body.
@@ -2228,7 +2253,7 @@ export class ToolHandler {
       const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl)$/i;
       const tokens = [...new Set(
         query.split(/[\s,()[\]]+/)
-          .map((t) => t.replace(FILE_EXT, '').trim())
+          .map((t) => t.replace(/[?!]+$/, '').replace(FILE_EXT, '').trim())
           .filter((t) => t.length >= 3 && /^[A-Za-z_$][\w$]*(?:(?:::|\.)[\w$]+)*$/.test(t))
       )].slice(0, 16);
       if (tokens.length < 2) return EMPTY;
@@ -2383,8 +2408,18 @@ export class ToolHandler {
         out.push('> Full source for these symbols is below.\n');
         return { text: out.join('\n'), pathNodeIds: new Set(), namedNodeIds: new Set<string>([...named.keys(), ...dynNamed.keys()]), uniqueNamedNodeIds, spineCallSites: new Map<string, number>() };
       }
+      // A fuzzy name or overload is not evidence for a specific endpoint.
+      // Keep the original multi-symbol walk for those queries.
+      const endpoints = [...tokenFamily]
+        .map(([token, family]) => family.filter(n => this.matchesSymbol(n, token)))
+        .filter(family => family.length);
+      const [from, to] = endpoints.map(family => family.length === 1 ? family[0] : undefined);
+      const trace = endpoints.length === 2 && from && to && from.id !== to.id
+        ? await traceEndpointPath(cg, from, to)
+            .catch(() => ({ path: null, note: 'Call path search incomplete (graph read failed).' }))
+        : null;
       const MAX_HOPS = 7;
-      let best: Array<{ node: Node; edge: Edge | null }> | null = null;
+      let best: Array<{ node: Node; edge: Edge | null }> | null = trace?.path ?? null;
       // All seeds advance in LOCKSTEP: one batched
       // edge fetch + one node fetch per level for the union of every seed's
       // frontier — each seed's BFS state (parent/streak/cap) stays private, so
@@ -2398,7 +2433,7 @@ export class ToolHandler {
         deep: string | null;
         deepDepth: number;
       }
-      const states: SeedState[] = remainingSeeds.map((seed) => ({
+      const states: SeedState[] = trace ? [] : remainingSeeds.map((seed) => ({
         seed,
         parent: new Map([[seed.id, { prev: null, edge: null, node: seed }]]),
         frontier: [{ id: seed.id, depth: 0, streak: 0 }],
@@ -2467,7 +2502,8 @@ export class ToolHandler {
         }));
       }
 
-      const hasMain = !!best && best.length >= 3;
+      // A direct synthesized hop is still shown in Dynamic-dispatch links.
+      const hasMain = !!best && (best.length >= 3 || (!!trace && best[1]?.edge?.provenance !== 'heuristic'));
       const pathIds = new Set((best ?? []).map((s) => s.node.id));
       // Where each spine node calls the NEXT hop (best[i+1].edge is the edge from
       // best[i] → best[i+1]; its line is the call site inside best[i]'s body). Lets
@@ -2537,21 +2573,31 @@ export class ToolHandler {
       // wasn't named. The skip drops a hop already in the rendered main chain; a
       // 2-node chain renders nothing (hasMain false) so a direct named→named synth
       // hop still surfaces — too short for Flow, but #687-visible here.
-      const synthLines = await collectSynthLinks(
-        hasMain ? (e: Edge) => pathIds.has(e.source) && pathIds.has(e.target) : null
-      );
+      // A complete two-endpoint witness already covers both named symbols.
+      // Avoid re-hydrating an entire hub just to discard its off-path links.
+      const synthLines = trace && (hasMain || trace.note) && named.size === 2 && !dynNamed.size
+        ? [] : await collectSynthLinks(
+          hasMain ? (e: Edge) => pathIds.has(e.source) && pathIds.has(e.target) : null
+        );
 
-      if (!hasMain && synthLines.length === 0 && !boundaryText && !polyText) return EMPTY;
+      if (!hasMain && synthLines.length === 0 && !boundaryText && !polyText && !trace?.note) return EMPTY;
       const out: string[] = [];
       if (hasMain) {
         out.push('**Flow (call path among the symbols you queried)**', '');
         for (let i = 0; i < best!.length; i++) {
           const step = best![i]!;
-          if (step.edge) { const sy = this.synthEdgeNote(step.edge); out.push(`   ↓ ${sy ? sy.compact : step.edge.kind}`); }
+          if (step.edge) {
+            const sy = this.synthEdgeNote(step.edge);
+            const via = step.edge.provenance === 'scip' ? 'SCIP' : step.edge.provenance ?? 'unverified';
+            const site = step.edge.line ? ` @${best![i - 1]!.node.filePath}:${step.edge.line}` : '';
+            const evidence = trace ? ` [${via}]${site}` : '';
+            out.push(`   ↓ ${sy ? sy.compact : step.edge.kind + evidence}`);
+          }
           out.push(`${i + 1}. ${step.node.name} (${step.node.filePath}:${step.node.startLine})`);
         }
         out.push('');
       }
+      if (trace?.note) out.push('> ' + trace.note, '');
       if (synthLines.length) {
         out.push(
           '**Dynamic-dispatch links among your symbols**',
@@ -2563,13 +2609,13 @@ export class ToolHandler {
       }
       if (boundaryText) out.push(boundaryText);
       if (polyText) out.push(polyText);
-      out.push('> Full source for these symbols is below — the call flow among them, followed by their bodies.', '');
+      if (!trace) out.push('> Full source for these symbols is below — the call flow among them, followed by their bodies.', '');
       // namedNodeIds = every callable the agent explicitly named (a superset of
       // the spine). A file holding one is something the agent asked to SEE, so it
       // must keep full source even if it's an off-spine polymorphic sibling — the
       // agent named `getResponseWithInterceptorChain` / `SQLCompiler.execute_sql`
       // as the mechanism, not as an interchangeable leaf. See the skeleton gate.
-      return { text: out.join('\n'), pathNodeIds: pathIds, namedNodeIds: new Set<string>([...named.keys(), ...dynNamed.keys()]), uniqueNamedNodeIds, spineCallSites };
+      return { text: out.join('\n'), endpointNodes: trace?.path?.map(step => step.node), pathNodeIds: pathIds, namedNodeIds: new Set<string>([...named.keys(), ...dynNamed.keys()]), uniqueNamedNodeIds, spineCallSites };
     } catch (err) {
       if (process.env.SPANNERCG_DEBUG_FLOW) console.error('FLOW THREW:', err);
       return EMPTY;
@@ -2833,148 +2879,108 @@ export class ToolHandler {
     return `candidates for key \`${key}\`: ${list.join(', ')}`;
   }
 
-  /**
-   * Compact "blast radius" for the entry symbols of an explore result: who
-   * depends on each (callers) and which test files cover it — LOCATIONS ONLY,
-   * no source, so the agent knows what to update / re-verify before editing
-   * without reaching for a separate impact call. Always-on, but skips symbols
-   * that have no dependents (nothing to warn about), and returns '' when none
-   * qualify so a leaf-only exploration stays clean.
-   */
-  private async buildBlastRadiusSection(cg: CodeGraph, subgraph: Subgraph): Promise<string> {
-    const ROOT_CAP = 5; // only the symbols the query actually targeted
-    const FILE_CAP = 4; // caller files listed per symbol before "+N more"
-    const MEANINGFUL = new Set<string>([
+  /** Only ranked entry definitions qualify. Never expand a consumer lookup to neighboring symbols. */
+  private exploreRoots(subgraph: Subgraph): Node[] {
+    const MEANINGFUL = new Set<NodeKind>([
       'function', 'method', 'class', 'interface', 'struct', 'trait', 'protocol',
       'enum', 'type_alias', 'component', 'constant', 'variable', 'property', 'field',
     ]);
-    const rel = (p: string) => p.replace(/\\/g, '/');
-
-    const roots = subgraph.roots
+    return [...new Set(subgraph.roots)]
       .map((id) => subgraph.nodes.get(id))
       .filter((n): n is Node => !!n && MEANINGFUL.has(n.kind))
-      .slice(0, ROOT_CAP);
-    if (roots.length === 0) return '';
+      .slice(0, 5);
+  }
 
-    // Remote serving: one 3-hop caller closure per root (parallel), then
-    // REPLAY the direct-caller lookups and the budget-capped test-discovery
-    // walk locally — exact semantics (including the 64-lookup budget), a
-    // handful of queries instead of dozens.
-    let callersOf = async (id: string) => (await cg.getCallers(id)) as Array<{ node: Node }>;
-    const blastOps = cg.getRemoteGraphOps?.() ?? null;
-    if (blastOps) {
+  private async buildConsumerSection(cg: CodeGraph, subgraph: Subgraph): Promise<string> {
+    const roots = this.exploreRoots(subgraph).map(({ id, filePath, name, startLine }) => ({ id, filePath, name, startLine }));
+    const heading = '**Cross-repository consumers**';
+    if (!roots.length) return heading + '\n\nNo entry symbols to check. Try a specific definition name.';
+    try {
+      const section = await this.repoRouter?.consumers(cg, roots);
+      if (section?.trim()) return section;
+    } catch { /* Keep the local answer useful even when the registry lookup fails. */ }
+    return heading + '\n\nConsumer lookup unavailable. Retry before assessing cross-repository impact.';
+  }
+
+  /**
+   * Get one level at a time through the normal traverser. The batching store
+   * coalesces lookups in each wave across all roots and reuses warmed rows.
+   * A direct test witness ends the walk without loading the next two levels.
+   */
+  private async buildBlastRadiusSection(cg: CodeGraph, subgraph: Subgraph): Promise<string> {
+    const FILE_CAP = 4;
+    const roots = this.exploreRoots(subgraph);
+    const entries = await Promise.all(roots.map(async (root) => {
+      const label = `- \`${root.name}\` (${root.filePath.replace(/\\/g, '/')}:${root.startLine})`;
+      let direct: Node[];
       try {
-        const KINDS: Edge['kind'][] = ['calls', 'references', 'imports', 'instantiates'];
-        // 3-hop incoming closure of ALL roots via level-batched edge scans —
-        // one RPC per hop for the whole root set. Replaces the per-root
-        // quantified graph query, whose trail enumeration through mega-hub
-        // interfaces measured 8s/root on a 1.6M-edge graph (and, pre-deadline,
-        // could run away entirely). Plain BFS reachability — identical id set.
-        const closure = new Set<string>(roots.map((r) => r.id));
-        let frontier = [...closure];
-        for (let hop = 0; hop < 3 && frontier.length > 0; hop++) {
-          const level = await blastOps.getEdgesForNodes(frontier, 'incoming', KINDS);
-          const next: string[] = [];
-          for (const e of level) {
-            if (!closure.has(e.source)) {
-              closure.add(e.source);
-              next.push(e.source);
-            }
-          }
-          frontier = next;
-        }
-        const ids = [...closure];
-        const [nodes, edges] = await Promise.all([
-          blastOps.getNodesByIds(ids),
-          blastOps.findEdgesBetweenNodes(ids, KINDS),
-        ]);
-        const local = new GraphTraverser(new StaticSubgraphStore(nodes.values(), edges).asGraphStore());
-        callersOf = (id) => local.getCallers(id, 1) as Promise<Array<{ node: Node }>>;
+        // GraphTraverser.getCallers already deduplicates by caller identity.
+        direct = (await cg.getCallers(root.id)).map(({ node }) => node);
       } catch {
-        /* keep the remote per-call path */
+        return label + ' — caller lookup unavailable. Test reachability unknown.';
       }
-    }
+      if (!direct.length) return '';
 
-    const entries: string[] = [];
-    for (const root of roots) {
-      let callers: Array<{ node: Node }> = [];
-      try { callers = await callersOf(root.id); } catch { /* skip this root */ }
-
-      const seen = new Set<string>();
-      const uniq: Node[] = [];
-      for (const c of callers) {
-        if (c?.node && !seen.has(c.node.id)) { seen.add(c.node.id); uniq.push(c.node); }
-      }
-      if (uniq.length === 0) continue; // no blast radius → nothing to flag
-
-      const callerFiles = [...new Set(uniq.map((n) => rel(n.filePath)))];
-      const testFiles = callerFiles.filter((f) => isTestFile(f));
-      const nonTest = callerFiles.filter((f) => !isTestFile(f));
-
-      const shown = nonTest.slice(0, FILE_CAP).map((f) => `\`${f}\``).join(', ');
-      const more = nonTest.length > FILE_CAP ? ` +${nonTest.length - FILE_CAP} more` : '';
-      const where = nonTest.length > 0 ? ` in ${shown}${more}` : '';
-      const tests = testFiles.length > 0
-        ? `; tests: ${testFiles.slice(0, FILE_CAP).map((f) => `\`${f}\``).join(', ')}${testFiles.length > FILE_CAP ? ` +${testFiles.length - FILE_CAP}` : ''}`
-        : await this.indirectTestNote(callersOf, uniq, rel);
-
-      entries.push(
-        `- \`${root.name}\` (${rel(root.filePath)}:${root.startLine}) — ${uniq.length} caller${uniq.length === 1 ? '' : 's'}${where}${tests}`,
-      );
-    }
-    if (entries.length === 0) return '';
-
+      const files = [...new Set(direct.map(n => n.filePath.replace(/\\/g, '/')))];
+      const tests: string[] = [], others: string[] = [];
+      for (const file of files) (isTestSource(file) ? tests : others).push(file);
+      const where = others.length ? ' in ' + this.formatCallerFiles(others, FILE_CAP) : '';
+      const note = tests.length
+        ? '; tests: ' + this.formatCallerFiles(tests, FILE_CAP)
+        : await this.indirectTestNote(cg, root.id, direct);
+      return `${label} — ${direct.length} caller${direct.length === 1 ? '' : 's'}${where}${note}`;
+    }));
+    const visible = entries.filter(Boolean);
+    if (!visible.length) return '';
     return [
       '**Blast radius — what depends on these (update/verify before editing)**',
       '',
-      ...entries,
+      ...visible,
       '',
     ].join('\n');
   }
 
-  /**
-   * Test-coverage note for a blast-radius entry whose DIRECT callers include no
-   * test file. A helper called only by production code can still be exercised
-   * by tests further up the caller chain (#1475: 40% of directly-unflagged
-   * symbols had a test within 2-3 hops), so walk up to 2 more hops before
-   * claiming anything — and even then claim only what was measured.
-   */
-  private async indirectTestNote(callersOf: (id: string) => Promise<Array<{ node: Node }>>, directCallers: Node[], rel: (p: string) => string): Promise<string> {
-    const MAX_HOPS = 3; // direct callers are hop 1
-    const BUDGET = 64;  // getCallers lookups per entry — bounds god-fan-in symbols
-    const FILE_CAP = 2;
-    let budget = BUDGET;
-    const visited = new Set(directCallers.map((n) => n.id));
-    let frontier = directCallers;
-    for (let hop = 2; hop <= MAX_HOPS && frontier.length > 0 && budget > 0; hop++) {
+  private formatCallerFiles(files: string[], cap: number): string {
+    const shown = files.slice(0, cap).map(f => `\`${f}\``).join(', ');
+    return files.length > cap ? `${shown} +${files.length - cap} more` : shown;
+  }
+
+  /** Probe at most 64 caller identities across hops 2 and 3, per root. */
+  private async indirectTestNote(cg: CodeGraph, rootId: string, direct: Node[]): Promise<string> {
+    const MAX_HOPS = 3;
+    let remaining = 64;
+    let failed = false;
+    let truncated = false;
+    const visited = new Set([rootId, ...direct.map(n => n.id)]);
+    let frontier = direct;
+    for (let hop = 2; hop <= MAX_HOPS && frontier.length; hop++) {
+      // Enforce the lookup budget BEFORE issuing any requests. Promise order
+      // preserves canonical caller order regardless of remote completion order.
+      const wave = frontier.slice(0, remaining);
+      if (wave.length < frontier.length) truncated = true;
+      remaining -= wave.length;
+      const batches = await Promise.allSettled(wave.map(n => cg.getCallers(n.id)));
       const next: Node[] = [];
       const found = new Set<string>();
-      for (const node of frontier) {
-        if (budget-- <= 0) break;
-        let callers: Array<{ node: Node }> = [];
-        try { callers = await callersOf(node.id); } catch { continue; }
-        for (const c of callers) {
-          const n = c?.node;
-          if (!n || visited.has(n.id)) continue;
-          visited.add(n.id);
-          const f = rel(n.filePath);
-          if (isTestFile(f)) found.add(f);
-          else next.push(n);
+      for (const batch of batches) {
+        if (batch.status === 'rejected') { failed = true; continue; }
+        for (const { node } of batch.value) {
+          if (visited.has(node.id)) continue;
+          visited.add(node.id);
+          const file = node.filePath.replace(/\\/g, '/');
+          if (isTestSource(file)) found.add(file);
+          else next.push(node);
         }
       }
-      if (found.size > 0) {
-        const files = [...found];
-        const shown = files.slice(0, FILE_CAP).map((f) => `\`${f}\``).join(', ');
-        const more = files.length > FILE_CAP ? ` +${files.length - FILE_CAP}` : '';
-        return `; tested via callers: ${shown}${more}`;
+      if (found.size) {
+        const partial = failed || truncated ? ' (partial search)' : '';
+        return '; tested via callers: ' + this.formatCallerFiles([...found], 2) + partial;
       }
       frontier = next;
     }
-    // Budget exhaustion means hops 2-3 weren't fully searched — fall back to
-    // the weaker claim that IS established by the direct-caller check.
-    return budget > 0
-      ? `; no tests found within ${MAX_HOPS} caller hops`
-      : '; no test calls this directly';
+    if (failed) return '; test search incomplete (caller lookup failed)';
+    if (truncated) return '; test search incomplete (64-lookup limit)';
+    return `; no tests found within ${MAX_HOPS} caller hops`;
   }
 
   /**
@@ -3066,7 +3072,7 @@ export class ToolHandler {
     // ranking all see the same canonical spelling (Erlang `mod:fn/arity`).
     const query = normalizeQuerySpelling(rawQuery);
 
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     // One SourceProvider per call (E3 / task #54): every body read below —
     // Source Code section, dynamic-boundary scan, drift check — goes through
     // it, so bodies come from local disk when checked out and from stored
@@ -3106,9 +3112,13 @@ export class ToolHandler {
 
     const budget: ExploreOutputBudget = await statsPromise;
     const maxFiles = clamp((args.maxFiles as number) || budget.defaultMaxFiles, 1, 20);
+    // Capture the ranked roots before enrichment. Overlap this independent
+    // registry read with local traversal, then count it against the same cap.
+    const consumerSection = args.includeConsumers === true ? this.buildConsumerSection(cg, subgraph) : null;
 
     if (subgraph.nodes.size === 0) {
-      return this.textResult(`No relevant code found for "${query}"`);
+      const note = consumerSection ? `\n\n${await consumerSection}` : '';
+      return this.textResult(`No relevant code found for "${query}"${note}`);
     }
 
     // Graph-aware glue: findRelevantContext builds the subgraph from name/text
@@ -3344,9 +3354,17 @@ export class ToolHandler {
       }
     }
 
+    // A graph-only intermediate can be outside the text retrieval window.
+    // Keep its source eligible without turning it into a new blast-radius root.
+    const flow = await flowPromise;
+    const entryNodeIds = new Set([...subgraph.roots, ...namedSeedIds]);
+    for (const node of flow.endpointNodes ?? []) {
+      if (!subgraph.nodes.has(node.id)) subgraph.nodes.set(node.id, node);
+      entryNodeIds.add(node.id);
+    }
+
     // Step 2: Group nodes by file, score by relevance
     const fileGroups = new Map<string, { nodes: Node[]; score: number }>();
-    const entryNodeIds = new Set([...subgraph.roots, ...namedSeedIds]);
 
     // Build a set of nodes directly connected to entry points (depth 1)
     const connectedToEntry = new Set<string>();
@@ -3715,12 +3733,6 @@ export class ToolHandler {
     }
 
     // Step 4: Read contiguous file sections
-    // Compute the flow spine once — used both to prepend the Flow section (below)
-    // and to gate adaptive source sizing: files on the spine get full source,
-    // off-spine peers skeletonize.
-    // Launched before findRelevantContext (see stage overlap above) — by here
-    // its round trips have already hidden inside the search/traversal wall.
-    const flow = await flowPromise;
 
     // Polymorphic-sibling detector for adaptive sizing. A class that implements/
     // extends a supertype shared by >= MIN_SIBLINGS classes is one of many
@@ -3822,7 +3834,8 @@ export class ToolHandler {
     lines.push('> The code below is the **verbatim source** of these files, line-numbered and byte-for-byte identical to what the Read tool returns — from your working tree where it matches the index, and from the indexed as-built copy for files not checked out here. It is NOT a summary, outline, or stale cache. Treat each block as a Read you have already performed: do not Read a file shown here.');
     lines.push('');
 
-    let totalChars = lines.join('\n').length;
+    const consumerText = consumerSection ? `${await consumerSection}\n\n` : '';
+    let totalChars = consumerText.length + lines.join('\n').length;
     let filesIncluded = 0;
     let verbatimFilesIncluded = 0;
     let symbolOnlyFilesIncluded = 0;
@@ -4488,7 +4501,7 @@ export class ToolHandler {
     // vscode explore did exactly this in the n=4 A/B). So allow a little
     // necessary overflow above the 24K budget, but hard-stop at 25K — never into
     // externalize territory.
-    const output = flow.text + lines.join('\n');
+    const output = consumerText + flow.text + lines.join('\n');
 
     const hardCeiling = Math.min(Math.round(budget.maxOutputChars * 1.5), 25000);
     let finalText: string;
@@ -4535,7 +4548,7 @@ export class ToolHandler {
    * Handle spannercg_node
    */
   private async handleNode(args: Record<string, unknown>): Promise<ToolResult> {
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     // Bodies via the SourceProvider (E3 / task #54) — disk when checked out,
     // stored as-built content otherwise. One per call, memoised.
     const src = createSourceProvider(cg);
@@ -4947,11 +4960,12 @@ export class ToolHandler {
    */
   private async handleStatus(args: Record<string, unknown>): Promise<ToolResult> {
     let cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const routed = typeof args.repo === 'string' && !!args.repo.trim();
     // Same trick as withStalenessNotice — when an explicit projectPath
     // resolves to the same project as the default session cg, prefer the
     // default so getPendingFiles() (only populated by the default's watcher)
     // is non-empty when there are pending edits.
-    if (this.cg && cg !== this.cg) {
+    if (!routed && this.cg && cg !== this.cg) {
       try {
         if (resolvePath(this.cg.getProjectRoot()) === resolvePath(cg.getProjectRoot())) {
           cg = this.cg;
@@ -4965,7 +4979,7 @@ export class ToolHandler {
     // Queries then reflect that tree's branch, not the worktree being edited.
     // status shows the verbose, multi-line form; the read tools get the compact
     // one-liner via withWorktreeNotice. Both share the cached detection.
-    const mismatch = await this.worktreeMismatchFor(args.projectPath as string | undefined);
+    const mismatch = routed ? null : await this.worktreeMismatchFor(args.projectPath as string | undefined);
 
     const lines: string[] = [
       '**SpannerCG Status**',
@@ -4981,22 +4995,26 @@ export class ToolHandler {
       `**Database size:** ${(stats.dbSizeBytes / 1024 / 1024).toFixed(2)} MB`,
     );
 
-    // Surface the active SQLite backend (node:sqlite, Node's built-in real
-    // SQLite — full WAL + FTS5, no native build).
-    lines.push(`**Backend:** node:sqlite (Node built-in) — full WAL + FTS5`);
-
-    // Effective journal mode. 'wal' ⇒ concurrent reads never block on a writer;
-    // anything else ⇒ they can ("database is locked"). node:sqlite supports WAL
-    // everywhere, so a non-wal mode means the filesystem can't (network/
-    // virtualized mounts, WSL2 /mnt). See issue #238.
-    const journalMode = cg.getJournalMode();
-    if (journalMode === 'wal') {
-      lines.push(`**Journal mode:** wal (concurrent reads safe)`);
+    if (cg.isAttached?.()) {
+      lines.push(`**Backend:** Spanner (read-only)`);
     } else {
-      lines.push(
-        `**Journal mode:** ⚠ ${journalMode || 'unknown'} — WAL not active, so reads ` +
-        `can block on a concurrent write (WAL appears unsupported on this filesystem)`
-      );
+      // Surface the active SQLite backend (node:sqlite, Node's built-in real
+      // SQLite — full WAL + FTS5, no native build).
+      lines.push(`**Backend:** node:sqlite (Node built-in) — full WAL + FTS5`);
+
+      // Effective journal mode. 'wal' ⇒ concurrent reads never block on a writer;
+      // anything else ⇒ they can ("database is locked"). node:sqlite supports WAL
+      // everywhere, so a non-wal mode means the filesystem can't (network/
+      // virtualized mounts, WSL2 /mnt). See issue #238.
+      const journalMode = cg.getJournalMode();
+      if (journalMode === 'wal') {
+        lines.push(`**Journal mode:** wal (concurrent reads safe)`);
+      } else {
+        lines.push(
+          `**Journal mode:** ⚠ ${journalMode || 'unknown'} — WAL not active, so reads ` +
+          `can block on a concurrent write (WAL appears unsupported on this filesystem)`
+        );
+      }
     }
 
     // A newer release exists (#1243) — status is where users and agents look
@@ -5070,7 +5088,7 @@ export class ToolHandler {
    * Handle spannercg_files - get project file structure from the index
    */
   private async handleFiles(args: Record<string, unknown>): Promise<ToolResult> {
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     const pathFilter = args.path as string | undefined;
     const pattern = args.pattern as string | undefined;
     const format = (args.format as 'tree' | 'flat' | 'grouped') || 'tree';

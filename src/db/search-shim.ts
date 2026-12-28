@@ -44,6 +44,9 @@
  */
 
 import * as fs from 'fs';
+import { createHash, randomUUID } from 'crypto';
+import { setTimeout as delay } from 'timers/promises';
+import { CodeGraphPackageVersion } from '../mcp/version';
 import * as os from 'os';
 import * as path from 'path';
 import { QueryBuilder } from './queries';
@@ -77,6 +80,19 @@ export interface ShimNodeRow {
 
 const walkKey = (p: string) => p.replace(/\//g, '\u0001');
 
+interface ShimData { rows: ShimNodeRow[]; fileOrder: string[] | null; cacheable?: boolean }
+
+interface ShimSource {
+  /** Backend, endpoint and fully qualified Spanner database. */
+  resource: string | null;
+  /** Check live read access and return the snapshot pinned by this attach. */
+  verify: () => Promise<string | null>;
+  load: () => Promise<ShimData>;
+}
+
+const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+const schemaPath = path.join(__dirname, 'schema.sql');
+
 export class SearchShim {
   private constructor(
     readonly qb: QueryBuilder,
@@ -101,6 +117,115 @@ export class SearchShim {
         /* best effort — the OS temp cleaner is the backstop */
       }
     }
+  }
+
+  /**
+   * Optional, POSIX-only reuse. The scope is an operator-supplied cache
+   * partition, never a credential. Every attach still checks live access.
+   * One slot per resource/scope, with publication and format checked INSIDE
+   * the SQLite file so an atomic replacement cannot mix two generations.
+   */
+  static async attach(source: ShimSource): Promise<SearchShim> {
+    const ephemeral = async () => {
+      const { rows, fileOrder } = await source.load();
+      return this.build(rows, fileOrder);
+    };
+    const dir = process.env.SPANNERCG_SEARCH_CACHE_DIR;
+    const scope = process.env.SPANNERCG_SEARCH_CACHE_SCOPE?.trim();
+    if (!dir || !path.isAbsolute(dir) || !scope || !source.resource || !process.geteuid) return ephemeral();
+    const uid = process.geteuid();
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const st = fs.lstatSync(dir);
+      if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o077) !== 0) return ephemeral();
+    } catch { return ephemeral(); }
+
+    const generation = await source.verify();
+    if (!generation || !/^ready:[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(generation)) return ephemeral();
+    const slot = path.join(dir, 'fts-' + digest(JSON.stringify([source.resource, scope])));
+    const key = digest(JSON.stringify([slot, generation, CodeGraphPackageVersion, process.versions.sqlite,
+      fs.readFileSync(schemaPath, 'utf8'), 1]));
+    const filename = slot + '.db';
+    const building = slot + '.building';
+    // The unique staging name prevents a stalled builder from publishing a
+    // different builder's work after timeout recovery.
+    const tmp = path.join(building, randomUUID() + '.db');
+    const hit = this.openCached(filename, key, uid);
+    if (hit) return hit;
+
+    // mkdir is exclusive across daemon workers and CLI processes. Never wait
+    // indefinitely for a dead builder or make a cache failure fatal to search.
+    const deadline = Date.now() + 60_000;
+    for (;;) {
+      try {
+        fs.mkdirSync(building, { mode: 0o700 });
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || Date.now() >= deadline) return ephemeral();
+        try {
+          const st = fs.lstatSync(building);
+          if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o077) !== 0) return ephemeral();
+          if (Date.now() - st.mtimeMs > 30 * 60_000) {
+            const stale = building + '-' + randomUUID();
+            fs.renameSync(building, stale);
+            fs.rmSync(stale, { recursive: true, force: true });
+            continue;
+          }
+        } catch { /* another builder may have released the slot */ }
+        await delay(100);
+        const ready = this.openCached(filename, key, uid);
+        if (ready) {
+          try {
+            if (await source.verify() === generation) return ready;
+          } catch (e) { ready.close(); throw e; }
+          ready.close();
+          return ephemeral();
+        }
+      }
+    }
+    try {
+      // Another process may have published between our miss and mkdir.
+      const ready = this.openCached(filename, key, uid);
+      if (ready) return ready;
+      const { rows, fileOrder, cacheable } = await source.load();
+      if (cacheable === false) return this.build(rows, fileOrder);
+      if (await source.verify() !== generation) return ephemeral();
+      try {
+        const { db } = createDatabase(tmp);
+        try {
+          db.exec('PRAGMA cache_size = -32000');
+          this.populate(db, rows, fileOrder);
+          db.exec('CREATE TABLE shim_identity (fingerprint TEXT NOT NULL)');
+          db.prepare('INSERT INTO shim_identity VALUES (?)').run(key);
+        } finally { db.close(); }
+        fs.chmodSync(tmp, 0o400);
+        fs.renameSync(tmp, filename);
+        const cached = this.openCached(filename, key, uid);
+        if (cached) return cached;
+      } catch { /* cache is best effort, reuse the fetched rows below */ }
+      return this.build(rows, fileOrder);
+    } finally {
+      try {
+        fs.rmSync(tmp, { force: true });
+        fs.rmdirSync(building);
+      } catch { /* stale locks can be reclaimed */ }
+    }
+  }
+
+  private static openCached(filename: string, key: string, uid: number): SearchShim | null {
+    let db: SqliteDatabase | undefined;
+    try {
+      const st = fs.lstatSync(filename);
+      if (!st.isFile() || st.uid !== uid || (st.mode & 0o377) !== 0) return null;
+      db = createDatabase(filename, { readOnly: true }).db;
+      db.exec('PRAGMA query_only = ON; PRAGMA cache_size = -32000');
+      if (db.prepare('SELECT fingerprint FROM shim_identity').get()?.fingerprint === key &&
+          db.pragma('page_count', { simple: true }) * db.pragma('page_size', { simple: true }) === st.size) {
+        return new SearchShim(new QueryBuilder(db), db, null);
+      }
+    } catch { /* stale, absent, truncated, or incompatible */ }
+    db?.close();
+    return null;
   }
 
   /**
@@ -143,7 +268,20 @@ export class SearchShim {
       // measured below the old in-memory mode at every scale.
       db.exec('PRAGMA cache_size = -32000');
     }
-    const schemaSql = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf-8');
+    try {
+      this.populate(db, rows, fileOrder);
+      return new SearchShim(new QueryBuilder(db), db, tempDir);
+    } catch (e) {
+      try { db.close(); } catch { /* best effort */ }
+      if (tempDir) {
+        try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best effort */ }
+      }
+      throw e;
+    }
+  }
+
+  private static populate(db: SqliteDatabase, rows: ShimNodeRow[], fileOrder?: string[] | null): void {
+    const schemaSql = fs.readFileSync(schemaPath, 'utf-8');
     db.exec(schemaSql);
 
     // File order: prefer the writer-exported ground truth (`agg_file_order`,
@@ -234,10 +372,6 @@ export class SearchShim {
       db.exec('COMMIT');
     } catch (e) {
       try { db.exec('ROLLBACK'); } catch { /* already failed */ }
-      try { db.close(); } catch { /* best effort */ }
-      if (tempDir) {
-        try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best effort */ }
-      }
       throw e;
     }
     // Restore the dropped indexes + triggers by re-extracting their CREATE
@@ -256,6 +390,5 @@ export class SearchShim {
     for (const m of schemaSql.match(/CREATE TRIGGER IF NOT EXISTS nodes_a[iud][\s\S]*?END;/g) ?? []) {
       db.exec(m);
     }
-    return new SearchShim(new QueryBuilder(db), db, tempDir);
   }
 }

@@ -211,11 +211,15 @@ export class AttachResolutionError extends Error {
 /** Injectable registry read so the resolver is testable without Spanner. */
 export type RegistryLister = (coords: RegistryConfig) => Promise<RegistryRepoRow[]>;
 
-async function defaultListRepos(coords: RegistryConfig): Promise<RegistryRepoRow[]> {
+/** Canonical identities need one primary-key read. Only a reader-side
+ * case-insensitive fallback needs the directory on an exact miss. */
+async function lookupRepo(coords: RegistryConfig, id: string, caseFallback: boolean): Promise<RegistryRepoRow[]> {
   const { RegistryStore } = await import('../registry/registry-store');
   const store = RegistryStore.open(coords);
   try {
-    return await store.listRepos();
+    const row = await store.getRepo(id);
+    if (row) return [row];
+    return caseFallback ? await store.listRepos() : [];
   } finally {
     await store.close().catch(() => undefined);
   }
@@ -287,7 +291,7 @@ export async function resolveAttachBackend(
   let rows: RegistryRepoRow[];
   const instanceLabel = formatSpannerBackendLabel(coords);
   try {
-    rows = await withTimeout((deps.listRepos ?? defaultListRepos)(coords), REGISTRY_LOOKUP_TIMEOUT_MS);
+    rows = await withTimeout(deps.listRepos ? deps.listRepos(coords) : lookupRepo(coords, repoId, true), REGISTRY_LOOKUP_TIMEOUT_MS);
   } catch (err) {
     return remember({
       ok: false, reason: 'registry-unreachable',
@@ -368,7 +372,7 @@ export async function resolveWriterTarget(
   const coords = resolveRegistryCoords(env);
   if (coords) {
     try {
-      const rows = await withTimeout((deps.listRepos ?? defaultListRepos)(coords), REGISTRY_LOOKUP_TIMEOUT_MS);
+      const rows = await withTimeout(deps.listRepos ? deps.listRepos(coords) : lookupRepo(coords, sync.repoId!, false), REGISTRY_LOOKUP_TIMEOUT_MS);
       const hit = rows.find((r) => r.repo_id === sync.repoId);
       if (hit) return { ...sync, cfg: { ...sync.cfg, database: hit.graph_database } };
     } catch { /* unreachable — keep the derived default */ }

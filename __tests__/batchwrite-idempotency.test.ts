@@ -205,6 +205,7 @@ class FakePkSpannerDb {
 
   async run(opts: { sql: string; params?: Record<string, unknown> }): Promise<[unknown[]]> {
     const sql = opts.sql;
+    if (sql.includes('INFORMATION_SCHEMA.COLUMNS')) return [[{ COLUMN_NAME: 'sites' }]];
     if (sql.includes('SELECT DISTINCT file_path FROM nodes WHERE file_path IN UNNEST')) {
       const paths = new Set((opts.params?.paths as string[]) ?? []);
       const distinct = new Set<string>();
@@ -590,7 +591,7 @@ describe('F4(b): Registry per-group mutation budget, reverse-order safety, and f
         const count = Array.isArray(m.arg) ? m.arg.length : 1;
         if (m.op === 'deleteRows') mods += count * 2;
         else if (m.table === 'symbol_defs') mods += count * 11;
-        else if (m.table === 'symbol_refs') mods += count * 14;
+        else if (m.table === 'symbol_refs') mods += count * 15;
         else if (m.table === 'registry_files') mods += count * 3;
       }
       expect(mods).toBeLessThanOrEqual(100);
@@ -806,6 +807,20 @@ describe('F5: SCIP nodeAtDef skips synthetic file:<path> nodes and pushRegistry 
     const storedRefs = [...(fakeDb.tables.get('symbol_refs')?.values() ?? [])];
     expect(storedDefs.map((d) => d.node_id)).toEqual([validId]);
     expect(storedRefs.map((r) => r.node_id)).toEqual([validId]);
+    expect(storedRefs[0]).toMatchObject({ version_ref: 'v1', sites: null });
+    const ref = fakeQueries.getScipExtRefsByFile('a.go')[1]!;
+    fakeQueries.getScipExtRefsByFile = () => [
+      ref, { ...ref, nodeId: 'second', firstLine: 2 },
+      { ...ref, nodeId: 'third', symbolFull: ref.symbolFull.replace(' v1 ', ' v2 ') },
+    ];
+    const opts = { raw: fakeRaw, queries: fakeQueries, store: regStore, repoId: 'org/repo', graphDatabase: 'cg-test' };
+    await pushRegistry(opts);
+    const current = () => [...fakeDb.tables.get('symbol_refs')!.values()][0]!;
+    expect(current()).toMatchObject({ version_ref: '.', first_line: 2, node_id: 'second', occ_count: 6 });
+    expect(JSON.parse(String(current().sites)).map((s: { version: string }) => s.version)).toEqual(['v1', 'v1', 'v2']);
+    fakeQueries.getScipExtRefsByFile = () => [ref];
+    await pushRegistry(opts);
+    expect(current()).toMatchObject({ version_ref: 'v1', sites: null, occ_count: 2 });
     expect(parseScipSymbol('scip-go gomod m v1 pkg/GoodDef#')).not.toBeNull();
   });
 });

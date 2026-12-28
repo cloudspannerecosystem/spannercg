@@ -280,6 +280,31 @@ Every repo on the instance is queryable from anywhere, including repos you never
 
 **Note:** Repo names match leniently. Any unambiguous fragment works, and an unknown name returns the list of repos that exist.
 
+### Find other repositories that use a symbol
+
+Ask your agent to run `spannercg_explore` with `repo`, `query` and
+`includeConsumers: true`. For example, ask which indexed clients use
+`charge` in `acme/payments`. The option is off by default.
+
+The lookup checks the first five entry symbols against the selected
+registry. A package match can span versions. Check the reported version,
+caller and line before inferring impact. These are static SCIP references.
+A missing artifact, unpublished graph, unavailable database or incomplete
+lookup can hide consumers. The tool limits each lookup to 20 results and
+five consumer databases. It checks graph access before displaying a site.
+
+For an existing registry, the administrator can enable per-caller detail
+with an additive schema change before upgrading writers.
+
+```sql
+ALTER TABLE symbol_refs ADD COLUMN sites STRING(MAX);
+```
+
+Reindex with SCIP after upgrading the writers. Rows on an older schema
+can still show file aggregates. A detail payload over 512 KiB for a single
+symbol and reference kind in one file also falls back to an aggregate.
+The graph and registry must share a catalog and publication-aware writers.
+
 ## Search code in the dashboard
 
 To browse a codebase yourself, without phrasing anything as a question, start the dashboard:

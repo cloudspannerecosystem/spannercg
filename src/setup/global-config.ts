@@ -26,7 +26,30 @@ import * as path from 'path';
 import * as os from 'os';
 import type { SpannerBackendKind, SpannerConnectionProfile } from '../db/connection-profile';
 
+/** Explicit reader destinations. Aliases are machine-only and never include credentials. */
+export interface NamedCatalog {
+  project: string;
+  instance: string;
+  registryDatabase: string;
+}
+
+function parseCatalogs(raw: unknown): Record<string, NamedCatalog> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const entries: [string, NamedCatalog][] = [];
+  for (const [alias, entry] of Object.entries(raw)) {
+    if (!/^[a-z][a-z0-9_-]{0,31}$/.test(alias) || !entry || typeof entry !== 'object') continue;
+    if (Object.keys(entry).some(key => !['project', 'instance', 'registryDatabase'].includes(key))) continue;
+    const { project, instance, registryDatabase } = entry;
+    if (typeof project !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(project) ||
+        typeof instance !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(instance) ||
+        typeof registryDatabase !== 'string' || !/^[a-z][a-z0-9_-]{0,29}$/.test(registryDatabase)) continue;
+    entries.push([alias, { project, instance, registryDatabase }]);
+  }
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
 export interface GlobalSpannerConfig {
+  catalogs?: Record<string, NamedCatalog>;
   backend?: SpannerBackendKind;
   project?: string;
   instance?: string;
@@ -68,6 +91,7 @@ export function readGlobalConfig(env: NodeJS.ProcessEnv = process.env): GlobalSp
       const c = parsed as Record<string, unknown>;
       return {
         backend: c.backend === 'cloud' || c.backend === 'omni' ? c.backend : undefined,
+        catalogs: parseCatalogs(c.catalogs),
         project: typeof c.project === 'string' ? c.project : undefined,
         instance: typeof c.instance === 'string' ? c.instance : undefined,
         registryDatabase: typeof c.registryDatabase === 'string' ? c.registryDatabase : undefined,
