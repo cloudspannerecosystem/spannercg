@@ -82,6 +82,45 @@ describe('startDashboard', () => {
     expect(calls).toBe(2);
   });
 
+  it('serves the stale snapshot while one background refresh runs', async () => {
+    let calls = 0;
+    let clock = 1000;
+    let release!: (d: PortalData) => void;
+    handle = await startDashboard({
+      port: 0, cacheMs: 100, now: () => clock,
+      collect: () => {
+        calls++;
+        if (calls === 1) return Promise.resolve(fixture());
+        return new Promise<PortalData>((r) => { release = r; });
+      },
+    });
+    expect((await (await fetch(handle.url + 'api/state.json')).json()).generatedAtMs).toBe(NOW);
+    clock += 500;
+    // Stale: answered at once from cache, refresh started but not awaited.
+    expect((await (await fetch(handle.url + 'api/state.json')).json()).generatedAtMs).toBe(NOW);
+    expect((await (await fetch(handle.url + 'api/state.json')).json()).generatedAtMs).toBe(NOW);
+    expect(calls).toBe(2); // one refresh shared, not one per request
+    release({ ...fixture(), generatedAtMs: NOW + 1 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect((await (await fetch(handle.url + 'api/state.json')).json()).generatedAtMs).toBe(NOW + 1);
+  });
+
+  it('stretches the cache window to a multiple of the last collection time', async () => {
+    let calls = 0;
+    let clock = 1000;
+    handle = await startDashboard({
+      port: 0, cacheMs: 100, now: () => clock,
+      collect: async () => { calls++; clock += 1000; return fixture(); }, // a 1s sample
+    });
+    await fetch(handle.url + 'api/state.json');
+    clock += 5000; // past cacheMs, inside 10 × 1s
+    await fetch(handle.url + 'api/state.json');
+    expect(calls).toBe(1);
+    clock += 6000; // now past 10s
+    await fetch(handle.url + 'api/state.json');
+    expect(calls).toBe(2);
+  });
+
   it('returns 503 with a plain message when collection fails', async () => {
     handle = await startDashboard({
       port: 0, collect: async () => { throw new Error('Spanner unreachable'); },

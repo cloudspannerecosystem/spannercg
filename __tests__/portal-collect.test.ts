@@ -13,7 +13,7 @@
  * graceful-degrade path when a repo's graph DB is unreachable.
  */
 import { describe, it, expect } from 'vitest';
-import { buildPortalData, type PortalSources, type GraphSample } from '../src/portal/collect';
+import { buildPortalData, mapWithConcurrency, PORTAL_SAMPLE_CONCURRENCY, type PortalSources, type GraphSample } from '../src/portal/collect';
 import type { RegistryRepoRow, RegistryJobRow } from '../src/registry/registry-store';
 import type { GraphStats } from '../src/types';
 
@@ -179,6 +179,28 @@ describe('buildPortalData', () => {
       getJobEvents: async () => { throw new Error('registry blip'); },
     }));
     expect(eventsThrow.repos[0]!.status).toBe('healthy'); // did not crash
+  });
+
+  it('samples a large fleet with bounded concurrency, keeping repo order', async () => {
+    let inFlight = 0, peak = 0;
+    const ids = Array.from({ length: 50 }, (_, i) => `org/r${i}`);
+    const data = await buildPortalData(sources({
+      listRepos: async () => ids.map((id) => repoRow({ repo_id: id })),
+      sampleGraph: async () => {
+        inFlight++; peak = Math.max(peak, inFlight);
+        await new Promise((r) => setTimeout(r, 1));
+        inFlight--;
+        return sample();
+      },
+    }));
+    expect(peak).toBeLessThanOrEqual(PORTAL_SAMPLE_CONCURRENCY);
+    expect(peak).toBeGreaterThan(1);
+    expect(data.repos.map((r) => r.identity.repoId)).toEqual(ids);
+  });
+
+  it('mapWithConcurrency handles empty input and limits above the item count', async () => {
+    expect(await mapWithConcurrency([], 8, async (x: number) => x)).toEqual([]);
+    expect(await mapWithConcurrency([1, 2, 3], 100, async (x) => x * 2)).toEqual([2, 4, 6]);
   });
 
   it('sets project: null, edition: "OMNI", and processingUnits: null when backend === "omni"', async () => {
