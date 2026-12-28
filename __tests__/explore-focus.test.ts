@@ -63,6 +63,17 @@ describe('spannercg_explore focused lookups', () => {
     expect(await explore(query)).toEqual(await explore(query, false));
   });
 
+  it('uses a diagnostic location only when exactly one indexed definition contains it', async () => {
+    const lookup = async (at: string) =>
+      (await handler.execute('spannercg_explore', { query: 'send', at })).content[0].text;
+    expect(await lookup('flow.ts:3')).toContain('**Location:** flow.ts:3');
+    expect(await lookup('other.ts:1')).toContain('**Location:** other.ts:1');
+    const broad = await explore('send', false);
+    for (const at of ['flow.ts:2', 'flow.ts:0', 'flow.ts', '../flow.ts:3', 'ther.ts:1']) {
+      expect(await lookup(at)).toEqual(broad);
+    }
+  });
+
   it('leaves drift handling to normal exploration', async () => {
     const file = path.join(root, 'flow.ts');
     fs.writeFileSync(file, '\n\n' + fs.readFileSync(file, 'utf8'));

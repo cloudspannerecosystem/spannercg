@@ -756,6 +756,10 @@ export const tools: ToolDefinition[] = [
           type: 'boolean',
           description: 'For one exact function or method name, show its body, call trail and test pointers. Falls back to normal exploration on ambiguity.',
         },
+        at: {
+          type: 'string',
+          description: 'For a diagnostic, give its repo-relative file:line and query the symbol name. Focus only if exactly one definition contains that line.',
+        },
         maxFiles: {
           type: 'number',
           description: 'Maximum number of files to include source code from (default: 12)',
@@ -3054,9 +3058,17 @@ export class ToolHandler {
 
   /** Narrow an explicit lookup only when one current definition fits in full.
    * Otherwise keep explore's usual ranking, drift notices and budget handling. */
-  private async focusedDefinition(cg: CodeGraph, src: SourceProvider, name: string): Promise<string | null> {
+  private async focusedDefinition(cg: CodeGraph, src: SourceProvider, name: string, at?: unknown): Promise<string | null> {
     if (!name || /\s/.test(name)) return null;
-    const matches = await cg.getNodesByName(name);
+    // A diagnostic can disambiguate an overload, but never guess a nearby
+    // definition or open a path from the caller. Only consider indexed matches.
+    const site = typeof at === 'string' && /^(.+):([1-9]\d*)$/.exec(at);
+    if (at !== undefined && !site) return null;
+    let matches = await cg.getNodesByName(name);
+    if (site) {
+      const line = Number(site[2]);
+      matches = matches.filter(n => n.filePath === site[1] && n.startLine <= line && line <= n.endLine);
+    }
     const node = matches.length === 1 ? matches[0] : undefined;
     if (!node || (node.kind !== 'function' && node.kind !== 'method') || isConfigLeafNode(node)) return null;
 
@@ -3098,8 +3110,8 @@ export class ToolHandler {
     // as-built content otherwise, with per-call memoisation.
     const src = createSourceProvider(cg);
 
-    if (args.focus === true) {
-      const focused = await this.focusedDefinition(cg, src, rawQuery.trim());
+    if (args.focus === true || args.at !== undefined) {
+      const focused = await this.focusedDefinition(cg, src, rawQuery.trim(), args.at);
       if (focused) return this.textResult(focused);
     }
 

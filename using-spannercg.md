@@ -33,6 +33,12 @@ This narrows the result only for one current, locally checked-out definition
 that fits in full. Ambiguous names, stale files, remote-only source and broader
 questions keep the usual exploration path.
 
+If several functions share a name and you have a diagnostic, pass
+`{"query":"send","at":"src/network.ts:42"}`. This requests focused output
+only if exactly one definition matches both the repository-relative path and
+the one-based line. Otherwise you get the broader context. The path only
+filters graph results.
+
 You don't call these tools yourself. The agent picks them up automatically after you configure it.
 
 ## Configure your agents
