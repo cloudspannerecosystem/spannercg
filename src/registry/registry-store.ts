@@ -118,6 +118,8 @@ export interface RegistryRepoRow {
   artifact_policy: string;
   writer_epoch: number;
   active_job_id: string | null;
+  status_summary?: string | null;
+  status_published_at?: string | null;
   updated_at: string;
 }
 
@@ -331,13 +333,43 @@ export class RegistryStore {
   /** Every repo the instance knows, newest activity first — the portal's home
    *  directory. One row per repo; the graph_database points at where its
    *  metrics live. */
-  async listRepos(): Promise<RegistryRepoRow[]> {
+  async listRepos(overview = false): Promise<RegistryRepoRow[]> {
+    // The two summary columns may be absent during rollout. Keep the existing
+    // projection on routing paths and preserve ordering on unpaged overviews.
+    if (overview) return this.q<RegistryRepoRow>('SELECT * FROM repos ORDER BY updated_at DESC');
     return this.q<RegistryRepoRow>(
       `SELECT repo_id, git_remote, default_branch, graph_database, languages,
               head_sha, extractor_version, artifact_policy, writer_epoch,
               active_job_id, updated_at
        FROM repos ORDER BY updated_at DESC`
     );
+  }
+
+  private legacyStatus = false;
+
+  /** Read exactly the requested primary-key range. The empty closed end
+   *  spans every remaining ID, including IDs with the cursor as a prefix. */
+  async listStatusPage(after: string, limit: number): Promise<RegistryRepoRow[]> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1001) throw new RangeError('Invalid status page size');
+    await this.ensureReady();
+    const columns = ['repo_id', 'git_remote', 'default_branch', 'graph_database', 'languages',
+      'head_sha', 'extractor_version', 'artifact_policy', 'writer_epoch', 'active_job_id', 'updated_at'];
+    if (!this.legacyStatus) columns.push('status_summary', 'status_published_at');
+    try {
+      const [rows] = await withOmniHealthWatch(this.profile, () => this.db.table('repos').read({
+        columns, ranges: [{ startOpen: [after], endClosed: [] }], limit,
+        json: true, gaxOptions: { timeout: READ_TIMEOUT_MS },
+      }));
+      return rows as RegistryRepoRow[];
+    } catch (err) {
+      const { code, message } = err as { code?: number; message?: string };
+      if (!this.legacyStatus && (code === 5 || code === 3) && /status_(summary|published_at)/.test(message ?? '')) {
+        this.legacyStatus = true;
+        return this.listStatusPage(after, limit);
+      }
+      this.onRpcError(err);
+      throw err;
+    }
   }
 
   /** Recent jobs for a repo, newest first — the pipeline history + the active

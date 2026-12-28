@@ -1810,8 +1810,11 @@ async function runStatusPortal(
   }
 
   const { collectPortalData } = await import('../portal/collect');
-  const collect = () =>
-    collectPortalData({ registry: registryConfig, project: registryConfig.gcpProjectId ?? null, nowMs: Date.now() });
+  // Offline HTML needs all details up front. The dashboard loads them on expansion.
+  const collect = (repoId?: string) => collectPortalData({
+    registry: registryConfig, project: registryConfig.gcpProjectId ?? null, nowMs: Date.now(),
+    overview: options.dashboard, repoId,
+  });
 
   if (options.dashboard) {
     const { startDashboard } = await import('../portal/dashboard');
@@ -1901,11 +1904,22 @@ program
   .description('Show the shared instance: every indexed repo and its stats')
   .option('-j, --json', 'Output as JSON')
   .option('--repo <name>', 'Show one repo on the shared instance in detail (lenient name match, no checkout needed)')
+  .option('--limit <n>', 'Show a page of 1–1000 repos in ID order, with page totals', Number)
+  .option('--after <repo-id>', 'Resume the overview after this ID (default page size 100)')
   .option('--html [file]', 'Write an HTML status portal for the whole instance (every repo) and print its path')
   .option('--dashboard', 'Serve a live status portal on localhost (auto-refreshes)')
   .option('--port <n>', 'Port for --dashboard (default 7317)', (v: string) => parseInt(v, 10))
-  .action(async (pathArg: string | undefined, options: { json?: boolean; repo?: string; html?: string | boolean; dashboard?: boolean; port?: number }) => {
+  .action(async (pathArg: string | undefined, options: { json?: boolean; repo?: string; limit?: number; after?: string; html?: string | boolean; dashboard?: boolean; port?: number }) => {
     const projectPath = resolveProjectPath(pathArg);
+    const paged = options.limit !== undefined || options.after !== undefined;
+    if (paged && (options.repo || options.html !== undefined || options.dashboard)) {
+      error('--limit and --after apply to the instance overview only.');
+      process.exit(1);
+    }
+    if (options.limit !== undefined && (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 1000)) {
+      error('Expected --limit between 1 and 1000.');
+      process.exit(1);
+    }
 
     // Instance-level status portal (all repos on the shared Spanner instance),
     // distinct from the text views below.
@@ -1926,6 +1940,10 @@ program
       const { resolveRegistryCoords } = await import('../db/attach-resolver');
       const { formatSpannerBackendLabel } = await import('../db/connection-profile');
       const coords = resolveRegistryCoords();
+      if (!coords && paged) {
+        error('Paged status requires a shared instance.');
+        process.exit(1);
+      }
       if (!coords && options.repo) {
         error('No shared instance is configured — `--repo` reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
         process.exit(1);
@@ -1936,7 +1954,10 @@ program
         const { renderInstanceStatus, renderRepoDetail, matchRepo, instanceStatusJson } = await import('../portal/text-status');
         let data;
         try {
-          data = await collectPortalData({ registry: coords, project: coords.gcpProjectId ?? null, nowMs: Date.now() });
+          data = await collectPortalData({
+            registry: coords, project: coords.gcpProjectId ?? null, nowMs: Date.now(),
+            overview: !options.repo, limit: options.limit, after: options.after,
+          });
         } catch (err) {
           const { authErrorHint } = await import('../db/spanner-preflight');
           const msg = authErrorHint(err) ?? (err instanceof Error ? err.message : String(err));
@@ -1968,7 +1989,7 @@ program
         let exampleRepo: string | null = null;
         const { attachRepoIdentity } = await import('../db/attach-resolver');
         const identity = attachRepoIdentity(projectPath);
-        if (identity) {
+        if (identity && !paged) {
           const here = matchRepo(data.repos, identity);
           if (here.ok) {
             // The Explore block below carries the copy-pastable commands for
@@ -1978,7 +1999,7 @@ program
           } else {
             localNote = `This directory ("${identity}") isn't on the shared instance yet — \`spannercg index\` onboards it.`;
           }
-        } else if (isInitialized(projectPath)) {
+        } else if (!paged && isInitialized(projectPath)) {
           // A checkout with no identity (no committed repoId, no git origin)
           // can't be matched to an instance row — don't claim it isn't there.
           localNote = `This directory isn't linked to the shared instance — commit a "repoId" in spannercg.json to attach it, or \`spannercg index\` to onboard it.`;

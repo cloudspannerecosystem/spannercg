@@ -90,6 +90,10 @@ export interface SpannerDatabase {
     gaxOptions?: { timeout?: number };
   }): NodeJS.ReadableStream & { destroy(error?: Error): void };
   table(name: string): {
+    read(query: {
+      columns: string[]; ranges: Array<{ startOpen: string[]; endClosed: string[] }>;
+      limit: number; json: true; gaxOptions: { timeout: number };
+    }): Promise<[unknown[]]>;
     upsert(rows: Record<string, unknown> | Array<Record<string, unknown>>): Promise<unknown>;
     insert(rows: Record<string, unknown> | Array<Record<string, unknown>>): Promise<unknown>;
     update(rows: Record<string, unknown> | Array<Record<string, unknown>>): Promise<unknown>;

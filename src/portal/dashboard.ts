@@ -8,9 +8,10 @@
 
 /**
  * Live status dashboard — a tiny localhost HTTP server that serves the portal
- * and refreshes itself. Four routes:
+ * and refreshes itself. Routes include:
  *   GET /                → the live HTML page (renderPortal, live mode)
  *   GET /api/state.json  → the raw PortalData snapshot the page polls
+ *   GET /api/detail      → one full repo card when expanded
  *   GET /api/search      → code search (?repo=<repoId>&q=<symbol>) via the
  *                          injected `search` runner; JSON CodeSearchResult
  *   GET /api/suggest     → symbol autocomplete (?repo=<repoId>&q=<prefix>)
@@ -27,14 +28,14 @@
 import * as http from 'http';
 import type { PortalData } from './types';
 import type { CallerExpansion, CodeSearchResult, FileView, SuggestItem, SymbolGraph } from './code-search';
-import { renderPortal } from './render';
+import { renderPortal, repoCard } from './render';
 
 export interface DashboardOptions {
   port: number;
   /** 127.0.0.1 by default — do not expose the operator viewer publicly. */
   host?: string;
-  /** Fresh snapshot producer (the real one calls collectPortalData). */
-  collect: () => Promise<PortalData>;
+  /** Registry overview, or one live repo when a card is expanded. */
+  collect: (repoId?: string) => Promise<PortalData>;
   /** Reuse a snapshot for this long across requests. Default 3000ms. */
   cacheMs?: number;
   /** Injectable clock for tests. */
@@ -187,7 +188,7 @@ export function startDashboard(opts: DashboardOptions): Promise<DashboardHandle>
     if (path === '/api/file') { void handleFile(req, res); return; }
     if (path === '/api/graph') { void handleGraph(req, res); return; }
     if (path === '/api/hint') { void handleHint(req, res); return; }
-    void handle(req, res, snapshot, !!opts.search);
+    void handle(req, res, snapshot, opts);
   });
 
   return new Promise<DashboardHandle>((resolve, reject) => {
@@ -210,10 +211,22 @@ async function handle(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   snapshot: () => Promise<PortalData>,
-  searchable: boolean,
+  opts: DashboardOptions,
 ): Promise<void> {
   const url = (req.url ?? '/').split('?')[0];
   try {
+    if (url === '/api/detail') {
+      const id = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('repo') ?? '';
+      const known = id && (await snapshot()).repos.some((r) => r.identity.repoId === id);
+      const row = known && (await opts.collect(id)).repos.find((r) => r.identity.repoId === id);
+      if (!row || row.overviewOnly) {
+        res.writeHead(404).end('No such repo');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(repoCard(row, true));
+      return;
+    }
     if (url === '/api/state.json') {
       const data = await snapshot();
       const body = JSON.stringify(data);
@@ -226,7 +239,7 @@ async function handle(
     }
     if (url === '/' || url === '/index.html') {
       const data = await snapshot();
-      const html = renderPortal(data, { live: true, search: searchable });
+      const html = renderPortal(data, { live: true, search: !!opts.search });
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',

@@ -29,6 +29,7 @@ export interface JobHandle {
   jobId: string;
   epoch: number;
   ttlMs: number;
+  supportsSummary?: boolean;
 }
 
 export type ClaimResult =
@@ -69,15 +70,17 @@ export class JobLedger {
     const ttlMs = this.ttlMs;
     return this.store.runTransaction<ClaimResult>(async (txn) => {
       const [repoRows] = await txn.run({
-        sql: `SELECT writer_epoch, active_job_id, head_sha, artifact_policy,
-                     CURRENT_TIMESTAMP() AS now FROM repos WHERE repo_id = @repo`,
+        sql: `SELECT r.*, CURRENT_TIMESTAMP() AS now FROM repos r WHERE r.repo_id = @repo`,
         params: { repo: repoId },
         json: true,
       });
       const repo = repoRows[0] as
-        | { writer_epoch: number; active_job_id: string | null; head_sha: string | null; artifact_policy: string; now: string }
+        | { graph_database: string; writer_epoch: number; active_job_id: string | null; head_sha: string | null; artifact_policy: string; now: string }
         | undefined;
       if (!repo) { txn.end(); throw new Error(`repo '${repoId}' is not registered (ensureRepo first)`); }
+
+      // Older registries can still publish without the optional status columns.
+      const supportsSummary = 'status_summary' in repo && 'status_published_at' in repo;
 
       // Guards before any write (§4.6 creation).
       if (repo.artifact_policy === 'required' && !artifactCarried) {
@@ -111,7 +114,7 @@ export class JobLedger {
               txn.end();
               return {
                 claimed: true, adopted: true, plannedHeal: [],
-                handle: { repoId, jobId, epoch: Number(active!.epoch), ttlMs },
+                handle: { repoId, jobId, epoch: Number(active!.epoch), ttlMs, supportsSummary },
               };
             }
             txn.end();
@@ -154,7 +157,7 @@ export class JobLedger {
         updated_at: 'spanner.commit_timestamp()',
       });
       await txn.commit();
-      return { claimed: true, adopted: false, plannedHeal, handle: { repoId, jobId, epoch, ttlMs } };
+      return { claimed: true, adopted: false, plannedHeal, handle: { repoId, jobId, epoch, ttlMs, supportsSummary } };
     });
   }
 
@@ -311,12 +314,16 @@ export class JobLedger {
    * transaction, then advance head_sha, self-configure artifact_policy on
    * the first artifact-carrying DONE, clear active_job_id, flip DONE.
    */
-  async commitPoint(handle: JobHandle, opts: { targetSha: string | null; artifactCarried: boolean }): Promise<boolean> {
+  async commitPoint(handle: JobHandle, opts: { targetSha: string | null; artifactCarried: boolean; summary?: string }): Promise<boolean> {
     return this.predicated(handle, 'PUSH_REGISTRY', async (txn, current) => {
       const repoUpdate: Record<string, unknown> = {
         repo_id: handle.repoId, active_job_id: null, updated_at: 'spanner.commit_timestamp()',
       };
       if (opts.targetSha) repoUpdate.head_sha = opts.targetSha;
+      if (handle.supportsSummary) {
+        repoUpdate.status_summary = opts.summary ?? null;
+        repoUpdate.status_published_at = opts.summary ? 'spanner.commit_timestamp()' : null;
+      }
       if (opts.artifactCarried) {
         const [rows] = await txn.run({
           sql: 'SELECT artifact_policy FROM repos WHERE repo_id = @repo',

@@ -2505,9 +2505,14 @@ export class CodeGraph {
       // Reuse the diff computed for plan persistence above — recomputing it
       // inside pushGraphToSpanner doubled the full remote inventory pull
       // (the claim + fence guarantee nothing wrote in between).
+      const { encodeStatusSummary } = await import('./registry/status-summary');
+      let summary: string | undefined;
       const result = await pushGraphToSpanner({
         raw, queries: this.queries, store: this.spannerStore, projectRoot: this.projectRoot,
         beforeSlab: guard, diff, storeSource: opts?.storeSource,
+        onStats: handle.supportsSummary ? (stats) => {
+          summary = encodeStatusSummary(raw, stats, myEpoch, targetSha, cfg.database, regCfg.repoId);
+        } : undefined,
       });
 
       // Takeover healing (§4.3 rule 3): clean any partial/stale rows for the
@@ -2557,7 +2562,7 @@ export class CodeGraph {
 
       await testSeam('before-commit', this.projectRoot);
       const tCommit = Date.now();
-      const committed = await ledger.commitPoint(handle, { targetSha, artifactCarried: carriedScip });
+      const committed = await ledger.commitPoint(handle, { targetSha, artifactCarried: carriedScip, summary });
       tlog(`[push-timing] registry commit point: ${Date.now() - tCommit}ms`);
       if (!committed) {
         // Taken over while finishing: the successor owns the repo; our data
