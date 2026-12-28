@@ -15,6 +15,7 @@
 import type CodeGraph from '../index';
 import { SpannerBackendError } from '../errors';
 import type { QueryPool } from './query-pool';
+import { traceEndpointPath } from '../graph/endpoint-path';
 import { findNearestCodeGraphRoot } from '../directory';
 // Lazy-load the heavy SpannerCG chain off the MCP startup path — see the same
 // helper in engine.ts. ToolHandler must load to answer tools/list (static
@@ -2202,17 +2203,18 @@ export class ToolHandler {
    * Flow-from-named-symbols: an agent's spannercg_explore query is a bag of
    * symbol names that usually spans the flow it's investigating (e.g.
    * "PmsProductController getList PmsProductService list PmsProductServiceImpl").
-   * Surface the longest call chain AMONG those named symbols — scoped to what the
+   * Trace two exact endpoints in query order. For a bag of more symbols,
+   * surface the longest call chain AMONG those named symbols — scoped to what the
    * agent explicitly named, so (unlike a fuzzy relevance set) there's no
    * wrong-feature wandering. Rides synthesized edges, so controller→service-
-   * interface→impl shows up. Returns '' if no chain of >=3 nodes exists.
+   * interface→impl shows up.
    *
    * Ambiguous tokens (Java `list` → dozens of nodes) are disambiguated by
    * CO-NAMING: the agent names the class too, so we keep only `list` candidates
    * whose qualifiedName contains another named token (`PmsProductServiceImpl::list`),
    * dropping unrelated `OmsOrderService::list`.
    */
-  private async buildFlowFromNamedSymbols(cg: CodeGraph, src: SourceProvider, query: string): Promise<{ text: string; pathNodeIds: Set<string>; namedNodeIds: Set<string>; uniqueNamedNodeIds: Set<string>; spineCallSites: Map<string, number> }> {
+  private async buildFlowFromNamedSymbols(cg: CodeGraph, src: SourceProvider, query: string): Promise<{ text: string; pathNodeIds: Set<string>; namedNodeIds: Set<string>; uniqueNamedNodeIds: Set<string>; spineCallSites: Map<string, number>; endpointNodes?: Node[] }> {
     // spineCallSites: for each spine node, the line where it CALLS the next hop —
     // lets the source assembler window an oversize spine method (e.g. n8n's 962-line
     // processRunExecutionData) to the call site instead of dumping the whole body.
@@ -2226,7 +2228,7 @@ export class ToolHandler {
       const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl)$/i;
       const tokens = [...new Set(
         query.split(/[\s,()[\]]+/)
-          .map((t) => t.replace(FILE_EXT, '').trim())
+          .map((t) => t.replace(/[?!]+$/, '').replace(FILE_EXT, '').trim())
           .filter((t) => t.length >= 3 && /^[A-Za-z_$][\w$]*(?:(?:::|\.)[\w$]+)*$/.test(t))
       )].slice(0, 16);
       if (tokens.length < 2) return EMPTY;
@@ -2381,8 +2383,18 @@ export class ToolHandler {
         out.push('> Full source for these symbols is below.\n');
         return { text: out.join('\n'), pathNodeIds: new Set(), namedNodeIds: new Set<string>([...named.keys(), ...dynNamed.keys()]), uniqueNamedNodeIds, spineCallSites: new Map<string, number>() };
       }
+      // A fuzzy name or overload is not evidence for a specific endpoint.
+      // Keep the original multi-symbol walk for those queries.
+      const endpoints = [...tokenFamily]
+        .map(([token, family]) => family.filter(n => this.matchesSymbol(n, token)))
+        .filter(family => family.length);
+      const [from, to] = endpoints.map(family => family.length === 1 ? family[0] : undefined);
+      const trace = endpoints.length === 2 && from && to && from.id !== to.id
+        ? await traceEndpointPath(cg, from, to)
+            .catch(() => ({ path: null, note: 'Call path search incomplete (graph read failed).' }))
+        : null;
       const MAX_HOPS = 7;
-      let best: Array<{ node: Node; edge: Edge | null }> | null = null;
+      let best: Array<{ node: Node; edge: Edge | null }> | null = trace?.path ?? null;
       // All seeds advance in LOCKSTEP: one batched
       // edge fetch + one node fetch per level for the union of every seed's
       // frontier — each seed's BFS state (parent/streak/cap) stays private, so
@@ -2396,7 +2408,7 @@ export class ToolHandler {
         deep: string | null;
         deepDepth: number;
       }
-      const states: SeedState[] = remainingSeeds.map((seed) => ({
+      const states: SeedState[] = trace ? [] : remainingSeeds.map((seed) => ({
         seed,
         parent: new Map([[seed.id, { prev: null, edge: null, node: seed }]]),
         frontier: [{ id: seed.id, depth: 0, streak: 0 }],
@@ -2465,7 +2477,8 @@ export class ToolHandler {
         }));
       }
 
-      const hasMain = !!best && best.length >= 3;
+      // A direct synthesized hop is still shown in Dynamic-dispatch links.
+      const hasMain = !!best && (best.length >= 3 || (!!trace && best[1]?.edge?.provenance !== 'heuristic'));
       const pathIds = new Set((best ?? []).map((s) => s.node.id));
       // Where each spine node calls the NEXT hop (best[i+1].edge is the edge from
       // best[i] → best[i+1]; its line is the call site inside best[i]'s body). Lets
@@ -2535,21 +2548,31 @@ export class ToolHandler {
       // wasn't named. The skip drops a hop already in the rendered main chain; a
       // 2-node chain renders nothing (hasMain false) so a direct named→named synth
       // hop still surfaces — too short for Flow, but #687-visible here.
-      const synthLines = await collectSynthLinks(
-        hasMain ? (e: Edge) => pathIds.has(e.source) && pathIds.has(e.target) : null
-      );
+      // A complete two-endpoint witness already covers both named symbols.
+      // Avoid re-hydrating an entire hub just to discard its off-path links.
+      const synthLines = trace && (hasMain || trace.note) && named.size === 2 && !dynNamed.size
+        ? [] : await collectSynthLinks(
+          hasMain ? (e: Edge) => pathIds.has(e.source) && pathIds.has(e.target) : null
+        );
 
-      if (!hasMain && synthLines.length === 0 && !boundaryText && !polyText) return EMPTY;
+      if (!hasMain && synthLines.length === 0 && !boundaryText && !polyText && !trace?.note) return EMPTY;
       const out: string[] = [];
       if (hasMain) {
         out.push('**Flow (call path among the symbols you queried)**', '');
         for (let i = 0; i < best!.length; i++) {
           const step = best![i]!;
-          if (step.edge) { const sy = this.synthEdgeNote(step.edge); out.push(`   ↓ ${sy ? sy.compact : step.edge.kind}`); }
+          if (step.edge) {
+            const sy = this.synthEdgeNote(step.edge);
+            const via = step.edge.provenance === 'scip' ? 'SCIP' : step.edge.provenance ?? 'unverified';
+            const site = step.edge.line ? ` @${best![i - 1]!.node.filePath}:${step.edge.line}` : '';
+            const evidence = trace ? ` [${via}]${site}` : '';
+            out.push(`   ↓ ${sy ? sy.compact : step.edge.kind + evidence}`);
+          }
           out.push(`${i + 1}. ${step.node.name} (${step.node.filePath}:${step.node.startLine})`);
         }
         out.push('');
       }
+      if (trace?.note) out.push('> ' + trace.note, '');
       if (synthLines.length) {
         out.push(
           '**Dynamic-dispatch links among your symbols**',
@@ -2561,13 +2584,13 @@ export class ToolHandler {
       }
       if (boundaryText) out.push(boundaryText);
       if (polyText) out.push(polyText);
-      out.push('> Full source for these symbols is below — the call flow among them, followed by their bodies.', '');
+      if (!trace) out.push('> Full source for these symbols is below — the call flow among them, followed by their bodies.', '');
       // namedNodeIds = every callable the agent explicitly named (a superset of
       // the spine). A file holding one is something the agent asked to SEE, so it
       // must keep full source even if it's an off-spine polymorphic sibling — the
       // agent named `getResponseWithInterceptorChain` / `SQLCompiler.execute_sql`
       // as the mechanism, not as an interchangeable leaf. See the skeleton gate.
-      return { text: out.join('\n'), pathNodeIds: pathIds, namedNodeIds: new Set<string>([...named.keys(), ...dynNamed.keys()]), uniqueNamedNodeIds, spineCallSites };
+      return { text: out.join('\n'), endpointNodes: trace?.path?.map(step => step.node), pathNodeIds: pathIds, namedNodeIds: new Set<string>([...named.keys(), ...dynNamed.keys()]), uniqueNamedNodeIds, spineCallSites };
     } catch (err) {
       if (process.env.SPANNERCG_DEBUG_FLOW) console.error('FLOW THREW:', err);
       return EMPTY;
@@ -3291,9 +3314,17 @@ export class ToolHandler {
       }
     }
 
+    // A graph-only intermediate can be outside the text retrieval window.
+    // Keep its source eligible without turning it into a new blast-radius root.
+    const flow = await flowPromise;
+    const entryNodeIds = new Set([...subgraph.roots, ...namedSeedIds]);
+    for (const node of flow.endpointNodes ?? []) {
+      if (!subgraph.nodes.has(node.id)) subgraph.nodes.set(node.id, node);
+      entryNodeIds.add(node.id);
+    }
+
     // Step 2: Group nodes by file, score by relevance
     const fileGroups = new Map<string, { nodes: Node[]; score: number }>();
-    const entryNodeIds = new Set([...subgraph.roots, ...namedSeedIds]);
 
     // Build a set of nodes directly connected to entry points (depth 1)
     const connectedToEntry = new Set<string>();
@@ -3662,12 +3693,6 @@ export class ToolHandler {
     }
 
     // Step 4: Read contiguous file sections
-    // Compute the flow spine once — used both to prepend the Flow section (below)
-    // and to gate adaptive source sizing: files on the spine get full source,
-    // off-spine peers skeletonize.
-    // Launched before findRelevantContext (see stage overlap above) — by here
-    // its round trips have already hidden inside the search/traversal wall.
-    const flow = await flowPromise;
 
     // Polymorphic-sibling detector for adaptive sizing. A class that implements/
     // extends a supertype shared by >= MIN_SIBLINGS classes is one of many
