@@ -2370,10 +2370,16 @@ export class CodeGraph {
     if (!regCfg) {
       // No registry target (env pin with no repo identity): the original
       // single-writer push. Publish only after the source bodies and metadata.
-      const publication = await this.spannerStore.beginPublication();
+      // Compare with the pinned hydration snapshot before opening this publication.
+      const { computePushDiff } = await import('./db/spanner-push');
+      const previous = await this.spannerStore.getMetadata('publication_id');
+      const diff = await computePushDiff(raw, this.queries, this.spannerStore);
+      const publication = await this.spannerStore.beginPublication({
+        key: 'publication_id', expect: current => current === previous,
+      });
       const result = await pushGraphToSpanner({
         raw, queries: this.queries, store: this.spannerStore, projectRoot: this.projectRoot,
-        storeSource: opts?.storeSource,
+        storeSource: opts?.storeSource, diff,
       });
       if (!await this.spannerStore.finishPublication(publication)) throw new Error('Graph publication superseded');
       return result;

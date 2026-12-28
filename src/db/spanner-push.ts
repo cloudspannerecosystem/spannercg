@@ -41,6 +41,7 @@ import { SpannerStore } from './spanner-store';
 import { shouldStoreSource, type SpannerBackendConfig } from './spanner-config';
 import { tlog } from '../ui/timing-log';
 import { validatePathWithinRoot } from '../utils';
+import { cleanCheckout } from './git-snapshot';
 
 /** Rows the push reads straight off the local SQLite handle. */
 interface RawSqlite {
@@ -129,7 +130,7 @@ export function gitHead(projectRoot: string): string | null {
  */
 let cachedExtractorVersion: string | null = null;
 /** package.json version — the extractor-logic component of the push fingerprint. */
-function extractorVersion(): string {
+export function extractorVersion(): string {
   if (cachedExtractorVersion !== null) return cachedExtractorVersion;
   try {
     cachedExtractorVersion =
@@ -258,7 +259,7 @@ export async function pushGraphToSpanner(opts: {
   const changedSet = new Set(allChanged);
 
   if (allChanged.length === 0 && removed.length === 0) {
-    if (isSingleton) await stampMetadata(store, queries, projectRoot, [], { storeSource });
+    if (isSingleton) await stampMetadata(store, queries, projectRoot, [], { storeSource, files: diff.localByPath.values() });
     return { filesPushed: 0, filesDeleted: removed.length, edgesRestored: 0, unchanged, splitPointsAdded: 0 };
   }
 
@@ -371,7 +372,7 @@ export async function pushGraphToSpanner(opts: {
   //    shards land, and the stamp values are identical across workers.
   if (isSingleton) {
     try { queries.setMetadata('push_dirty_files', '[]'); } catch { /* advisory */ }
-    await stampMetadata(store, queries, projectRoot, [...allChanged, ...removed], { storeSource });
+    await stampMetadata(store, queries, projectRoot, [...allChanged, ...removed], { storeSource, files: diff.localByPath.values() });
   }
 
   // filesDeleted reports files REMOVED FROM DISK — a user fact. Changed
@@ -441,6 +442,14 @@ export function localSlabContext(
   return { localFiles, localByPath, scipHashByPath, version: extractorVersion() };
 }
 
+// One-shot handoff between a disposable SQLite workbench and its writer.
+// Reuse is safe only for the same published snapshot, checked under the claim.
+const snapshots = new WeakMap<QueryBuilder, { id: string | null; files: FileRecord[] }>();
+
+export function rememberHydratedInventory(queries: QueryBuilder, id: string | null, files: FileRecord[]): void {
+  snapshots.set(queries, { id, files });
+}
+
 export async function computePushDiff(
   raw: RawSqlite,
   queries: QueryBuilder,
@@ -450,13 +459,22 @@ export async function computePushDiff(
   const localFingerprint = (f: FileRecord): string =>
     computeFingerprint(f.contentHash, version, scipHashByPath.get(f.path));
 
-  const remote = await store.getAllFiles();
+  const publication = await store.getMetadata('publication_id');
+  const snapshot = snapshots.get(queries);
+  snapshots.delete(queries);
+  // Receipts can precede incoming-edge restoration. On interrupted writes
+  // replay complete bundles even when the source fingerprints still match.
+  const repair = publication?.startsWith('writing:');
+  if ((snapshot && snapshot.id !== publication) || (repair && queries.partialGraph)) {
+    throw new Error('Graph changed during stateless sync. Retry against the new publication.');
+  }
+  const remote = snapshot?.id ? snapshot.files : await store.getAllFiles();
   const remoteByPath = new Map(remote.map((f) => [f.path, f]));
   const removed = remote.filter((f) => !localByPath.has(f.path)).map((f) => f.path);
   const changed = localFiles
     .filter((f) => {
       const r = remoteByPath.get(f.path);
-      return !r || computeFingerprint(r.contentHash, r.extractorVersion, r.scipDocHash) !== localFingerprint(f);
+      return repair || !r || computeFingerprint(r.contentHash, r.extractorVersion, r.scipDocHash) !== localFingerprint(f);
     })
     .map((f) => f.path);
   let dirtyExtra: string[] = [];
@@ -646,11 +664,12 @@ export async function stampMetadata(
   queries: QueryBuilder,
   projectRoot: string,
   changedFiles?: string[],
-  opts?: { storeSource?: boolean }
+  opts?: { storeSource?: boolean; files?: Iterable<FileRecord> }
 ): Promise<void> {
   // Mirror the local lifecycle metadata (index_state, versions, …) so
   // attached clones see the same status surface, then add push provenance.
   for (const [key, value] of Object.entries(queries.getAllMetadata())) {
+    if (key.startsWith('agg_')) continue;
     await store.setMetadata(key, value);
   }
   await store.setMetadata('schema_version', String(SPANNER_GRAPH_SCHEMA_VERSION));
@@ -658,6 +677,8 @@ export async function stampMetadata(
   await store.setMetadata('store_source', shouldStoreSource(projectRoot, opts?.storeSource) ? '1' : '0');
   const head = gitHead(projectRoot);
   if (head) await store.setMetadata('indexed_commit_sha', head);
+  const clean = head && opts?.files && cleanCheckout(projectRoot, opts.files);
+  await store.setMetadata('clean_git_base', clean && clean === head ? clean : '');
   // Per-graph aggregate constants, precomputed from the LOCAL graph (the
   // reference implementation) so attached readers never run the expensive
   // server-side aggregates: the dominant-file self-join alone measured 41s
@@ -674,6 +695,30 @@ export async function stampMetadata(
   // seeded once when the table is empty, sample-verified every push, and
   // rebuilt loudly on any mismatch. Callers with no diff (unknown change
   // set) trigger a full rebuild — correct, just slow once.
+  if (queries.partialGraph) {
+    // Stateless scratch contains just changed files and their dependencies.
+    // Preserve complete metadata on a no-op. Otherwise invalidate the two
+    // aggregates so readAggregate falls back to the pinned graph. JSON null
+    // would be a *valid* answer for dominant file, so use an empty string.
+    if (changedFiles?.length === 0) return;
+    let order = '[]';
+    if (changedFiles) {
+      const raw = await store.getMetadata('agg_file_order');
+      let prior: unknown;
+      try { prior = raw && JSON.parse(raw); } catch { /* use walk order */ }
+      if (Array.isArray(prior) && prior.length && prior.every(p => typeof p === 'string')) {
+        // Keep the previous scan order for unaffected files. Only the local
+        // rowids of the freshly inserted files are meaningful in scratch.
+        const touched = new Set(changedFiles);
+        order = JSON.stringify([
+          ...prior.filter(p => !touched.has(p)),
+          ...queries.getFileOrderByRowid().filter(p => touched.has(p)),
+        ]);
+      }
+    }
+    await store.stampMetadataAtomic({ agg_graph_stats: '', agg_dominant_file: '', agg_file_order: order });
+    return;
+  }
   try {
     const tDom = Date.now();
     // Bulk pushes (fresh database: changed ≈ every file) take

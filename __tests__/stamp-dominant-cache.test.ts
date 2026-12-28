@@ -27,7 +27,7 @@ import * as os from 'os';
 import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { stampMetadata } from '../src/db/spanner-push';
-import type { SpannerStore } from '../src/db/spanner-store';
+import { SpannerStore } from '../src/db/spanner-store';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
@@ -52,6 +52,61 @@ function graphFixture() {
 
 const tableDump = (raw: Raw): string =>
   JSON.stringify(raw.prepare('SELECT file_path, infile_count FROM file_edge_stats ORDER BY file_path').all());
+
+describe('stateless aggregate metadata', () => {
+  function fixture() {
+    const { q, addNode } = graphFixture();
+    q.partialGraph = true;
+    const metadata: Record<string, string> = {
+      agg_graph_stats: '{"nodeCount":500}',
+      agg_dominant_file: '{"filePath":"old.ts","edgeCount":30}',
+      agg_file_order: '["old.ts","z.ts","deleted.ts","a.ts"]',
+    };
+    // Use the real aggregate readers with their normal fallback SQL.
+    const store: SpannerStore = Object.assign(Object.create(SpannerStore.prototype), {
+      getMetadata: async (k: string) => metadata[k] ?? null,
+      setMetadata: async (k: string, v: string) => { metadata[k] = v; },
+      stampMetadataAtomic: async (entries: Record<string, string>) => { Object.assign(metadata, entries); return true; },
+      q: async (sql: string) => {
+        if (sql.includes('AS node_count')) return [{ node_count: 501, edge_count: 600, file_count: 4 }];
+        if (sql.includes('JOIN nodes')) return [{ file_path: 'z.ts', edge_count: 27 }];
+        return [];
+      },
+    });
+    return { q, addNode, store, metadata };
+  }
+
+  it('retains a complete publication on a no-op with zero hydrated nodes', async () => {
+    const { q, store, metadata } = fixture();
+    q.setMetadata('agg_graph_stats', '{"nodeCount":0}');
+    const previous = { ...metadata };
+    await stampMetadata(store, q, '/nope', []);
+    expect(metadata).toMatchObject(previous);
+    expect((await store.getStats()).nodeCount).toBe(500);
+    expect((await store.getDominantFile())?.filePath).toBe('old.ts');
+  });
+
+  it('invalidates counts and merges changed files without reordering untouched dependencies', async () => {
+    const { q, addNode, store, metadata } = fixture();
+    addNode('a.ts'); // pulled dependency, first in scratch but last among untouched files
+    addNode('old.ts');
+    addNode('new.ts');
+    await stampMetadata(store, q, '/nope', ['deleted.ts', 'old.ts', 'new.ts']);
+    expect((await store.getStats()).nodeCount).toBe(501);
+    expect((await store.getDominantFile())?.filePath).toBe('z.ts');
+    expect(JSON.parse(metadata.agg_file_order!)).toEqual(['z.ts', 'a.ts', 'old.ts', 'new.ts']);
+  });
+
+  it('uses the walk fallback if no prior order is available and surfaces a failed invalidation', async () => {
+    const { q, addNode, store, metadata } = fixture();
+    metadata.agg_file_order = 'corrupt';
+    addNode('new.ts');
+    await stampMetadata(store, q, '/nope', ['new.ts']);
+    expect(metadata.agg_file_order).toBe('[]');
+    store.stampMetadataAtomic = async () => { throw new Error('write failed'); };
+    await expect(stampMetadata(store, q, '/nope', ['a.ts'])).rejects.toThrow('write failed');
+  });
+});
 
 describe('file_edge_stats incremental maintenance', () => {
   it('oracle: incremental recompute over touched files equals a from-scratch rebuild', () => {
