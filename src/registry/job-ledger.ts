@@ -178,12 +178,14 @@ export class JobLedger {
     expectState: string | string[],
     mutate: (txn: import('../db/spanner-store').SpannerRwTransaction, currentState: string) => Promise<void>
   ): Promise<boolean> {
+    // Bind both repository keys here and in persistPlannedFiles. Relying on
+    // the join alone made fence checks slower on large emulator catalogs.
     const expected = Array.isArray(expectState) ? expectState : [expectState];
     return this.store.runTransaction<boolean>(async (txn) => {
       const [rows] = await txn.run({
         sql: `SELECT j.state AS state, j.epoch AS epoch, r.writer_epoch AS writer_epoch
               FROM index_jobs j JOIN repos r ON r.repo_id = j.repo_id
-              WHERE j.repo_id = @repo AND j.job_id = @job`,
+              WHERE j.repo_id = @repo AND j.job_id = @job AND r.repo_id = @repo`,
         params: { repo: handle.repoId, job: handle.jobId },
         json: true,
       });
@@ -260,7 +262,8 @@ export class JobLedger {
       const ok = await this.store.runTransaction<boolean>(async (txn) => {
         const [rows] = await txn.run({
           sql: `SELECT j.epoch AS epoch, r.writer_epoch AS writer_epoch FROM index_jobs j
-                JOIN repos r ON r.repo_id = j.repo_id WHERE j.repo_id = @repo AND j.job_id = @job`,
+                JOIN repos r ON r.repo_id = j.repo_id
+                WHERE j.repo_id = @repo AND j.job_id = @job AND r.repo_id = @repo`,
           params: { repo: handle.repoId, job: handle.jobId },
           json: true,
         });
