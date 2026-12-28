@@ -86,7 +86,12 @@ export const testCases: EvalTestCase[] = [
   },
   {
     id: 'explore-transport-search',
-    query: 'How does TransportService connect to SearchTransportService?',
+    query: 'How does SearchTransportService depend on TransportService?',
+    expectedPath: {
+      from: 'org.elasticsearch.action.search::SearchTransportService',
+      to: 'org.elasticsearch.transport::TransportService',
+      kinds: ['contains', 'references', 'type_of', 'calls', 'instantiates'],
+    },
     api: 'findRelevantContext',
     expectedSymbols: ['TransportService', 'SearchTransportService'],
     options: { searchLimit: 8, traversalDepth: 3, maxNodes: 80, minScore: 0.2 },
