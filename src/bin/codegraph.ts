@@ -1702,7 +1702,9 @@ program
             }
             throw err;
           }
-          if (h.inventory === 0) {
+          if (h.rebuildReason) {
+            warn(`${h.rebuildReason}. Rebuilding the disposable index before publishing.`);
+          } else if (h.inventory === 0) {
             // Task #36 (2): an empty remote degrades to a full index by
             // construction — say so, because it can also mean a mis-pointed
             // database name.
