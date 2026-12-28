@@ -752,6 +752,10 @@ export const tools: ToolDefinition[] = [
           type: 'string',
           description: 'Symbol names, file names, or short code terms to explore (e.g., "AuthService loginUser session-manager", "GraphTraverser BFS impact traversal.ts"). For a flow question, name the symbols spanning the flow (e.g. "mutateElement renderScene"). A natural-language question works too — no prior spannercg_search needed.',
         },
+        focus: {
+          type: 'boolean',
+          description: 'For one exact function or method name, show its body, call trail and test pointers. Falls back to normal exploration on ambiguity.',
+        },
         maxFiles: {
           type: 'number',
           description: 'Maximum number of files to include source code from (default: 12)',
@@ -3048,6 +3052,27 @@ export class ToolHandler {
     return out;
   }
 
+  /** Narrow an explicit lookup only when one current definition fits in full.
+   * Otherwise keep explore's usual ranking, drift notices and budget handling. */
+  private async focusedDefinition(cg: CodeGraph, src: SourceProvider, name: string): Promise<string | null> {
+    if (!name || /\s/.test(name)) return null;
+    const matches = await cg.getNodesByName(name);
+    const node = matches.length === 1 ? matches[0] : undefined;
+    if (!node || (node.kind !== 'function' && node.kind !== 'method') || isConfigLeafNode(node)) return null;
+
+    const source = await src.resolve(node.filePath);
+    if (source.freshness !== 'fresh' || !source.rangesTrustworthy || source.text === null) return null;
+    const body = await this.nodeBodyFromSource(src, node);
+    if (!body || body.length > MAX_OUTPUT_LENGTH) return null;
+
+    const trail = await this.formatTrail(cg, node, '**Trail**');
+    const impact = await this.buildBlastRadiusSection(cg, {
+      roots: [node.id], nodes: new Map([[node.id, node]]), edges: [],
+    });
+    const text = [this.formatNodeDetails(node, body), trail, impact].filter(Boolean).join('\n\n');
+    return text.length <= MAX_OUTPUT_LENGTH ? text : null;
+  }
+
   /**
    * Handle spannercg_explore — deep exploration in a single call
    *
@@ -3072,6 +3097,11 @@ export class ToolHandler {
     // it, so bodies come from local disk when checked out and from stored
     // as-built content otherwise, with per-call memoisation.
     const src = createSourceProvider(cg);
+
+    if (args.focus === true) {
+      const focused = await this.focusedDefinition(cg, src, query.trim());
+      if (focused) return this.textResult(focused);
+    }
 
     // Stage overlap (remote serving): the flow builder takes ONLY the query —
     // it does not read the subgraph — and stats feed only the output budget.
@@ -4912,7 +4942,9 @@ export class ToolHandler {
    * dynamic dispatch the static graph couldn't resolve — that absence is itself
    * a signal (read that one hop) rather than a dead end.
    */
-  private async formatTrail(cg: CodeGraph, node: Node): Promise<string> {
+  private async formatTrail(
+    cg: CodeGraph, node: Node, heading = '**Trail — spannercg_node any of these to follow it (no Read needed)**'
+  ): Promise<string> {
     const TRAIL_CAP = 12;
     const fmt = (e: { node: Node; edge: Edge }) => {
       const base = `${e.node.name} (${e.node.filePath}:${e.node.startLine})`;
@@ -4932,7 +4964,7 @@ export class ToolHandler {
     const callees = collect(await cg.getCallees(node.id));
     const callers = collect(await cg.getCallers(node.id));
     if (callees.length === 0 && callers.length === 0) return '';
-    const lines: string[] = ['', '**Trail — spannercg_node any of these to follow it (no Read needed)**'];
+    const lines: string[] = ['', heading];
     if (callees.length > 0) {
       lines.push(`**Calls →** ${callees.slice(0, TRAIL_CAP).map(fmt).join(', ')}${callees.length > TRAIL_CAP ? `, +${callees.length - TRAIL_CAP} more` : ''}`);
     }
