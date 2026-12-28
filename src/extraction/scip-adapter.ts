@@ -354,7 +354,9 @@ export function validateScipInputs(scipPath: string | string[]): string[] {
  * ignored (task #25).
  */
 export function hashScipInputs(scipPath: string | string[]): string {
-  const h = createHash('sha256');
+  // Rebuild legacy file-level aggregates once, even if the artifact bytes
+  // haven't changed. Leave the per-document source digests untouched.
+  const h = createHash('sha256').update('scip-ext-refs-by-caller-v1\0');
   for (const f of collectScipFiles(scipPath)) {
     h.update(f).update('\0').update(fs.readFileSync(f)).update('\0');
   }
@@ -848,7 +850,8 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
   // Overlay persistence (registry phase 1, task #24): collect what this
   // function already knows and previously DISCARDED — references whose
   // target is outside this corpus (stats.unmatchedTargets was their only
-  // trace). Aggregated per (file, symbol, kind); "external" means the corpus
+  // trace). Aggregate repeated occurrences only within one caller and one
+  // full (versioned) symbol and edge kind. "External" means the corpus
   // has NO Definition occurrence for the symbol (an internal-but-unbound
   // symbol is an extraction gap, not an external dependency).
   const extRefAgg = new Map<string, { filePath: string; symbolFull: string; nodeId: string; edgeKind: string; firstLine: number | null; occCount: number }>();
@@ -856,7 +859,7 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
   // bindScipDoc (ctx.defsHas) so both scheduling modes share it; events
   // arriving here are pre-gated.
   const addExtRef = (filePath: string, symbolFull: string, nodeId: string, edgeKind: string, line: number | null) => {
-    const key = `${filePath}\n${symbolFull}\n${edgeKind}`;
+    const key = `${filePath}\0${symbolFull}\0${edgeKind}\0${nodeId}`;
     const cur = extRefAgg.get(key);
     if (cur) {
       cur.occCount++;
@@ -994,7 +997,11 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
   }
   // Canonical order inside each file: run-to-run byte stability, as for edges.
   for (const list of defsByFile.values()) list.sort((a, b) => (a.symbolFull < b.symbolFull ? -1 : 1));
-  for (const list of extByFile.values()) list.sort((a, b) => (a.symbolFull < b.symbolFull ? -1 : a.symbolFull > b.symbolFull ? 1 : a.edgeKind < b.edgeKind ? -1 : 1));
+  for (const list of extByFile.values()) list.sort((a, b) =>
+    a.symbolFull < b.symbolFull ? -1 : a.symbolFull > b.symbolFull ? 1 :
+    a.edgeKind < b.edgeKind ? -1 : a.edgeKind > b.edgeKind ? 1 :
+    a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0
+  );
   const tPersist = Date.now();
   const persistTargets = [...new Set(coveredFiles)];
   const persistStep = Math.max(1, Math.floor(persistTargets.length / 10));

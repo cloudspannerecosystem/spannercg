@@ -2241,7 +2241,7 @@ export class QueryBuilder {
 
   getScipExtRefsByFile(filePath: string): Array<{ symbolFull: string; nodeId: string; edgeKind: string; firstLine: number | null; occCount: number }> {
     try {
-      return (this.db.prepare('SELECT symbol_full, node_id, edge_kind, first_line, occ_count FROM scip_ext_refs WHERE file_path = ? ORDER BY symbol_full, edge_kind').all(filePath) as Array<Record<string, unknown>>)
+      return (this.db.prepare('SELECT symbol_full, node_id, edge_kind, first_line, occ_count FROM scip_ext_refs WHERE file_path = ? ORDER BY symbol_full, edge_kind, node_id').all(filePath) as Array<Record<string, unknown>>)
         .map((r) => ({
           symbolFull: r.symbol_full as string,
           nodeId: r.node_id as string,
