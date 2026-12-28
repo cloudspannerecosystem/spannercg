@@ -40,6 +40,7 @@ import {
 } from './connection-profile';
 import { envSpannerBackendConfig, envRegistryBackendConfig, defaultSpannerDatabaseId, type SpannerBackendConfig, type RegistryBackendConfig } from './spanner-config';
 import type { RegistryConfig, RegistryRepoRow } from '../registry/registry-store';
+import { graphPlacement } from './shared-graph';
 
 /** Literal (not the project-config export) so this module stays import-light —
  *  `directory.ts` calls the sync gate from the root walk, and project-config
@@ -235,6 +236,13 @@ async function lookupRepo(coords: RegistryConfig, id: string, deps: ResolverDeps
   }
 }
 
+/** Validate shared bindings at resolution time. Preserve the placement marker
+ * until the store chooses its physical schema. */
+export function scopeGraphConfig(cfg: SpannerBackendConfig, repoId: string | null): SpannerBackendConfig {
+  const placement = graphPlacement(cfg.database, repoId ?? undefined);
+  return placement.repoId ? { ...cfg, repoId: placement.repoId } : cfg;
+}
+
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const t = setTimeout(() => reject(new Error(`registry lookup timed out after ${ms}ms`)), ms);
@@ -272,7 +280,10 @@ export async function resolveAttachBackend(
   const env = deps.env ?? process.env;
 
   const block = envSpannerBackendConfig(env);
-  if (block) return { ok: true, source: 'env', cfg: block };
+  if (block) {
+    const id = block.database.startsWith('shared:') ? env.SPANNERCG_REGISTRY_REPO_ID?.trim() ?? readCommittedRepoId(projectRoot) : null;
+    return { ok: true, source: 'env', cfg: scopeGraphConfig(block, id) };
+  }
 
   const repoId = attachRepoIdentity(projectRoot);
   if (!repoId) {
@@ -329,10 +340,10 @@ async function resolveRegistered(repoId: string, coords: RegistryConfig, deps: R
 
   return {
     ok: true, source: 'registry', repoId: hit.repo_id,
-    cfg: {
+    cfg: scopeGraphConfig({
       ...fromConnectionProfile(toConnectionProfile(coords)),
       database: hit.graph_database,
-    },
+    }, hit.repo_id),
   };
 }
 
@@ -359,7 +370,7 @@ export interface WriterTarget {
 export function resolveWriterTargetSync(projectRoot: string, env: NodeJS.ProcessEnv = process.env): WriterTarget | null {
   const repoId = env.SPANNERCG_REGISTRY_REPO_ID?.trim() ?? readCommittedRepoId(projectRoot);
   const pin = envSpannerBackendConfig(env);
-  if (pin) return { cfg: pin, repoId, source: 'env' };
+  if (pin) return { cfg: scopeGraphConfig(pin, repoId), repoId, source: 'env' };
   const coords = resolveRegistryCoords(env);
   if (!coords || !repoId) return null;
   return {
@@ -389,7 +400,7 @@ export async function resolveWriterTarget(
   if (coords) {
     try {
       const hit = await withTimeout(lookupRepo(coords, sync.repoId!, deps, false), REGISTRY_LOOKUP_TIMEOUT_MS);
-      if (hit) return { ...sync, cfg: { ...sync.cfg, database: hit.graph_database } };
+      if (hit) return { ...sync, cfg: scopeGraphConfig({ ...sync.cfg, database: hit.graph_database }, hit.repo_id) };
     } catch (err) {
       if ((err as { code?: number }).code !== 5) throw err; // NOT_FOUND on first onboarding
     }

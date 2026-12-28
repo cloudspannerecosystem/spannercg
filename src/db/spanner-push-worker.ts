@@ -48,6 +48,7 @@ function main(): void {
   const store = SpannerStore.open({
     ...fromConnectionProfile(profile),
     database,
+    repoId: process.env.SPANNERCG_PUSHW_REPO_ID || undefined,
   });
 
   let busy = Promise.resolve();

@@ -27,6 +27,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import * as os from 'os';
 import * as path from 'path';
 import type { CodeGraph } from '../index';
+import { scopeGraphConfig } from '../db/attach-resolver';
 import type { RegistryBackendConfig, SpannerBackendConfig } from '../db/spanner-config';
 import type { RegistryRepoRow, RegistryStore } from '../registry/registry-store';
 import {
@@ -319,10 +320,10 @@ export class RepoRouter {
   }
 
   private async openGraph(repo: RepoInfo): Promise<CodeGraph> {
-    const cfg: SpannerBackendConfig = {
+    const cfg = scopeGraphConfig({
       ...fromConnectionProfile(toConnectionProfile(this.reg)),
       database: repo.graphDatabase,
-    };
+    }, repo.repoId);
     const displayRoot = path.join(
       os.tmpdir(),
       'spannercg-remote',

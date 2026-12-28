@@ -26,7 +26,8 @@
  */
 
 import * as http from 'http';
-import type { PortalData } from './types';
+import type { PortalData, RepoSummary } from './types';
+import type { RepoInfo } from '../mcp/repo-router';
 import type { CallerExpansion, CodeSearchResult, FileView, SuggestItem, SymbolGraph } from './code-search';
 import { renderPortal, repoCard } from './render';
 
@@ -44,21 +45,21 @@ export interface DashboardOptions {
    * Code-search runner behind GET /api/search (the search bar): symbol in,
    * snippet blocks out. The real one (wired by the CLI) queries the repo's
    * graph database directly. Absent → 501 and the page hides the search bar.
-   * `graphDatabase` is the repo's database id from the registry row.
+   * Both graphDatabase and repoId come from the validated registry row.
    */
-  search?: (graphDatabase: string, symbol: string, offset: number) => Promise<CodeSearchResult>;
+  search?: (graphDatabase: string, symbol: string, offset: number, repo: RepoInfo) => Promise<CodeSearchResult>;
   /** Symbol autocomplete behind GET /api/suggest — same wiring as `search`. */
-  suggest?: (graphDatabase: string, prefix: string) => Promise<SuggestItem[]>;
+  suggest?: (graphDatabase: string, prefix: string, repo: RepoInfo) => Promise<SuggestItem[]>;
   /** Full-file body behind GET /api/file (the click-to-open viewer). */
-  fileView?: (graphDatabase: string, path: string, symbol: string) => Promise<FileView>;
+  fileView?: (graphDatabase: string, path: string, symbol: string, repo: RepoInfo) => Promise<FileView>;
   /**
    * Graph tab behind GET /api/graph: `q=<symbol>` builds the initial
    * reference/call-chain graph; `id=<nodeId>` expands one more caller level
    * using the exact primary key a prior response handed the client.
    */
-  graph?: (graphDatabase: string, req: { symbol?: string; nodeId?: string }) => Promise<SymbolGraph | CallerExpansion | { error: string }>;
+  graph?: (graphDatabase: string, req: { symbol?: string; nodeId?: string }, repo: RepoInfo) => Promise<SymbolGraph | CallerExpansion | { error: string }>;
   /** Repo-aware placeholder example behind GET /api/hint (a popular symbol). */
-  hint?: (graphDatabase: string) => Promise<{ symbol: string | null }>;
+  hint?: (graphDatabase: string, repo: RepoInfo) => Promise<{ symbol: string | null }>;
 }
 
 export interface DashboardHandle {
@@ -67,6 +68,12 @@ export interface DashboardHandle {
   port: number;
   url: string;
   close: () => Promise<void>;
+}
+
+// Use the generation already read by the snapshot, without a second catalog lookup.
+function searchRepo(row: RepoSummary): RepoInfo {
+  const { repoId, graphDatabase, updatedAt, languages } = row.identity;
+  return { repoId, graphDatabase, updatedAt: updatedAt ?? '', languages, headSha: row.freshness.headShaFull };
 }
 
 /** Start the dashboard. Resolves once it is listening. */
@@ -99,14 +106,14 @@ export function startDashboard(opts: DashboardOptions): Promise<DashboardHandle>
 
   /** Common validation: repo must be on the instance; q sane. Returns the
    *  repo's graph database id, or null after answering the request itself. */
-  async function checkRepoAndQuery(req: http.IncomingMessage, res: http.ServerResponse, maxLen: number): Promise<{ db: string; q: string } | null> {
+  async function checkRepoAndQuery(req: http.IncomingMessage, res: http.ServerResponse, maxLen: number): Promise<{ repo: RepoInfo; q: string } | null> {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const repo = (url.searchParams.get('repo') ?? '').trim();
     const q = (url.searchParams.get('q') ?? '').trim();
     if (!q || q.length > maxLen) { jsonAnswer(res, 400, { error: `Give a query of 1–${maxLen} characters.` }); return null; }
     const row = (await snapshot()).repos.find((r) => r.identity.repoId === repo);
     if (!row) { jsonAnswer(res, 400, { error: `Unknown repo: ${repo || '(none given)'}` }); return null; }
-    return { db: row.identity.graphDatabase, q };
+    return { repo: searchRepo(row), q };
   }
 
   async function handleSearch(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -118,7 +125,7 @@ export function startDashboard(opts: DashboardOptions): Promise<DashboardHandle>
     if (searching >= 6) { jsonAnswer(res, 429, { error: 'Too many searches at once — try again in a moment.' }); return; }
     searching++;
     try {
-      jsonAnswer(res, 200, await opts.search(target.db, target.q, offset));
+      jsonAnswer(res, 200, await opts.search(target.repo.graphDatabase, target.q, offset, target.repo));
     } catch (err) {
       jsonAnswer(res, 200, { error: `Search failed: ${err instanceof Error ? err.message : String(err)}` });
     } finally {
@@ -136,7 +143,7 @@ export function startDashboard(opts: DashboardOptions): Promise<DashboardHandle>
     const row = (await snapshot()).repos.find((r) => r.identity.repoId === repo);
     if (!row) { jsonAnswer(res, 400, { error: `Unknown repo: ${repo || '(none given)'}` }); return; }
     try {
-      jsonAnswer(res, 200, await opts.fileView(row.identity.graphDatabase, path, symbol));
+      jsonAnswer(res, 200, await opts.fileView(row.identity.graphDatabase, path, symbol, searchRepo(row)));
     } catch (err) {
       jsonAnswer(res, 200, { error: `Could not load the file: ${err instanceof Error ? err.message : String(err)}` });
     }
@@ -147,7 +154,7 @@ export function startDashboard(opts: DashboardOptions): Promise<DashboardHandle>
     const target = await checkRepoAndQuery(req, res, 100);
     if (!target) return;
     try {
-      jsonAnswer(res, 200, { items: await opts.suggest(target.db, target.q) });
+      jsonAnswer(res, 200, { items: await opts.suggest(target.repo.graphDatabase, target.q, target.repo) });
     } catch {
       jsonAnswer(res, 200, { items: [] }); // typeahead: silence beats an error
     }
@@ -163,7 +170,7 @@ export function startDashboard(opts: DashboardOptions): Promise<DashboardHandle>
     const row = (await snapshot()).repos.find((r) => r.identity.repoId === repo);
     if (!row) { jsonAnswer(res, 400, { error: `Unknown repo: ${repo || '(none given)'}` }); return; }
     try {
-      jsonAnswer(res, 200, await opts.graph(row.identity.graphDatabase, id ? { nodeId: id } : { symbol: q }));
+      jsonAnswer(res, 200, await opts.graph(row.identity.graphDatabase, id ? { nodeId: id } : { symbol: q }, searchRepo(row)));
     } catch (err) {
       jsonAnswer(res, 200, { error: `Graph failed: ${err instanceof Error ? err.message : String(err)}` });
     }
@@ -175,7 +182,7 @@ export function startDashboard(opts: DashboardOptions): Promise<DashboardHandle>
     const row = (await snapshot()).repos.find((r) => r.identity.repoId === repo);
     if (!row) { jsonAnswer(res, 400, { error: `Unknown repo: ${repo || '(none given)'}` }); return; }
     try {
-      jsonAnswer(res, 200, await opts.hint(row.identity.graphDatabase));
+      jsonAnswer(res, 200, await opts.hint(row.identity.graphDatabase, searchRepo(row)));
     } catch {
       jsonAnswer(res, 200, { symbol: null }); // a placeholder is never worth an error
     }

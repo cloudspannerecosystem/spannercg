@@ -296,6 +296,7 @@ async function runBucketedWorkers(
           SPANNERCG_PUSHW_DB: dbPath,
           SPANNERCG_PUSHW_PROFILE: profileJson,
           SPANNERCG_PUSHW_DATABASE: spanner.database,
+          SPANNERCG_PUSHW_REPO_ID: spanner.repoId ?? '',
           SPANNERCG_PUSHW_INDEX: String(i),
           SPANNERCG_BATCHWRITE_CONCURRENCY: String(plan.concurrencyPerWorker),
           SPANNERCG_SPLIT_EVERY: '0', // the parent already pre-split

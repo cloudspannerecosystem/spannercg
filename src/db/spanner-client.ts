@@ -72,6 +72,14 @@ export interface SpannerRwTransaction {
   deleteRows(table: string, keys: Array<string | Array<string | number | Buffer>>): void;
   commit(): Promise<unknown>;
   end(): void;
+  rollback?(): Promise<void>;
+}
+
+/** end() alone only releases the client handle. Release read locks on
+ * rejected write transactions before a different session retries. */
+export async function releaseTransaction(txn: SpannerRwTransaction): Promise<void> {
+  if (txn.rollback) await txn.rollback();
+  else txn.end();
 }
 
 export interface SpannerDatabase {
@@ -105,6 +113,7 @@ export interface SpannerDatabase {
   delete(): Promise<unknown>;
   close(): Promise<unknown>;
   formattedName_?: string;
+  runPartitionedUpdate?(query: { sql: string; params: Record<string, unknown> }): Promise<[number]>;
   runTransactionAsync<T>(fn: (txn: SpannerRwTransaction) => Promise<T>): Promise<T>;
 }
 

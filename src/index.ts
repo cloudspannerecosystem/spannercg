@@ -195,6 +195,7 @@ export class CodeGraph {
    */
   private readonly attachMode: boolean;
   private spannerStore: SpannerStore | null = null;
+  private writerPlacement?: string;
   /** Attach mode only: whether the §7 memory mirror is serving reads. */
   private mirrorEngaged = false;
   /** Whether the most recent `indexAll()`/`sync()` on this instance supplied a `--scip` artifact. */
@@ -571,6 +572,12 @@ export class CodeGraph {
     // lazy search shim: search-family reads need FTS5 semantics for
     // cross-backend parity, and its nodes-only index spills to disk on large graphs.
     return instance;
+  }
+
+  /** Read-only operations for a dashboard request with a leased graph. */
+  getAttachedSearchStore(): import('./portal/code-search').CodeSearchStore {
+    if (!this.attachMode || !this.spannerStore) throw new Error('Expected an attached graph');
+    return this.spannerStore;
   }
 
   /**
@@ -2329,9 +2336,15 @@ export class CodeGraph {
       );
     }
     const cfg = target.cfg;
+    // A long-lived writer must never reuse a handle for a different repository.
+    const placement = JSON.stringify([cfg, target.repoId]);
+    if (this.writerPlacement && this.writerPlacement !== placement) {
+      throw new Error('Writer placement changed. Reopen the project before pushing.');
+    }
     if (!this.spannerStore) {
       const tOpen = Date.now();
       this.spannerStore = await openOrCreateSpannerStore(cfg);
+      this.writerPlacement = placement;
       tlog(`[push-timing] graph store open: ${Date.now() - tOpen}ms`);
     }
     const raw = this.db.getDb() as unknown as { prepare(sql: string): { all(...a: unknown[]): unknown[] } };
@@ -2351,6 +2364,9 @@ export class CodeGraph {
       acknowledged: opts?.noScip,
     });
     const regCfg = resolveRegistryTarget(this.projectRoot);
+    if (cfg.repoId && regCfg?.repoId !== cfg.repoId) {
+      throw new Error('Shared graph and registry repository IDs must match.');
+    }
     if (!regCfg) {
       // No registry target (env pin with no repo identity): the original
       // single-target push, unchanged.
@@ -2417,6 +2433,7 @@ export class CodeGraph {
       const claim = await ledger.claim({
         repoId: regCfg.repoId, jobId: newJobId(),
         kind: 'index',
+        expected: { database: cfg.database, head: priorSha },
         targetSha, artifactCarried: carriedScip || Boolean(opts?.noScip),
       });
       tlog(`[push-timing] registry claim: ${Date.now() - tClaim}ms`);

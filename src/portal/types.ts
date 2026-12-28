@@ -106,6 +106,7 @@ export interface RepoIdentity {
   gitRemote: string | null;
   defaultBranch: string | null;
   graphDatabase: string;
+  updatedAt?: string; // Registry commit timestamp for the live search cache.
   languages: string[];
   artifactPolicy: string;
   extractorVersion: string | null;

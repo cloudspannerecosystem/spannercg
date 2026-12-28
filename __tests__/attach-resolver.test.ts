@@ -256,6 +256,23 @@ describe('resolveAttachBackend', () => {
     });
   });
 
+  it('binds both readers and writers to the canonical repo in a shared database', async () => {
+    const env = { SPANNERCG_SPANNER_INSTANCE: 'i', SPANNERCG_SPANNER_DATABASE: 'shared:pool-a' };
+    await expect(resolveWriterTarget(dir, { env })).rejects.toThrow(/repository ID/);
+    await expect(resolveFresh(dir, { env })).rejects.toThrow(/repository ID/);
+    writeRepoConfig({ repoId: 'acme/app' });
+    const cfg = { database: 'shared:pool-a', repoId: 'acme/app' };
+    expect(await resolveWriterTarget(dir, { env })).toMatchObject({ cfg });
+    expect(await resolveFresh(dir, { env })).toMatchObject({ cfg });
+    writeMachineConfig({ instance: 'i' });
+    const deps = { listRepos: async () => [row('acme/app', cfg.database), row('acme/other', cfg.database)] };
+    expect(await resolveFresh(dir, deps)).toMatchObject({ cfg });
+    expect(await resolveWriterTarget(dir, deps)).toMatchObject({ cfg });
+    writeRepoConfig({ repoId: 'ACME/Other' });
+    expect(await resolveAttachBackend(dir, deps)).toMatchObject({ cfg: { ...cfg, repoId: 'acme/other' } });
+    await expect(resolveWriterTarget(dir, { listRepos: async () => { throw new Error('offline'); } })).rejects.toThrow(/offline/);
+  });
+
   it('matches case-insensitively only when unambiguous, never fuzzy', async () => {
     writeRepoConfig({ repoId: 'ACME/App' });
     writeMachineConfig({ instance: 'i1' });

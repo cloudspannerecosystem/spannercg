@@ -216,6 +216,7 @@ async function buildRepo(row: RegistryRepoRow, src: PortalSources, overview: boo
       gitRemote: row.git_remote,
       defaultBranch: row.default_branch,
       graphDatabase: row.graph_database,
+      updatedAt: row.updated_at,
       languages,
       artifactPolicy: row.artifact_policy,
       extractorVersion: row.extractor_version,
@@ -368,6 +369,7 @@ async function sampleGraphDb(
     store = SpannerStore.open({
       ...fromConnectionProfile(toConnectionProfile(reg)),
       database: repo.graph_database,
+      repoId: repo.repo_id,
     });
     const [stats, unresolvedRefs, unresolvedDistinct, topUnresolvedRefs, prov, dominant, indexedAtMs, schemaRaw] = await Promise.all([
       store.getStats(),

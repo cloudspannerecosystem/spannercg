@@ -32,7 +32,7 @@ These terms appear throughout the command output:
 |---|---|
 | Shared instance | The one Spanner instance that serves your whole team. |
 | Machine config | The connection settings that `spannercg setup` or `spannercg connect` saves on each machine. This is the only place cloud coordinates (project, instance, catalog database) live. Every command reads them from here, or from `SPANNERCG_*` environment variables in CI. |
-| Graph database | Each indexed repo gets one database on the instance. The name is `cg-` plus the repo ID: repo `acme/payments-service` gets database `cg-acme-payments-service`. |
+| Graph database | By default, each indexed repo gets one database on the instance. The name is `cg-` plus the repo ID: repo `acme/payments-service` gets database `cg-acme-payments-service`. |
 | Catalog | One small database on the instance that lists every indexed repo and where its graph database lives. `spannercg status` and `spannercg repos` read it. Some command output calls its records the registry. |
 | `spannercg.json` | A small file committed in each repo. It carries only the repo's identity (`repoId`) and your exclude patterns — never a project, instance, or database name. |
 
@@ -65,6 +65,34 @@ Repeat these steps for each repo. All repos share the one instance, and engineer
 **Note:** The repo ID defaults to the repo's git origin name, such as `acme/payments-service`, or to the folder name when there is no origin. `index` confirms it once and writes it to `spannercg.json`. Cloud coordinates are never written to the repo; every command reads them from the machine config.
 
 **Note:** `spannercg index` works without `--scip`, but symbol references then resolve by best-effort name matching instead of compiler-verified data. Answer quality may vary. For the full output of each onboarding command, see the [quick start](README.md#get-started).
+
+### Share one graph database across new repositories (experimental)
+
+Use a pool only for repositories with the same access policy. Anyone with direct
+database access can read every repository in it. Use a new database, a single
+catalog and upgraded readers and writers. Check for existing databases named
+`pool-*` before upgrading. The client reserves that prefix and rejects direct
+graph access by physical pool name.
+
+To onboard a new repo from CI, set the environment connection profile and run
+
+```bash
+SPANNERCG_SPANNER_INSTANCE=my-instance \
+SPANNERCG_SPANNER_DATABASE=shared:pool-team \
+SPANNERCG_REGISTRY_REPO_ID=acme/payments \
+spannercg index
+```
+
+The first push creates `pool-team`. Repeat for a second checkout with its own
+repo ID. The catalog records the logical name `shared:pool-team`, so later syncs
+and reads can resolve it using the committed repo ID and normal connection
+settings. Never commit the database name. A conflicting placement is refused.
+Existing graphs stay dedicated. There is no in-place migration.
+
+Drain readers and writers before `drop-repo`. Run only one drop at a time for
+a given repo. The purge blocks new writer claims, deletes the scoped graph rows
+and removes the catalog entry last. If interrupted, rerun the same command.
+Use the same pool selector again on re-index.
 
 ## View every repo in the dashboard
 
@@ -254,7 +282,7 @@ First-time onboarding works from CI the same way: run `spannercg census --yes` t
 
 Dropping a repo deletes its data from the instance:
 
-- Its graph database.
+- Its dedicated graph database, or only its own rows in a shared pool.
 - Its catalog records.
 
 The committed `spannercg.json` is untouched. It holds only the repo ID and your exclude patterns, and a later re-index reuses both.

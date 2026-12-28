@@ -284,7 +284,7 @@ export class RegistryStore {
 
   /**
    * Register a repo (idempotent; never clobbers coordination state). INSERT
-   * first; on ALREADY_EXISTS refresh only the benign directory fields —
+   * first, then verify the recorded placement on ALREADY_EXISTS. The
    * writer_epoch/active_job_id/head_sha belong to the phase-3 protocol.
    */
   async ensureRepo(repoId: string, info: { graphDatabase: string; gitRemote?: string; defaultBranch?: string }): Promise<void> {
@@ -301,18 +301,10 @@ export class RegistryStore {
     } catch (err) {
       this.onRpcError(err);
       if ((err as { code?: number }).code !== 6) throw err; // 6 = ALREADY_EXISTS
-      // update, not upsert: insertOrUpdate treats rows as potentially-new and
-      // demands every NOT NULL column — clobbering writer_epoch. The row
-      // provably exists here.
-      try {
-        await this.db.table('repos').update({
-          repo_id: repoId,
-          graph_database: info.graphDatabase,
-          updated_at: 'spanner.commit_timestamp()',
-        });
-      } catch (updateErr) {
-        this.onRpcError(updateErr);
-        throw updateErr;
+      // A conflicting configuration must never repoint an existing graph.
+      const row = await this.getRepo(repoId);
+      if (row?.graph_database !== info.graphDatabase) {
+        throw new Error(`Repository ${repoId} already has a different graph placement`);
       }
     }
   }

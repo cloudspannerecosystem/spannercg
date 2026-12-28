@@ -1173,7 +1173,7 @@ program
  */
 program
   .command('drop-repo <repoId> [path]')
-  .description("Delete a repo's remote codebase knowledge: its registry records and its graph database (the local repoId and corpus settings are kept)")
+  .description("Delete a repo's remote codebase knowledge: its registry records and graph data (the local repoId and corpus settings are kept)")
   .option('-y, --yes', 'Skip the typed confirmation (for scripts)')
   .action(async (repoId: string, pathArg: string | undefined, options: { yes?: boolean }) => {
     const projectPath = resolveProjectPath(pathArg);
@@ -1227,7 +1227,7 @@ program
 
         const n = (x: number) => x.toLocaleString('en-US');
         clack.note(
-          `graph database   ${plan.graphDatabase ?? '(none recorded)'}\n` +
+          `${plan.graphDatabase?.startsWith('shared:') ? 'repository rows in' : 'graph database'}   ${plan.graphDatabase ?? '(none recorded)'}\n` +
           `registry rows    ${n(plan.counts.files)} files · ${n(plan.counts.defs)} defs · ${n(plan.counts.refs)} refs · ${n(plan.counts.jobs)} jobs of history\n` +
           `${plan.headSha ? `last indexed     ${plan.headSha.slice(0, 12)}\n` : ''}` +
           `local spannercg.json keeps its repoId and excludes — a re-index reuses them\n\n` +
@@ -1251,7 +1251,7 @@ program
 
         const result = await executeDropRepo({
           reg,
-          openGraph: graphOpener({ ...fromConnectionProfile(profile), database: 'placeholder' }),
+          openGraph: graphOpener({ ...fromConnectionProfile(profile), repoId, database: 'placeholder' }),
           // The drop-verification (zombie-burn) loop compensates for Spanner
           // Omni's lazy DropDatabase, which can resurrect old storage on a
           // same-name create. Real Cloud Spanner drops durably, so the
@@ -1798,7 +1798,6 @@ async function runStatusPortal(
   options: { html?: string | boolean; dashboard?: boolean; port?: number },
 ): Promise<void> {
   const { resolveRegistryCoords } = await import('../db/attach-resolver');
-  const { fromConnectionProfile, toConnectionProfile } = await import('../db/connection-profile');
   const registryConfig = resolveRegistryCoords();
   if (!registryConfig) {
     error(
@@ -1818,45 +1817,33 @@ async function runStatusPortal(
 
   if (options.dashboard) {
     const { startDashboard } = await import('../portal/dashboard');
-    const { SpannerStore } = await import('../db/spanner-store');
+    const { RepoRouter } = await import('../mcp/repo-router');
     const { searchSymbol, suggestSymbols, getFileForViewer, buildSymbolGraph, expandCallers, popularSymbolHint } = await import('../portal/code-search');
     const port = Number.isFinite(options.port) ? (options.port as number) : 7317;
 
-    // The search bar's runners: straight SpannerStore reads against the
-    // selected repo's graph database (no CLI child, no daemon) — symbol
-    // search and autocomplete are index-backed queries answering in
-    // milliseconds. One cached store per graph database, closed on Ctrl-C.
-    const searchStores = new Map<string, ReturnType<typeof SpannerStore.open>>();
-    const hintCache = new Map<string, Promise<{ symbol: string | null }>>();
-    const storeFor = (db: string) => {
-      let st = searchStores.get(db);
-      if (!st) {
-        st = SpannerStore.open({
-          ...fromConnectionProfile(toConnectionProfile(registryConfig)),
-          database: db,
-        });
-        searchStores.set(db, st);
-      }
-      return st;
-    };
+    // Share the MCP router's bounded, generation-aware leases. A refreshed
+    // publication gets a fresh search index, while in-flight reads finish.
+    const router = new RepoRouter(registryConfig);
+    type Store = import('../portal/code-search').CodeSearchStore;
+    const hints = new WeakMap<Store, Promise<{ symbol: string | null }>>();
+    const read = <T>(repo: import('../mcp/repo-router').RepoInfo, fn: (s: Store) => Promise<T>) =>
+      router.withHandles(async () => fn((await router.open(repo)).getAttachedSearchStore()));
 
     let handle;
     try {
       handle = await startDashboard({
         port, collect,
-        search: (db, symbol, offset) => searchSymbol(storeFor(db), symbol, { offset }),
-        suggest: (db, prefix) => suggestSymbols(storeFor(db), prefix),
-        fileView: (db, filePath, symbol) => getFileForViewer(storeFor(db), filePath, symbol),
-        graph: (db, req) => req.nodeId
-          ? expandCallers(storeFor(db), req.nodeId)
-          : buildSymbolGraph(storeFor(db), req.symbol ?? ''),
-        // The placeholder example aggregates over all edges — cache it per
-        // database for the process lifetime so it runs once, not per view.
-        hint: (db) => {
-          let p = hintCache.get(db);
-          if (!p) { p = popularSymbolHint(storeFor(db)).then((symbol) => ({ symbol })); hintCache.set(db, p); }
-          return p;
-        },
+        search: (_, symbol, offset, repo) => read(repo, s => searchSymbol(s, symbol, { offset })),
+        suggest: (_, prefix, repo) => read(repo, s => suggestSymbols(s, prefix)),
+        fileView: (_, path, symbol, repo) => read(repo, s => getFileForViewer(s, path, symbol)),
+        graph: (_, req, repo) => read(repo, async s => req.nodeId
+          ? expandCallers(s, req.nodeId)
+          : buildSymbolGraph(s, req.symbol ?? '')),
+        hint: (_, repo) => read(repo, s => {
+          const hint = hints.get(s) ?? popularSymbolHint(s).then(symbol => ({ symbol }));
+          hints.set(s, hint);
+          return hint;
+        }),
       });
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === 'EADDRINUSE') {
@@ -1877,7 +1864,7 @@ async function runStatusPortal(
     await new Promise<void>((resolve) => {
       const stop = () => {
         void handle.close()
-          .then(() => Promise.allSettled([...searchStores.values()].map((st) => st.close())))
+          .then(() => router.closeAll())
           .finally(resolve);
       };
       process.on('SIGINT', stop);

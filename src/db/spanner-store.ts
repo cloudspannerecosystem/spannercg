@@ -102,6 +102,7 @@ import {
   loadSpannerClient,
   loadSpannerModule,
   recordProfileRpcError,
+  releaseTransaction,
   withOmniHealthWatch,
   type SpannerClient,
   type SpannerDatabase,
@@ -111,6 +112,8 @@ import {
   type SpannerMutationGroup,
   type SpannerRwTransaction,
 } from './spanner-client';
+
+import { graphPlacement, graphTables, sharedGraphDDL, sharedMutations, sharedQuery } from './shared-graph';
 
 export {
   createSpannerClient,
@@ -135,6 +138,8 @@ export interface SpannerStoreOptions {
   instance: string;
   /** Database id, e.g. `cg-myrepo-1a2b3c4d`. */
   database: string;
+  /** Required for an explicitly shared graph placement. */
+  repoId?: string;
   /** Local Spanner Omni endpoint (`host:port` on loopback, e.g. `localhost:15000`).
    *  Connects PLAINTEXT with no credentials — local loopback only. */
   endpoint?: string;
@@ -416,8 +421,21 @@ export class SpannerStore implements GraphStore {
     private readonly mod: SpannerModule,
     private readonly client: SpannerClient,
     private readonly db: SpannerDatabase,
-    private readonly profile: SpannerConnectionProfile
+    private readonly profile: SpannerConnectionProfile,
+    private readonly repoId?: string
   ) {}
+
+  private statement(sql: string, params?: Record<string, unknown>) {
+    return this.repoId ? sharedQuery(this.repoId, sql, params) : { sql, params };
+  }
+
+  private get metadataTable() {
+    return this.repoId ? 'pool_project_metadata' : 'project_metadata';
+  }
+
+  private metadataRow(key: string, value: string, updated_at = Date.now()) {
+    return { key, value, updated_at, ...(this.repoId ? { repo_id: this.repoId } : {}) };
+  }
 
   private async ensureReady(): Promise<void> {
     await ensureProfileHealthy(this.profile);
@@ -429,11 +447,12 @@ export class SpannerStore implements GraphStore {
 
   /** Open a store on an EXISTING project database. */
   static open(opts: SpannerStoreOptions): SpannerStore {
+    const { database, repoId } = graphPlacement(opts.database, opts.repoId);
     const mod = loadSpannerModule();
     const profile = toConnectionProfile(opts);
     const client = createSpannerClient(profile, { mod });
-    const db = client.instance(profile.instance).database(opts.database);
-    return new SpannerStore(mod, client, db, profile);
+    const db = client.instance(profile.instance).database(database);
+    return new SpannerStore(mod, client, db, profile, repoId);
   }
 
   /**
@@ -442,25 +461,41 @@ export class SpannerStore implements GraphStore {
    * minutes); `spannercg init --backend spanner` owns the UX for that.
    */
   static async create(opts: SpannerStoreOptions): Promise<SpannerStore> {
+    const { database, repoId } = graphPlacement(opts.database, opts.repoId);
     const mod = loadSpannerModule();
     const profile = toConnectionProfile(opts);
     const client = createSpannerClient(profile, { mod });
-    const db = client.instance(profile.instance).database(opts.database);
+    const db = client.instance(profile.instance).database(database);
     await ensureProfileHealthy(profile);
     // Validated: both Google Cloud Spanner and Spanner Omni accept the full
     // schema including TOKENLIST columns and search index in a single DDL.
     try {
-      const [, operation] = await db.create({ schema: getSpannerSchemaDDL() });
+      const schema = getSpannerSchemaDDL();
+      const [, operation] = await db.create({ schema: repoId ? sharedGraphDDL(schema) : schema });
       await operation.promise();
     } catch (err) {
       recordProfileRpcError(profile, err);
       throw err;
     }
-    return new SpannerStore(mod, client, db, profile);
+    return new SpannerStore(mod, client, db, profile, repoId);
+  }
+
+  /** Idempotent, child-first purge. Invalidate the schema stamp first so
+   * a retry after a partial failure cannot attach to half a graph. */
+  async purgeSharedGraph(repoId: string): Promise<void> {
+    if (!this.repoId || repoId !== this.repoId) throw new Error('Repository scope mismatch');
+    await this.ensureReady();
+    if (!this.db.runPartitionedUpdate) throw new Error('Missing partitioned DML support');
+    for (const table of graphTables) {
+      await this.db.runPartitionedUpdate({
+        sql: `DELETE FROM pool_${table} WHERE repo_id = @repo`, params: { repo: repoId },
+      });
+    }
   }
 
   /** Drop the underlying database. The Spanner analog of `removeDatabaseFiles`. */
   async dropDatabase(): Promise<void> {
+    if (this.repoId) throw new Error('Cannot drop a shared database');
     await this.ensureReady();
     try {
       await this.db.delete();
@@ -481,6 +516,7 @@ export class SpannerStore implements GraphStore {
    * (currently 10 days) — long past any load. Returns the number added.
    */
   async addSplitPoints(table: string, keys: string[][]): Promise<number> {
+    if (this.repoId) return 0;
     const points = keys.filter((k) => k.length > 0);
     if (points.length === 0) return 0;
     await this.ensureReady();
@@ -563,8 +599,7 @@ export class SpannerStore implements GraphStore {
       await this.ensureReady();
       const [rows] = await withOmniHealthWatch(this.profile, () =>
         this.db.run({
-          sql,
-          params,
+          ...this.statement(sql, params),
           json: true,
           gaxOptions: { timeout: SpannerStore.RPC_TIMEOUT_MS },
         })
@@ -606,8 +641,7 @@ export class SpannerStore implements GraphStore {
       let failed = false;
       let batch: T[] = [];
       const stream = this.db.runStream({
-        sql,
-        params,
+        ...this.statement(sql, params),
         json: true,
         gaxOptions: { timeout: timeoutMs },
       });
@@ -2198,7 +2232,7 @@ export class SpannerStore implements GraphStore {
   async setMetadata(key: string, value: string): Promise<void> {
     await this.ensureReady();
     try {
-      await this.db.table('project_metadata').upsert({ key, value, updated_at: Date.now() });
+      await this.db.table(this.metadataTable).upsert(this.metadataRow(key, value));
     } catch (err) {
       this.onRpcError(err);
       throw err;
@@ -2221,16 +2255,15 @@ export class SpannerStore implements GraphStore {
     try {
       return await this.db.runTransactionAsync(async (txn) => {
         const [rows] = await txn.run({
-          sql: 'SELECT value FROM project_metadata WHERE key = @k',
-          params: { k: key },
+          ...this.statement('SELECT value FROM project_metadata WHERE key = @k', { k: key }),
           json: true,
         });
         const current = (rows[0]?.value as string | undefined) ?? null;
         if (!allow(current)) {
-          txn.end();
+          await releaseTransaction(txn);
           return false;
         }
-        txn.upsert('project_metadata', { key, value: next, updated_at: Date.now() });
+        txn.upsert(this.metadataTable, this.metadataRow(key, next));
         await txn.commit();
         return true;
       });
@@ -2256,20 +2289,19 @@ export class SpannerStore implements GraphStore {
       return await this.db.runTransactionAsync(async (txn) => {
         if (guard) {
           const [rows] = await txn.run({
-            sql: 'SELECT value FROM project_metadata WHERE key = @k',
-            params: { k: guard.key },
+            ...this.statement('SELECT value FROM project_metadata WHERE key = @k', { k: guard.key }),
             json: true,
           });
           const current = (rows[0]?.value as string | undefined) ?? null;
           if (!guard.expect(current)) {
-            txn.end();
+            await releaseTransaction(txn);
             return false;
           }
         }
         const now = Date.now();
         txn.upsert(
-          'project_metadata',
-          Object.entries(entries).map(([key, value]) => ({ key, value, updated_at: now }))
+          this.metadataTable,
+          Object.entries(entries).map(([key, value]) => this.metadataRow(key, value, now))
         );
         await txn.commit();
         return true;
@@ -2413,7 +2445,8 @@ export class SpannerStore implements GraphStore {
     const g = new this.mod.MutationGroup();
     let bytes = 0;
     const targets: GroupTargetMeta[] = [];
-    build(withByteMeter(g, (n) => { bytes += n; }, { onMutation: (m) => targets.push(m) }));
+    const metered = withByteMeter(g, (n) => { bytes += n; }, { onMutation: (m) => targets.push(m) });
+    build(this.repoId ? sharedMutations(this.repoId, metered) : metered);
     this.groupBytes.set(g, bytes);
     this.groupTargets.set(g, targets);
     return g;
