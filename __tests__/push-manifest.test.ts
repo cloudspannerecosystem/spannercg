@@ -1,0 +1,188 @@
+/**
+ * Copyright 2026 Google LLC
+ *
+ * Use of this source code is governed by an MIT-style
+ * license that can be found in the LICENSE file or at
+ * https://opensource.org/licenses/MIT.
+ */
+
+import { readFileSync } from 'node:fs';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { beginPushManifest } from '../src/db/push-manifest';
+import { QueryBuilder } from '../src/db/queries';
+import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { clearPublishedDirtySet, computeFingerprint, computePushDiff, extractorVersion, publishPushMetadata, pushGraphToSpanner } from '../src/db/spanner-push';
+import type { SpannerStore } from '../src/db/spanner-store';
+import { pushRegistry } from '../src/registry/registry-push';
+import type { RegistryStore } from '../src/registry/registry-store';
+
+const target = 'writer';
+const next = { target, jobId: 'two', priorJob: 'one', epoch: 2, priorSha: 'a', targetSha: 'b' };
+const third = { target, jobId: 'three', priorJob: 'two', epoch: 3, priorSha: 'b', targetSha: 'c' };
+let db: SqliteDatabase;
+let queries: QueryBuilder;
+
+beforeEach(() => {
+  db = createDatabase(':memory:').db;
+  db.exec(readFileSync('src/db/schema.sql', 'utf8'));
+  queries = new QueryBuilder(db);
+  const put = db.prepare("INSERT INTO files(path,content_hash,language,size,modified_at,indexed_at) VALUES(?, 'h', 'typescript', 1, 1, 1)");
+  for (const path of ['old', 'deleted', 'changed', 'scip', 'dirty', 'untouched']) put.run(path);
+  const first = beginPushManifest(db, { target, jobId: 'one', epoch: 1, priorSha: null, priorJob: null, targetSha: 'a' });
+  expect(first.paths).toBeUndefined();
+  first.commit!();
+});
+afterEach(() => db.close());
+
+it('agrees with a full reconcile, including a rename, deletion, dirty owner and SCIP-only change', async () => {
+  const files = queries.getAllFiles().map((f) => ({ ...f, extractorVersion: extractorVersion() }));
+  const graph = {
+    getAllFiles: vi.fn(async () => files),
+    getFilesByPaths: vi.fn(async (paths: string[]) => new Map(files.filter(f => paths.includes(f.path)).map(f => [f.path, f]))),
+  };
+  db.exec(`
+    UPDATE files SET path='new' WHERE path='old';
+    DELETE FROM files WHERE path='deleted';
+    UPDATE files SET content_hash='h2' WHERE path='changed';
+    UPDATE files SET scip_doc_hash='s' WHERE path='scip';
+    UPDATE files SET scip_doc_hash=NULL WHERE path='untouched';
+  `);
+  queries.setMetadata('push_dirty_files', '["dirty"]');
+  const { paths } = beginPushManifest(db, next);
+  const localScan = vi.spyOn(queries, 'getAllFiles');
+  const diff = await computePushDiff(db, queries, graph as unknown as SpannerStore, paths);
+  expect(diff.paths).toEqual(['changed', 'deleted', 'dirty', 'new', 'old', 'scip']);
+  expect(localScan).not.toHaveBeenCalled();
+  expect(graph.getAllFiles).not.toHaveBeenCalled();
+  expect(graph.getFilesByPaths).toHaveBeenCalledWith(diff.paths);
+  const full = await computePushDiff(db, queries, graph as unknown as SpannerStore);
+  expect(diff.allChanged).toEqual(full.allChanged);
+  expect(diff.removed).toEqual(full.removed);
+  expect(diff.unchanged).toBe(full.unchanged);
+  expect(diff.unchanged).toBe(1);
+
+  // Registry already converged on new and changed. Only the SCIP file and
+  // the two tombstones should ship. A dirty graph owner is receipt-clean.
+  const receipts = new Map(files.map(f => [f.path, computeFingerprint('h', diff.version, undefined)]));
+  receipts.set('new', receipts.get('old')!);
+  receipts.set('changed', computeFingerprint('h2', diff.version, undefined));
+  const store = {
+    ensureRepo: vi.fn(), getRegistryFiles: vi.fn(async () => receipts),
+    getExistingSymbolKeys: vi.fn(), pushFileBundles: vi.fn(),
+  };
+  const result = await pushRegistry({ raw: db, queries, store: store as unknown as RegistryStore, repoId: 'r', graphDatabase: 'g', diff });
+  expect(store.ensureRepo).not.toHaveBeenCalled();
+  expect(store.getRegistryFiles).toHaveBeenCalledWith('r', diff.paths);
+  expect(store.getExistingSymbolKeys).toHaveBeenCalledWith('r', ['scip', 'deleted', 'old']);
+  expect(result).toMatchObject({ filesPushed: 1, filesRemoved: 2, unchanged: 4 });
+
+  clearPublishedDirtySet(db, diff);
+  expect(queries.getMetadata('push_dirty_files')).toEqual('[]');
+  queries.setMetadata('push_dirty_files', '["dirty","untouched"]');
+  clearPublishedDirtySet(db, diff);
+  expect(queries.getMetadata('push_dirty_files')).toEqual('["dirty","untouched"]');
+  // A later rebind may dirty exactly the same owner again.
+  db.prepare("UPDATE project_metadata SET value=?, updated_at=? WHERE key='push_dirty_files'")
+    .run('["dirty"]', diff.dirtySnapshot!.updated_at + 1);
+  clearPublishedDirtySet(db, diff);
+  expect(queries.getMetadata('push_dirty_files')).toEqual('["dirty"]');
+});
+
+it('replays owners when a corrupt dirty queue cannot identify edge-only changes', async () => {
+  queries.setMetadata('push_dirty_files', '{');
+  const files = queries.getAllFiles().map((f) => ({ ...f, extractorVersion: extractorVersion() }));
+  const graph = { getAllFiles: async () => files } as unknown as SpannerStore;
+  const diff = await computePushDiff(db, queries, graph, []);
+  expect(diff.paths).toBeUndefined();
+  expect(diff.allChanged).toEqual(files.map(f => f.path));
+  clearPublishedDirtySet(db, diff);
+  expect(queries.getMetadata('push_dirty_files')).toBe('[]');
+});
+
+it('preserves writes made during publication and deduplicates repeated edits', () => {
+  const job = beginPushManifest(db, next);
+  expect(job.paths).toEqual([]);
+  db.exec("UPDATE files SET content_hash='b' WHERE path='changed'; UPDATE files SET content_hash='c' WHERE path='changed'");
+  job.commit!();
+  expect(beginPushManifest(db, third).paths).toEqual(['changed']);
+});
+
+it.each([
+  { priorJob: null }, { priorJob: 'other' }, { epoch: 3 }, { priorSha: 'x' }, { targetSha: null },
+  { target: 'other' },
+])('falls back after a discontinuity %j', (change) => {
+  expect(beginPushManifest(db, { ...next, ...change }).paths).toBeUndefined();
+});
+
+it('recovers from a lost trigger and rejects a late checkpoint from a failed predecessor', () => {
+  db.exec('DROP TRIGGER push_update');
+  const abandoned = beginPushManifest(db, next);
+  expect(abandoned.paths).toBeUndefined();
+  const successor = beginPushManifest(db, third);
+  expect(successor.paths).toBeUndefined();
+  successor.commit!();
+  abandoned.commit!();
+  expect(beginPushManifest(db, { ...third, priorJob: 'three', epoch: 4, priorSha: 'c', jobId: 'four' }).paths).toEqual([]);
+});
+
+it('falls back for an oversized delta', () => {
+  db.exec(`WITH RECURSIVE paths(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM paths WHERE i<1001)
+    INSERT INTO files(path,content_hash,language,size,modified_at,indexed_at)
+    SELECT i,'h','typescript',1,1,1 FROM paths`);
+  expect(beginPushManifest(db, next).paths).toBeUndefined();
+});
+
+it('never writes metadata directly on a claimed no-op and rejects local fence keys', async () => {
+  queries.setMetadata('writer_epoch:r', '99');
+  queries.setMetadata('push_manifest_job', 'forged');
+  queries.setMetadata('schema_version', '0');
+  const pendingMetadata: Record<string, string> = {};
+  const store = { getFilesByPaths: async () => new Map(), setMetadata: vi.fn() } as unknown as SpannerStore;
+  const diff = await computePushDiff(db, queries, store, []);
+  const result = await pushGraphToSpanner({ raw: db, queries, store, diff, projectRoot: '/nope', pendingMetadata });
+  expect(result).toMatchObject({ filesPushed: 0, filesDeleted: 0, unchanged: 6 });
+  expect(store.setMetadata).not.toHaveBeenCalled();
+  expect(pendingMetadata).not.toHaveProperty('writer_epoch:r');
+  expect(pendingMetadata).not.toHaveProperty('push_manifest_job');
+  expect(pendingMetadata.schema_version).toEqual('1');
+});
+
+it('checks the fence even when a removal is the only write', async () => {
+  const remote = queries.getFileByPath('deleted')!;
+  db.exec("DELETE FROM files WHERE path='deleted'");
+  const store = {
+    getFilesByPaths: async () => new Map([['deleted', remote]]), deleteFiles: vi.fn(),
+  } as unknown as SpannerStore;
+  const diff = await computePushDiff(db, queries, store, beginPushManifest(db, next).paths);
+  const beforeDelete = async () => { throw new Error('fenced'); };
+  await expect(pushGraphToSpanner({
+    raw: db, queries, store, diff, projectRoot: '/nope', pendingMetadata: {}, beforeDelete,
+  })).rejects.toThrow('fenced');
+  expect(store.deleteFiles).not.toHaveBeenCalled();
+});
+
+it('publishes a single fenced stamp and never promotes an oversized stamp after losing the fence', async () => {
+  const write = vi.fn(async (_rows: Record<string, string>, guard: { key: string; expect: (v: string | null) => boolean }) => {
+    expect(guard.key).toBe('epoch');
+    expect(guard.expect('2')).toBe(false);
+    return guard.expect('1');
+  });
+  const store = { stampMetadataAtomic: write } as unknown as SpannerStore;
+  const small = { indexed_at: 'now', agg_graph_stats: '{}' };
+  write.mockResolvedValueOnce(false);
+  expect(await publishPushMetadata(store, small, 'job', 'epoch', 1)).toBe(false);
+  expect(write).toHaveBeenCalledTimes(1);
+  write.mockClear();
+  expect(await publishPushMetadata(store, small, 'job', 'epoch', 1)).toBe(true);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(write.mock.calls[0]![0]).toEqual({ ...small, push_manifest_job: 'job' });
+  write.mockClear();
+  const large = { indexed_at: 'now', agg_file_order: 'λ'.repeat(2 * 1024 * 1024) };
+  write.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+  expect(await publishPushMetadata(store, large, 'job', 'epoch', 1)).toBe(false);
+  expect(write.mock.calls.map(([row]) => Object.keys(row))).toEqual([['indexed_at'], ['agg_file_order']]);
+  write.mockClear();
+  write.mockResolvedValueOnce(true).mockRejectedValueOnce(new Error('oversized advisory value'));
+  expect(await publishPushMetadata(store, large, 'job', 'epoch', 1)).toBe(true);
+  expect(write.mock.calls.at(-1)![0]).toEqual({ push_manifest_job: 'job' });
+});

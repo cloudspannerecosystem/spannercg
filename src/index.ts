@@ -195,6 +195,7 @@ export class CodeGraph {
    */
   private readonly attachMode: boolean;
   private spannerStore: SpannerStore | null = null;
+  private writerPlacement?: string;
   /** Attach mode only: whether the §7 memory mirror is serving reads. */
   private mirrorEngaged = false;
   /** Whether the most recent `indexAll()`/`sync()` on this instance supplied a `--scip` artifact. */
@@ -559,15 +560,8 @@ export class CodeGraph {
       resolvedRoot,
       { store }
     );
-    // Exact-parity search index (search-shim.ts): start the background build
-    // NOW so its one full-nodes fetch overlaps session startup — by the time
-    // an agent's first search lands it is usually ready, and every
-    // search-family read then returns byte-identical results to a local
-    // SQLite index of this graph.
-    store.startSearchShim();
-    // Remote serving without the mirror: wrap reads in the batching layer so
-    // the ~40 N+1 call sites across traversal/render coalesce into batched
-    // queries (measured 350 RPCs -> a fraction) without touching them.
+    // A file read needs no search index. The first search starts the shared
+    // FTS build on demand via SpannerStore.shimQB().
     instance.store = BatchingStore.forRequest(store);
     instance.graphManager = new GraphQueryManager(instance.store);
     instance.traverser = new GraphTraverser(instance.store);
@@ -575,9 +569,15 @@ export class CodeGraph {
     // Graph reads always go to Spanner (through the batching layer above) —
     // whole-graph RAM mirroring doesn't scale to the repos remote serving
     // exists for and is not used. The ONE in-memory structure is the
-    // search shim started above: search-family reads need FTS5 semantics for
-    // cross-backend parity, and its nodes-only index is size-gated.
+    // lazy search shim: search-family reads need FTS5 semantics for
+    // cross-backend parity, and its nodes-only index spills to disk on large graphs.
     return instance;
+  }
+
+  /** Read-only operations for a dashboard request with a leased graph. */
+  getAttachedSearchStore(): import('./portal/code-search').CodeSearchStore {
+    if (!this.attachMode || !this.spannerStore) throw new Error('Expected an attached graph');
+    return this.spannerStore;
   }
 
   /**
@@ -2336,12 +2336,18 @@ export class CodeGraph {
       );
     }
     const cfg = target.cfg;
+    // A long-lived writer must never reuse a handle for a different repository.
+    const placement = JSON.stringify([cfg, target.repoId]);
+    if (this.writerPlacement && this.writerPlacement !== placement) {
+      throw new Error('Writer placement changed. Reopen the project before pushing.');
+    }
     if (!this.spannerStore) {
       const tOpen = Date.now();
       this.spannerStore = await openOrCreateSpannerStore(cfg);
+      this.writerPlacement = placement;
       tlog(`[push-timing] graph store open: ${Date.now() - tOpen}ms`);
     }
-    const raw = this.db.getDb() as unknown as { prepare(sql: string): { all(...a: unknown[]): unknown[] } };
+    const raw = this.db.getDb();
     // Vouch for SCIP only if this instance's last run applied an artifact AND
     // the local corpus memo is still intact: any other local writer (e.g. the
     // MCP daemon's watcher or git-hook `sync --quiet`) that re-extracted files
@@ -2358,6 +2364,9 @@ export class CodeGraph {
       acknowledged: opts?.noScip,
     });
     const regCfg = resolveRegistryTarget(this.projectRoot);
+    if (cfg.repoId && regCfg?.repoId !== cfg.repoId) {
+      throw new Error('Shared graph and registry repository IDs must match.');
+    }
     if (!regCfg) {
       // No registry target (env pin with no repo identity): the original
       // single-target push, unchanged.
@@ -2374,8 +2383,9 @@ export class CodeGraph {
     const { RegistryStore } = await import('./registry/registry-store');
     const { pushRegistry } = await import('./registry/registry-push');
     const { JobLedger, HeartbeatRunner, newJobId } = await import('./registry/job-ledger');
-    const { gitHead, pushFileSlabs, localSlabContext, computePushDiff } = await import('./db/spanner-push');
+    const { gitHead, pushFileSlabs, localSlabContext, computePushDiff, clearPublishedDirtySet, publishPushMetadata } = await import('./db/spanner-push');
     const { testSeam } = await import('./registry/test-seams');
+    const { beginPushManifest } = await import('./db/push-manifest');
 
     const tRegOpen = Date.now();
     const regStore = await RegistryStore.openOrCreate(regCfg);
@@ -2386,7 +2396,11 @@ export class CodeGraph {
     let stage = 'CLAIM';
     try {
       const tEnsure = Date.now();
-      await regStore.ensureRepo(regCfg.repoId, { graphDatabase: cfg.database });
+      const registered = await regStore.getRepo(regCfg.repoId);
+      if (!registered) await regStore.ensureRepo(regCfg.repoId, { graphDatabase: cfg.database });
+      else if (registered.graph_database !== cfg.database) {
+        throw new Error('Repository placement changed. Reopen the project before pushing.');
+      }
       tlog(`[push-timing] ensure repo: ${Date.now() - tEnsure}ms`);
       const tAncestry = Date.now();
       const targetSha = gitHead(this.projectRoot);
@@ -2395,7 +2409,8 @@ export class CodeGraph {
       // non-descendant of head_sha — a deliberate rollback goes through
       // drop-repo + index instead. Ancestry unknown (shallow clone, unrelated
       // history) → proceed: the guard is a footgun-catch, not a gate.
-      const priorSha = await regStore.getRepoHeadSha(regCfg.repoId);
+      const priorSha = registered ? registered.head_sha : await regStore.getRepoHeadSha(regCfg.repoId);
+      let checkpointSha = priorSha;
       if (priorSha && targetSha && priorSha !== targetSha) {
         const { execFileSync } = await import('child_process');
         try {
@@ -2412,7 +2427,8 @@ export class CodeGraph {
               `spannercg drop-repo ${regCfg.repoId}  then  spannercg index.`
             );
           }
-          // Any other failure (unknown sha, no git): ancestry undeterminable — proceed.
+          // Unknown ancestry can proceed via a full reconcile only.
+          checkpointSha = null;
         }
       }
       tlog(`[push-timing] head-sha + ancestry check: ${Date.now() - tAncestry}ms`);
@@ -2424,6 +2440,7 @@ export class CodeGraph {
       const claim = await ledger.claim({
         repoId: regCfg.repoId, jobId: newJobId(),
         kind: 'index',
+        expected: { database: cfg.database, head: priorSha },
         targetSha, artifactCarried: carriedScip || Boolean(opts?.noScip),
       });
       tlog(`[push-timing] registry claim: ${Date.now() - tClaim}ms`);
@@ -2448,6 +2465,7 @@ export class CodeGraph {
       const fenceKey = `writer_epoch:${regCfg.repoId}`;
       let fenced = await this.spannerStore.casMetadata(fenceKey, String(myEpoch), (cur) => cur === null || Number(cur) < myEpoch);
       if (!fenced) {
+        checkpointSha = null;
         // A stored fence ABOVE our fresh claim is the epoch-chain-reset
         // state (registry purged/rebuilt while the graph survived — e.g. a
         // drop-repo killed between its two halves). The ledger just granted
@@ -2488,7 +2506,14 @@ export class CodeGraph {
       // is safely ignorable by any successor.
       stage = 'PUSH_GRAPH';
       const tDiff = Date.now();
-      const diff = await computePushDiff(raw, this.queries, this.spannerStore);
+      const priorJob = await this.spannerStore.getMetadata('push_manifest_job');
+      const manifest = beginPushManifest(raw, {
+        target: JSON.stringify([placement, regCfg]), jobId: handle.jobId, epoch: myEpoch, targetSha, priorJob,
+        priorSha: claim.adopted || claim.plannedHeal.length || Number(registered?.writer_epoch) !== myEpoch - 1
+          ? null : checkpointSha,
+      });
+      const pendingMetadata: Record<string, string> = {};
+      const diff = await computePushDiff(raw, this.queries, this.spannerStore, manifest.paths);
       tlog(`[push-timing] remote inventory + diff: ${Date.now() - tDiff}ms (${diff.remoteByPath.size} remote files)`);
       const tPlan = Date.now();
       if (!(await ledger.persistPlannedFiles(handle, diff.allChanged))) throw new Error('fenced while persisting the plan');
@@ -2503,7 +2528,7 @@ export class CodeGraph {
       // the pull cost (~1 min at IntelliJ) otherwise sits on the critical
       // path of the PUSH_REGISTRY stage.
       const tReceipts = Date.now();
-      const receiptsPromise = regStore.getRegistryFiles(regCfg.repoId).then((rows) => {
+      const receiptsPromise = regStore.getRegistryFiles(regCfg.repoId, diff.paths).then((rows) => {
         tlog(`[push-timing] registry receipts pull: ${Date.now() - tReceipts}ms (${rows.size} rows, concurrent with graph push)`);
         return rows;
       });
@@ -2512,9 +2537,15 @@ export class CodeGraph {
       // Reuse the diff computed for plan persistence above — recomputing it
       // inside pushGraphToSpanner doubled the full remote inventory pull
       // (the claim + fence guarantee nothing wrote in between).
+      const { encodeStatusSummary } = await import('./registry/status-summary');
+      let summary: string | undefined;
       const result = await pushGraphToSpanner({
+        pendingMetadata, beforeDelete: fenceCheck,
         raw, queries: this.queries, store: this.spannerStore, projectRoot: this.projectRoot,
         beforeSlab: guard, diff, storeSource: opts?.storeSource,
+        onStats: handle.supportsSummary ? (stats) => {
+          summary = encodeStatusSummary(raw, stats, myEpoch, targetSha, cfg.database, regCfg.repoId);
+        } : undefined,
       });
 
       // Takeover healing (§4.3 rule 3): clean any partial/stale rows for the
@@ -2559,16 +2590,22 @@ export class CodeGraph {
         raw, queries: this.queries, store: regStore,
         repoId: regCfg.repoId, graphDatabase: cfg.database,
         beforeRequest: registryGuard,
-        receiptsPromise,
+        receiptsPromise, diff,
       });
+
+      // Publish only while we still own the graph. A crash before the ledger
+      // commit leaves no matching local checkpoint and forces a full diff.
+      hb.assertLive();
+      const published = await publishPushMetadata(this.spannerStore, pendingMetadata, handle.jobId, fenceKey, myEpoch);
+      if (!published) throw new Error('fenced before graph metadata publication');
 
       await testSeam('before-commit', this.projectRoot);
       const tCommit = Date.now();
-      const committed = await ledger.commitPoint(handle, { targetSha, artifactCarried: carriedScip });
+      const committed = await ledger.commitPoint(handle, { targetSha, artifactCarried: carriedScip, summary });
       tlog(`[push-timing] registry commit point: ${Date.now() - tCommit}ms`);
-      if (!committed) {
-        // Taken over while finishing: the successor owns the repo; our data
-        // is receipted and its diffs will no-op over it (§4.6). Not an error.
+      if (committed) {
+        clearPublishedDirtySet(raw, diff);
+        manifest.commit?.();
       }
       hb.stop();
       return result;
@@ -2660,6 +2697,9 @@ export class CodeGraph {
 }
 
 export { ScipGuardError, isScipGuardError };
+
+// Cross-repository reads require an explicit authorized repository scope.
+export { RegistryStore, type ConsumerQuery, type ConsumerPage, type ConsumerHit, type ConsumerCursor } from './registry/registry-store';
 
 // Default export
 export default CodeGraph;

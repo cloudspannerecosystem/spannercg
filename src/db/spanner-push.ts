@@ -35,7 +35,7 @@ import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Node, Edge, FileRecord } from '../types';
+import { Node, Edge, FileRecord, type GraphStats } from '../types';
 import type { QueryBuilder } from './queries';
 import { SpannerStore } from './spanner-store';
 import { shouldStoreSource, type SpannerBackendConfig } from './spanner-config';
@@ -44,7 +44,7 @@ import { validatePathWithinRoot } from '../utils';
 
 /** Rows the push reads straight off the local SQLite handle. */
 interface RawSqlite {
-  prepare(sql: string): { all(...args: unknown[]): unknown[] };
+  prepare(sql: string): { all(...args: unknown[]): unknown[]; run?(...args: unknown[]): unknown };
 }
 
 export interface PushResult {
@@ -129,7 +129,7 @@ export function gitHead(projectRoot: string): string | null {
  */
 let cachedExtractorVersion: string | null = null;
 /** package.json version — the extractor-logic component of the push fingerprint. */
-function extractorVersion(): string {
+export function extractorVersion(): string {
   if (cachedExtractorVersion !== null) return cachedExtractorVersion;
   try {
     cachedExtractorVersion =
@@ -241,11 +241,17 @@ export async function pushGraphToSpanner(opts: {
    *  remote files-inventory pull — the claim + fence guarantee nothing
    *  wrote between the caller's diff and this push. */
   diff?: PushDiff;
+  onStats?: (stats: GraphStats) => void;
   /** Explicit override for whether to store source bodies in `file_contents`. */
   storeSource?: boolean;
+  /** Deletions can run before the first slab or be the only graph writes. */
+  beforeDelete?: () => Promise<void>;
+  /** The claimed writer publishes these entries together under its fence. */
+  pendingMetadata?: Record<string, string>;
 }): Promise<PushResult> {
   const { raw, queries, store, projectRoot, shard, beforeSlab, storeSource } = opts;
-  const isSingleton = !shard || shard.index === 0; // pre-split + metadata owner
+  const leader = !shard || shard.index === 0;
+  const isSingleton = leader && !opts.pendingMetadata; // Stamps directly for unclaimed pushes.
   const inMyShard = (path: string): boolean =>
     !shard || shardOfPath(path, shard.count) === shard.index;
 
@@ -257,10 +263,21 @@ export async function pushGraphToSpanner(opts: {
   const { remoteByPath, removed, allChanged, unchanged } = diff;
   const changedSet = new Set(allChanged);
 
+  // Stage metadata alongside the plan instead of writing directly on a no-op.
+  // The claimed writer publishes it only after both stores acknowledge the data.
+  const pending = opts.pendingMetadata;
+  if (pending) {
+    const sink = { async setMetadata(key: string, value: string) { pending[key] = value; } };
+    await stampMetadata(sink, queries, projectRoot, [...allChanged, ...removed], opts);
+  }
+
   if (allChanged.length === 0 && removed.length === 0) {
-    if (isSingleton) await stampMetadata(store, queries, projectRoot, [], { storeSource });
+    if (isSingleton) await stampMetadata(store, queries, projectRoot, [], opts);
     return { filesPushed: 0, filesDeleted: removed.length, edgesRestored: 0, unchanged, splitPointsAdded: 0 };
   }
+
+  // Unclaimed writers can change files without advancing the registry epoch.
+  if (!pending) await store.setMetadata('push_manifest_job', '');
 
   // 1. Drop stale remote state for changed + removed files whenever the remote
   //    DB already holds any rows (`remoteByPath.size > 0` or un-receipted
@@ -293,6 +310,7 @@ export async function pushGraphToSpanner(opts: {
     if (toDelete.length >= 1_000) {
       console.log(`Clearing ${toDelete.length.toLocaleString('en-US')} outdated files from the remote codebase knowledge…`);
     }
+    await opts.beforeDelete?.();
     await store.deleteFiles(toDelete);
     tlog(`[push-timing] ${toDelete.length} outdated files removed in ${Date.now() - tDelete}ms`);
   }
@@ -327,7 +345,7 @@ export async function pushGraphToSpanner(opts: {
   // implement AddSplitPoints, and skipping costs only warm-up time.
   let splitPointsAdded = 0;
   const splitEvery = Math.floor(Number(process.env.SPANNERCG_SPLIT_EVERY ?? 500000));
-  if (!trackChangedNodes && splitEvery > 0 && isSingleton) {
+  if (!trackChangedNodes && splitEvery > 0 && leader) {
     try {
       const sampled = raw
         .prepare(
@@ -371,7 +389,7 @@ export async function pushGraphToSpanner(opts: {
   //    shards land, and the stamp values are identical across workers.
   if (isSingleton) {
     try { queries.setMetadata('push_dirty_files', '[]'); } catch { /* advisory */ }
-    await stampMetadata(store, queries, projectRoot, [...allChanged, ...removed], { storeSource });
+    await stampMetadata(store, queries, projectRoot, [...allChanged, ...removed], opts);
   }
 
   // filesDeleted reports files REMOVED FROM DISK — a user fact. Changed
@@ -384,6 +402,9 @@ export async function pushGraphToSpanner(opts: {
  *  single-process push and the multi-process orchestrator (whose workers
  *  receive explicit path lists and must NOT re-diff per bucket). */
 export interface PushDiff {
+  /** Restricted inventory (including deletes). Undefined means a full reconcile. */
+  paths?: readonly string[];
+  dirtySnapshot?: { value: string; updated_at: number };
   localByPath: Map<string, FileRecord>;
   scipHashByPath: Map<string, string>;
   version: string;
@@ -419,6 +440,8 @@ export function computeFingerprint(
     .update(contentHash).update('\0')
     .update(ver ?? '').update('\0')
     .update(scipHash ?? '')
+    // Older registry receipts predate version_ref. Republish SCIP files once.
+    .update(scipHash ? '\0version_ref:1' : '')
     .digest('hex');
 }
 
@@ -427,57 +450,86 @@ export function computeFingerprint(
  *  handle (cheap, no remote round trip) instead of receiving it over IPC. */
 export function localSlabContext(
   raw: RawSqlite,
-  queries: QueryBuilder
+  queries: QueryBuilder,
+  paths?: readonly string[]
 ): Pick<PushDiff, 'localByPath' | 'scipHashByPath' | 'version'> & { localFiles: FileRecord[] } {
-  const localFiles = queries.getAllFiles();
+  const localFiles = paths ? paths.flatMap((p) => queries.getFileByPath(p) ?? []) : queries.getAllFiles();
   const localByPath = new Map(localFiles.map((f) => [f.path, f]));
   let scipHashByPath = new Map<string, string>();
   try {
-    scipHashByPath = new Map(
-      (raw.prepare('SELECT path, scip_doc_hash FROM files WHERE scip_doc_hash IS NOT NULL').all() as Array<{ path: string; scip_doc_hash: string }>)
-        .map((r) => [r.path, r.scip_doc_hash])
-    );
-  } catch { /* pre-migration local db */ }
+    const sql = 'SELECT path, scip_doc_hash FROM files WHERE scip_doc_hash IS NOT NULL' +
+      (paths ? ' AND path IN (SELECT value FROM json_each(?))' : '');
+    const rows = raw.prepare(sql).all(...(paths ? [JSON.stringify(paths)] : [])) as Array<{ path: string; scip_doc_hash: string }>;
+    scipHashByPath = new Map(rows.map((r) => [r.path, r.scip_doc_hash]));
+  } catch (err) {
+    if (paths) throw err; // Only full reconciles support pre-migration databases.
+  }
   return { localFiles, localByPath, scipHashByPath, version: extractorVersion() };
+}
+
+function localFileCount(raw: RawSqlite): number {
+  return Number((raw.prepare('SELECT COUNT(*) AS n FROM files').all() as Array<{ n: number }>)[0]?.n ?? 0);
+}
+
+// Bound both the SQLite journal read and Spanner's array parameters.
+export const MAX_MANIFEST_PATHS = 1_000;
+
+/** A concurrent sync may have added new owners since the plan was taken. */
+export function clearPublishedDirtySet(raw: RawSqlite, diff: PushDiff): void {
+  if (!diff.dirtySnapshot) return;
+  try {
+    raw.prepare(`UPDATE project_metadata SET value='[]', updated_at=?
+      WHERE key='push_dirty_files' AND value=? AND updated_at=?`)
+      .run?.(Date.now(), diff.dirtySnapshot.value, diff.dirtySnapshot.updated_at);
+  } catch { /* replaying a dirty owner is safe */ }
 }
 
 export async function computePushDiff(
   raw: RawSqlite,
   queries: QueryBuilder,
-  store: SpannerStore
+  store: SpannerStore,
+  paths?: readonly string[]
 ): Promise<PushDiff> {
-  const { localFiles, localByPath, scipHashByPath, version } = localSlabContext(raw, queries);
+  const [snapshot] = raw.prepare("SELECT value, updated_at FROM project_metadata WHERE key='push_dirty_files'")
+    .all() as { value: string; updated_at: number }[];
+  let recorded: string[] | undefined;
+  try {
+    const dirty = JSON.parse(snapshot?.value ?? '[]');
+    if (Array.isArray(dirty) && dirty.every((p) => typeof p === 'string')) recorded = dirty;
+  } catch { /* malformed queue: fingerprints alone cannot recover edge-only changes */ }
+  if (!recorded) paths = undefined;
+  else if (paths) {
+    const candidates = new Set([...paths, ...recorded]);
+    paths = candidates.size <= MAX_MANIFEST_PATHS ? [...candidates].sort() : undefined;
+  }
+  const { localFiles, localByPath, scipHashByPath, version } = localSlabContext(raw, queries, paths);
+  const totalFiles = paths ? localFileCount(raw) : localFiles.length;
   const localFingerprint = (f: FileRecord): string =>
     computeFingerprint(f.contentHash, version, scipHashByPath.get(f.path));
 
-  const remote = await store.getAllFiles();
-  const remoteByPath = new Map(remote.map((f) => [f.path, f]));
-  const removed = remote.filter((f) => !localByPath.has(f.path)).map((f) => f.path);
+  const remoteByPath = paths
+    ? await store.getFilesByPaths(paths)
+    : new Map((await store.getAllFiles()).map((f) => [f.path, f]));
+  const removed = [...remoteByPath.keys()].filter((p) => !localByPath.has(p));
   const changed = localFiles
     .filter((f) => {
       const r = remoteByPath.get(f.path);
       return !r || computeFingerprint(r.contentHash, r.extractorVersion, r.scipDocHash) !== localFingerprint(f);
     })
     .map((f) => f.path);
-  let dirtyExtra: string[] = [];
-  try {
-    const recorded = JSON.parse(queries.getMetadata('push_dirty_files') ?? '[]') as string[];
-    const seen = new Set(changed);
-    dirtyExtra = recorded.filter((f) => {
-      if (!localByPath.has(f) || seen.has(f)) return false;
-      seen.add(f);
-      return true;
-    });
-  } catch { /* no dirty-set recorded */ }
-  const allChanged = [...changed, ...dirtyExtra];
+  const seen = new Set(changed);
+  for (const path of recorded ?? localByPath.keys()) if (localByPath.has(path)) seen.add(path);
+  const allChanged = [...seen];
   return {
+    paths,
+    dirtySnapshot: recorded?.length === 0 ? undefined : snapshot,
     localByPath,
     scipHashByPath,
     version,
     remoteByPath,
     removed,
     allChanged,
-    unchanged: localFiles.length - allChanged.length,
+    unchanged: totalFiles - allChanged.length,
   };
 }
 
@@ -604,9 +656,7 @@ export async function restoreIncomingEdges(
   if (changedNodeIds.size === 0) return 0;
   // Fast path: when every local file is in `changedSet` (e.g. full-repo
   // takeover heal), zero edges can originate outside `changedSet`.
-  const totalFiles = Number(
-    (raw.prepare('SELECT COUNT(*) AS n FROM files').all() as Array<{ n: number }>)[0]?.n ?? 0
-  );
+  const totalFiles = localFileCount(raw);
   if (totalFiles > 0 && changedSet.size >= totalFiles) return 0;
 
   const ids = [...changedNodeIds];
@@ -641,16 +691,42 @@ export async function restoreIncomingEdges(
   return incoming.length > 0 ? await store.insertEdges(incoming) : 0;
 }
 
+/**
+ * Publish lifecycle metadata, aggregates and the checkpoint in one fenced
+ * transaction. Exceptionally large stamps use the original per-value writes
+ * with a fence check on each. The checkpoint must always be written last.
+ */
+export async function publishPushMetadata(
+  store: SpannerStore, entries: Record<string, string>, jobId: string, fenceKey: string, epoch: number
+): Promise<boolean> {
+  const guard = { key: fenceKey, expect: (cur: string | null) => cur === String(epoch) };
+  const rows = Object.entries(entries);
+  const bytes = rows.reduce((n, [k, v]) => n + Buffer.byteLength(k) + Buffer.byteLength(v) + 256, 0);
+  if (rows.length <= 1_000 && bytes <= 4 * 1024 * 1024) {
+    return store.stampMetadataAtomic({ ...entries, push_manifest_job: jobId }, guard);
+  }
+  for (const [key, value] of rows) {
+    try {
+      if (!await store.stampMetadataAtomic({ [key]: value }, guard)) return false;
+    } catch (err) {
+      if (!key.startsWith('agg_')) throw err; // Advisory aggregates have live fallbacks.
+    }
+  }
+  return store.stampMetadataAtomic({ push_manifest_job: jobId }, guard);
+}
+
 export async function stampMetadata(
-  store: SpannerStore,
+  store: Pick<SpannerStore, 'setMetadata'>,
   queries: QueryBuilder,
   projectRoot: string,
   changedFiles?: string[],
-  opts?: { storeSource?: boolean }
+  opts?: Partial<Parameters<typeof pushGraphToSpanner>[0]>
 ): Promise<void> {
   // Mirror the local lifecycle metadata (index_state, versions, …) so
   // attached clones see the same status surface, then add push provenance.
   for (const [key, value] of Object.entries(queries.getAllMetadata())) {
+    if (key === 'push_manifest_job' || key.startsWith('writer_epoch:')) continue;
+    if (key === 'push_dirty_files' || key === 'push_dirty_deleted') continue; // Local work queues.
     await store.setMetadata(key, value);
   }
   await store.setMetadata('schema_version', String(SPANNER_GRAPH_SCHEMA_VERSION));
@@ -698,6 +774,8 @@ export async function stampMetadata(
   } catch { /* reader falls back to the live aggregate */ }
   try {
     const stats = queries.getStats();
+    try { opts?.onStats?.(stats); } catch { /* the overview falls back to live reads */ }
+
     await store.setMetadata('agg_graph_stats', JSON.stringify(stats));
   } catch { /* ditto */ }
   try {
