@@ -3490,49 +3490,17 @@ program
         return defaultTestPatterns.some(p => p.test(filePath));
       }
 
-      // BFS to find all transitive dependents of changed files, filtered to test files
-      const affectedTests = new Set<string>();
-      const allDependents = new Set<string>();
-
-      for (const file of changedFiles) {
-        // If the changed file is itself a test file, include it
-        if (isTestFile(file)) {
-          affectedTests.add(file);
-          continue;
-        }
-
-        // BFS through dependents
-        const queue: Array<{ file: string; depth: number }> = [{ file, depth: 0 }];
-        const visited = new Set<string>();
-        visited.add(file);
-
-        while (queue.length > 0) {
-          const current = queue.shift()!;
-          if (current.depth >= maxDepth) continue;
-
-          const dependents = await cg.getFileDependents(current.file);
-          for (const dep of dependents) {
-            if (visited.has(dep)) continue;
-            visited.add(dep);
-            allDependents.add(dep);
-
-            if (isTestFile(dep)) {
-              affectedTests.add(dep);
-            } else {
-              queue.push({ file: dep, depth: current.depth + 1 });
-            }
-          }
-        }
-      }
-
-      const sortedTests = Array.from(affectedTests).sort();
+      const { affectedTests } = await import('../graph/affected');
+      const { affectedTests: sortedTests, totalDependentsTraversed } = await affectedTests(
+        changedFiles, maxDepth, isTestFile, file => cg.getFileDependents(file),
+      );
 
       // Output
       if (options.json) {
         console.log(JSON.stringify({
           changedFiles,
           affectedTests: sortedTests,
-          totalDependentsTraversed: allDependents.size,
+          totalDependentsTraversed,
         }, null, 2));
       } else if (options.quiet) {
         for (const t of sortedTests) console.log(t);
@@ -3552,6 +3520,60 @@ program
     } catch (err) {
       error(`Affected analysis failed: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
+    }
+  });
+
+program
+  .command('verify-change <candidate> <projects...>')
+  .description('Type-check local TypeScript consumers before and after a proposed npm package upgrade')
+  .option('-j, --json', 'Output as JSON')
+  .option('--evidence <file>', 'JSON mapping consumer project arguments to test coverage and failures')
+  .option('--group-diagnostics', 'Output compact JSON with identical compiler messages grouped by site')
+  .option('--also <candidates...>', 'Check additional candidates against the same installed baselines')
+  .action(async (candidate: string, projects: string[], options: { json?: boolean; evidence?: string; also?: string[]; groupDiagnostics?: boolean }) => {
+    try {
+      // Keep the compiler optional for indexing, MCP and all other commands.
+      try { require.resolve('typescript'); } catch {
+        throw new Error('Install TypeScript 5.9 alongside SpannerCG to use verify-change');
+      }
+      const { verifyChanges, groupDiagnostics } = await import('../verification/typescript');
+      const { planTests, readEvidence } = await import('../verification/test-plan');
+      const evidence = options.evidence ? readEvidence(options.evidence) : undefined;
+      const reports = [];
+      for (const checks of verifyChanges([candidate, ...(options.also ?? [])], projects)) {
+        const consumers = [];
+        for (const check of checks.consumers) {
+          const plan = await planTests(check.project, check, evidence?.get(check.project));
+          consumers.push({ ...check, plan });
+        }
+        reports.push({ ...checks, consumers });
+      }
+      if (options.groupDiagnostics) {
+        const compact = reports.map(report => ({
+          ...report,
+          consumers: report.consumers.map(({ diagnostics, ...consumer }) => ({
+            ...consumer, diagnosticGroups: groupDiagnostics(diagnostics),
+          })),
+        }));
+        console.log(JSON.stringify(options.also ? compact : compact[0]));
+      } else if (options.json) console.log(JSON.stringify(options.also ? reports : reports[0], null, 2));
+      else for (const report of reports) {
+        console.log(`Checking ${report.candidate.name}@${report.candidate.version} with TypeScript ${report.typescript}`);
+        for (const c of report.consumers) {
+          console.log(`${c.project} (${c.installed ?? '?'}) ${c.status} ${c.reason ?? ''}`.trimEnd());
+          for (const d of c.diagnostics) {
+            const site = d.file ? `${d.file}:${d.line}:${d.column} ` : '';
+            console.log(`  ${site}TS${d.code} ${d.message}`);
+          }
+          console.log(`  Graph ${c.plan.graph}. Run full CI.`);
+          for (const test of c.plan.tests) console.log(`  ${test.file} (${test.reasons.join(', ')})`);
+        }
+      }
+      const all = reports.flatMap(report => report.consumers);
+      process.exitCode = all.some(c => c.status === 'regression') ? 1 : all.some(c => c.status === 'unknown') ? 2 : 0;
+    } catch (err) {
+      error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 2;
     }
   });
 
@@ -3746,7 +3768,7 @@ const HELP_GROUPS: Record<string, string[]> = {
   // they inventory and report on what's indexed — managing the estate —
   // while Explore is for asking questions OF the code knowledge itself.
   'Index & manage repos:': ['index', 'sync', 'census', 'attach', 'drop-repo', 'uninit', 'unlock', 'repos', 'status'],
-  'Explore code knowledge:': ['explore', 'query', 'callers', 'callees', 'impact', 'affected', 'files', 'node'],
+  'Explore code knowledge:': ['explore', 'query', 'callers', 'callees', 'impact', 'affected', 'verify-change', 'files', 'node'],
   'Utilities:': ['daemon', 'help'],
 };
 for (const cmd of program.commands) {
