@@ -241,6 +241,37 @@ spannercg explore "how does a stock reservation get released"
 
 The command prints the relevant symbols' source, grouped by file, with the call path first. Related commands: `spannercg query NAME` finds symbols by name, and `spannercg node SYMBOL` prints one symbol's source with its callers and callees.
 
+### Check an npm upgrade against local TypeScript projects
+
+To check whether changing a method signature breaks callers, build the producer package first.
+Pass the unpacked package directory and one or more consumer roots. Each consumer needs its
+own `tsconfig.json` and installed dependencies. Install TypeScript 5.9 alongside SpannerCG.
+
+```sh
+spannercg verify-change ./sdk/package ./checkout ./invoicing --json
+```
+
+The command type-checks each consumer twice. The first pass uses the installed package.
+The second presents the candidate at that package's location in memory. The candidate
+can include uncommitted declarations. Both checks keep other installed dependencies fixed.
+The command runs no package scripts, performs no installation and emits no compiled files.
+
+| Status | Meaning | Exit code |
+| --- | --- | --- |
+| `regression` | The baseline passed and the proposed upgrade produced compiler errors. Inspect `diagnostics` and rerun after editing the caller. | 1 |
+| `unknown` | The baseline failed or the check lacks evidence. Read `reason`. A failed baseline reports its own diagnostics. | 2 |
+| `clean` | Both type checks passed with direct imports bound to the package. | 0 |
+
+The exit code prioritizes regressions, then unknowns. JSON includes the candidate name
+and version, compiler version and a `consumers` entry per project with its installed
+version and resolved import sites. Use stable checkouts for both passes. This supports a
+direct, non-linked `node_modules` install per project and checks the installed version
+against `package-lock.json` when present. Pass individual projects without project
+references. An alias or an untyped dependency can leave the result unknown.
+
+This models an explicit upgrade of the supplied projects. It cannot discover all consumers,
+resolve a new dependency tree or establish runtime compatibility. Keep full CI enabled.
+
 ## Ask questions across repos
 
 Every repo on the instance is queryable from anywhere, including repos you never cloned.

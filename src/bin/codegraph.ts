@@ -3523,6 +3523,37 @@ program
     }
   });
 
+program
+  .command('verify-change <candidate> <projects...>')
+  .description('Type-check local TypeScript consumers before and after a proposed npm package upgrade')
+  .option('-j, --json', 'Output as JSON')
+  .action(async (candidate: string, projects: string[], options: { json?: boolean }) => {
+    try {
+      // Keep the compiler optional for indexing, MCP and all other commands.
+      try { require.resolve('typescript'); } catch {
+        throw new Error('Install TypeScript 5.9 alongside SpannerCG to use verify-change');
+      }
+      const { verifyChange } = await import('../verification/typescript');
+      const report = verifyChange(candidate, projects);
+      if (options.json) console.log(JSON.stringify(report, null, 2));
+      else {
+        console.log(`Checking ${report.candidate.name}@${report.candidate.version} with TypeScript ${report.typescript}`);
+        for (const c of report.consumers) {
+          console.log(`${c.project} (${c.installed ?? '?'}) ${c.status} ${c.reason ?? ''}`.trimEnd());
+          for (const d of c.diagnostics) {
+            const site = d.file ? `${d.file}:${d.line}:${d.column} ` : '';
+            console.log(`  ${site}TS${d.code} ${d.message}`);
+          }
+        }
+      }
+      process.exitCode = report.consumers.some(c => c.status === 'regression') ? 1
+        : report.consumers.some(c => c.status === 'unknown') ? 2 : 0;
+    } catch (err) {
+      error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 2;
+    }
+  });
+
 /**
  * spannercg install
  */
@@ -3714,7 +3745,7 @@ const HELP_GROUPS: Record<string, string[]> = {
   // they inventory and report on what's indexed — managing the estate —
   // while Explore is for asking questions OF the code knowledge itself.
   'Index & manage repos:': ['index', 'sync', 'census', 'attach', 'drop-repo', 'uninit', 'unlock', 'repos', 'status'],
-  'Explore code knowledge:': ['explore', 'query', 'callers', 'callees', 'impact', 'affected', 'files', 'node'],
+  'Explore code knowledge:': ['explore', 'query', 'callers', 'callees', 'impact', 'affected', 'verify-change', 'files', 'node'],
   'Utilities:': ['daemon', 'help'],
 };
 for (const cmd of program.commands) {
