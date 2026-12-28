@@ -107,6 +107,96 @@ function mutate(dir: string): string {
 }
 
 describe('sync --scip', () => {
+  it('replaces compiler facts on artifact-only retarget, rolls back failures and matches a clean index', async () => {
+    const root = async (target: string) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-scip-refresh-'));
+      fs.writeFileSync(path.join(dir, 'a.ts'), A_V2);
+      fs.writeFileSync(path.join(dir, 'b.ts'), B_V1);
+      const scipIndexPath = path.join(dir, 'index.scip');
+      const write = (symbol: string) => fs.writeFileSync(scipIndexPath, index([
+        document('a.ts', [occurrence(0, SYM.greet, 1), occurrence(3, SYM.extra, 1)]),
+        document('b.ts', [occurrence(1, SYM.hello, 1), occurrence(2, symbol)]),
+      ]));
+      write(target);
+      const cg = await CodeGraph.init(dir, { index: false });
+      cleanups.push(() => { cg.destroy(); fs.rmSync(dir, { recursive: true, force: true }); });
+      await cg.indexAll({ scipIndexPath });
+      return { cg, write, scipIndexPath, q: (cg as unknown as { queries: QueryBuilder }).queries };
+    };
+    const { cg, write, scipIndexPath, q } = await root(SYM.greet);
+    const before = dumpGraph(cg);
+    write(SYM.extra);
+    const persist = vi.spyOn(q, 'replaceScipRowsForFile').mockImplementationOnce(() => { throw new Error('fault'); });
+    await expect(cg.sync({ scipIndexPath })).rejects.toThrow('fault');
+    expect(dumpGraph(cg)).toEqual(before);
+    persist.mockClear();
+    const result = await cg.sync({ scipIndexPath });
+    expect(result.filesModified).toBe(0);
+    const fresh = await root(SYM.extra);
+    expect(dumpGraph(cg)).toEqual(dumpGraph(fresh.cg));
+    expect(persist.mock.calls.map(([file]) => file)).toEqual(['b.ts']);
+    expect(q.getScipDefsByFile('a.ts')).toEqual(fresh.q.getScipDefsByFile('a.ts'));
+  });
+
+  it('retracts dropped documents and reclassifies a byte-identical dependent as external', async () => {
+    const { cg, dir, scip } = await project();
+    cleanups.push(() => { cg.destroy(); fs.rmSync(dir, { recursive: true, force: true }); });
+    const q = (cg as unknown as { queries: QueryBuilder }).queries;
+    const caller = q.getNodesByFile('b.ts').find(n => n.name === 'hello')!;
+    const target = q.getNodesByFile('a.ts').find(n => n.name === 'greet')!;
+    q.insertEdges([{ source: caller.id, target: target.id, kind: 'references', provenance: 'heuristic', line: 3 }]);
+    fs.writeFileSync(scip, index([document('b.ts', [occurrence(1, SYM.hello, 1), occurrence(2, SYM.greet)])]));
+    await cg.sync({ scipIndexPath: scip });
+    expect(q.getUncoveredFiles(['a.ts', 'b.ts'])).toEqual(['a.ts']);
+    expect(q.getScipDefsByFile('a.ts')).toEqual([]);
+    expect(q.getScipExtRefsByFile('b.ts')).toMatchObject([{ symbolFull: SYM.greet }]);
+    const related = q.getOutgoingEdges(caller.id).filter(e => e.target === target.id);
+    expect(related).toMatchObject([{ kind: 'references', provenance: 'heuristic' }]);
+    writeScip(dir, 1);
+    await cg.sync({ scipIndexPath: scip });
+    expect(q.getScipExtRefsByFile('b.ts')).toEqual([]);
+    expect(q.getOutgoingEdges(caller.id).filter(e => e.provenance === 'scip')).toMatchObject([{ target: target.id }]);
+  });
+
+  it('refuses destructive replacement in a partially hydrated scratch', async () => {
+    const { cg, dir, scip } = await project();
+    cleanups.push(() => { cg.destroy(); fs.rmSync(dir, { recursive: true, force: true }); });
+    const q = (cg as unknown as { queries: QueryBuilder }).queries;
+    const before = dumpGraph(cg);
+    q.partialGraph = true;
+    await cg.sync({ scipIndexPath: scip }); // the cached no-op still works
+    fs.writeFileSync(scip, index([document('a.ts', [occurrence(0, SYM.greet, 1)])]));
+    await expect(cg.sync({ scipIndexPath: scip })).rejects.toThrow('Incomplete graph for SCIP');
+    expect(dumpGraph(cg)).toEqual(before);
+  });
+
+  it('rewrites one owner on a one-document change in 128 compiler documents', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-scip-delta-'));
+    const scipIndexPath = path.join(dir, 'index.scip');
+    const docs = Array.from({ length: 128 }, (_, i) => {
+      const file = `file${i}.ts`;
+      fs.writeFileSync(path.join(dir, file), B_V1);
+      return document(file, [occurrence(2, SYM.greet)]);
+    });
+    fs.writeFileSync(scipIndexPath, index(docs));
+    const cg = await CodeGraph.init(dir, { index: false });
+    cleanups.push(() => { cg.destroy(); fs.rmSync(dir, { recursive: true, force: true }); });
+    await cg.indexAll({ scipIndexPath });
+    const q = (cg as unknown as { queries: QueryBuilder }).queries;
+    const persist = vi.spyOn(q, 'replaceScipRowsForFile');
+    docs[17] = document('file17.ts', [occurrence(2, SYM.extra)]);
+    fs.writeFileSync(scipIndexPath, index(docs));
+    const start = performance.now();
+    await cg.sync({ scipIndexPath });
+    const ms = performance.now() - start;
+    if (process.env.SPANNERCG_VERBOSE) {
+      console.log(JSON.stringify({ documents: docs.length, replacements: persist.mock.calls.length, ms }));
+    }
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(q.getScipExtRefsByFile('file17.ts')).toMatchObject([{ symbolFull: SYM.extra }]);
+    expect(q.getScipExtRefsByFile('file18.ts')).toMatchObject([{ symbolFull: SYM.greet }]);
+  }, 60_000);
+
   it('golden oracle: sync result equals a from-scratch index of the same tree', async () => {
     const { dir, cg } = await project();
     cleanups.push(() => { cg.destroy(); fs.rmSync(dir, { recursive: true, force: true }); });

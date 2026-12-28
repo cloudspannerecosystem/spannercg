@@ -20,13 +20,13 @@
 
 import { Worker } from 'worker_threads';
 import { encodePhonebook, type PhonebookEntry } from './scip-phonebook';
-import type { ScipDocBoundary, ScipDocBindResult } from './scip-adapter';
+import type { ScipDocBoundary, ScipDocBindResult, ScipDefinition } from './scip-adapter';
 
 interface DecodedMeta {
   docIndex: number;
   relPath: string;
   docHash: string;
-  defCands: Array<[string, number]>;
+  defCands: Array<[string, number, number | undefined]>;
 }
 
 export class OverlayWorkerPool {
@@ -92,7 +92,7 @@ export class OverlayWorkerPool {
 
   /** Phase 1: decode all documents in parallel; merge the global
    *  first-definition-wins map in docIndex order. */
-  async decodePhase(boundaries: ScipDocBoundary[], onDoc?: (current: number, total: number) => void): Promise<Map<string, { relPath: string; line: number }>> {
+  async decodePhase(boundaries: ScipDocBoundary[], onDoc?: (current: number, total: number) => void): Promise<Map<string, ScipDefinition>> {
     const total = boundaries.length;
     if (onDoc) {
       let lastEmit = 0;
@@ -119,10 +119,10 @@ export class OverlayWorkerPool {
     );
     this.lastDecodeReplyAt = Date.now();
     metas.sort((a, b) => a.docIndex - b.docIndex);
-    const defs = new Map<string, { relPath: string; line: number }>();
+    const defs = new Map<string, ScipDefinition>();
     for (const m of metas) {
-      for (const [symbol, line] of m.defCands) {
-        if (!defs.has(symbol)) defs.set(symbol, { relPath: m.relPath, line });
+      for (const [symbol, line, column] of m.defCands) {
+        if (!defs.has(symbol)) defs.set(symbol, { relPath: m.relPath, line, column });
       }
     }
     return defs;
@@ -131,7 +131,7 @@ export class OverlayWorkerPool {
   /** Phase 2: broadcast the shared phonebook, bind everywhere, merge each
    *  document's result IN DOCUMENT ORDER via `mergeDoc`. */
   async bindPhase(
-    defs: Map<string, { relPath: string; line: number }>,
+    defs: Map<string, ScipDefinition>,
     boundaries: ScipDocBoundary[],
     mergeDoc: (r: ScipDocBindResult) => void,
     onDoc?: (current: number, total: number) => void
@@ -143,7 +143,7 @@ export class OverlayWorkerPool {
     for (const [symbol, def] of defs) {
       const relPathIdx = idxByRelPath.get(def.relPath);
       if (relPathIdx === undefined) continue; // def site outside kept docs — cannot happen, but never crash
-      entries.push({ symbol, relPathIdx, line: def.line });
+      entries.push({ symbol, relPathIdx, line: def.line, column: def.column });
     }
     const sab = encodePhonebook(entries);
 

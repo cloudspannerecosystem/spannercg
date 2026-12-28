@@ -37,7 +37,8 @@ import * as path from 'path';
 import { createHash } from 'crypto';
 import { OverlayWorkerPool } from './scip-overlay-pool';
 import type { QueryBuilder } from '../db/queries';
-import type { Edge, EdgeKind, Node } from '../types';
+import type { Edge, EdgeKind, Node, UnresolvedReference } from '../types';
+import { validatePathWithinRoot } from '../utils';
 
 // ---------------------------------------------------------------------------
 // Minimal protobuf wire reader (proto3): varints + length-delimited fields.
@@ -106,6 +107,7 @@ class WireReader {
 interface ScipOccurrence {
   /** 0-based start line of the occurrence. */
   line: number;
+  column?: number;
   symbol: string;
   /** SymbolRole bitset; bit 1 = Definition. */
   roles: number;
@@ -132,20 +134,22 @@ export interface ScipDocument {
   docHash: string;
 }
 
-function readLineRange(r: WireReader): number {
+function readLineRange(r: WireReader): { line: number; column: number } {
   // SingleLineRange{line=1,...} / MultiLineRange{start_line=1,...} — field 1
   // is the (0-based) start line in both shapes.
-  let line = 0;
+  let line = 0, column = 0;
   while (!r.done) {
     const [f, w] = r.tag();
     if (f === 1 && w === 0) line = r.varint();
+    else if (f === 2 && w === 0) column = r.varint();
     else r.skip(w);
   }
-  return line;
+  return { line, column };
 }
 
 function readOccurrence(r: WireReader): ScipOccurrence {
   let line = -1;
+  let column: number | undefined;
   let symbol = '';
   let roles = 0;
   while (!r.done) {
@@ -153,15 +157,16 @@ function readOccurrence(r: WireReader): ScipOccurrence {
     if (f === 1) {
       // Deprecated packed range [startLine, startChar, (endLine,) endChar].
       const range = w === 2 ? r.packedVarints() : [r.varint()];
-      if (line < 0 && range.length > 0) line = range[0]!;
+      if (line < 0 && range.length > 0) [line, column] = [range[0]!, range[1]];
+      else if (w === 0 && column === undefined) column = range[0];
     } else if (f === 8 || f === 9) {
       // single_line_range / multi_line_range (current encoding).
-      line = readLineRange(r.sub());
+      ({ line, column } = readLineRange(r.sub()));
     } else if (f === 2) symbol = r.bytes().toString('utf8');
     else if (f === 3 && w === 0) roles = r.varint();
     else r.skip(w);
   }
-  return { line, symbol, roles };
+  return { line, column, symbol, roles };
 }
 
 function readRelationship(r: WireReader): ScipRelationship {
@@ -190,6 +195,8 @@ function readSymbolInfo(r: WireReader): ScipSymbolInfo {
 
 function readDocument(r: WireReader, docHash: string): ScipDocument {
   let relativePath = '';
+  let encoding = 0;
+  let text: string | undefined;
   const occurrences: ScipOccurrence[] = [];
   const symbols: ScipSymbolInfo[] = [];
   while (!r.done) {
@@ -197,7 +204,21 @@ function readDocument(r: WireReader, docHash: string): ScipDocument {
     if (f === 1) relativePath = r.bytes().toString('utf8');
     else if (f === 2) occurrences.push(readOccurrence(r.sub()));
     else if (f === 3) symbols.push(readSymbolInfo(r.sub()));
+    else if (f === 5) text = r.bytes().toString('utf8');
+    else if (f === 6) encoding = r.varint();
     else r.skip(w);
+  }
+  // web-tree-sitter uses UTF-16 offsets. Preserve legacy columns when no
+  // encoding is declared. Never compare a declared byte/codepoint offset
+  // with a UTF-16 span if the producer omitted the text needed to convert it.
+  if (encoding === 1 || encoding === 3) {
+    const lines = text?.split('\n');
+    for (const occ of occurrences) {
+      const line = lines?.[occ.line];
+      if (line === undefined || occ.column === undefined) occ.column = undefined;
+      else if (encoding === 1) occ.column = Buffer.from(line).subarray(0, occ.column).toString('utf8').length;
+      else occ.column = Array.from(line).slice(0, occ.column).join('').length;
+    }
   }
   return { relativePath, occurrences, symbols, docHash };
 }
@@ -354,7 +375,9 @@ export function validateScipInputs(scipPath: string | string[]): string[] {
  * ignored (task #25).
  */
 export function hashScipInputs(scipPath: string | string[]): string {
-  const h = createHash('sha256');
+  // Rebuild legacy file-level aggregates once, even if the artifact bytes
+  // haven't changed. Leave the per-document source digests untouched.
+  const h = createHash('sha256').update('scip-bound-sites-v3\0');
   for (const f of collectScipFiles(scipPath)) {
     h.update(f).update('\0').update(fs.readFileSync(f)).update('\0');
   }
@@ -455,6 +478,7 @@ export interface ScipEdgeEvent {
   target: string;
   kind: EdgeKind;
   line: number | undefined;
+  column?: number;
   refName: string;
 }
 export interface ScipExtRefEvent {
@@ -463,6 +487,7 @@ export interface ScipExtRefEvent {
   nodeId: string;
   edgeKind: string;
   line: number | null;
+  column?: number;
 }
 export interface ScipDocBindResult {
   relPath: string;
@@ -473,12 +498,13 @@ export interface ScipDocBindResult {
   extRefEvents: ScipExtRefEvent[];
   unmatched: number;
 }
+export interface ScipDefinition { relPath: string; line: number; column?: number }
 export interface ScipBindCtx {
   fileNodes(relPath: string): Node[] | null;
   nodeAtDef(symbol: string): Node | null;
   defsHas(symbol: string): boolean;
   /** SPANNERCG_SCIP_DEBUG support only. */
-  defsGet?(symbol: string): { relPath: string; line: number } | null;
+  defsGet?(symbol: string): ScipDefinition | null;
   dbg?: string;
 }
 
@@ -504,32 +530,48 @@ export function createFileNodes(
   };
 }
 
-/** Innermost container whose span holds `line` (1-based). Containers are
- *  filtered once per node list and results memoized per line — pure caching,
- *  byte-identical selection to the original linear scan. */
-const enclosingCache = new WeakMap<Node[], { containers: Node[]; byLine: Map<number, Node | null> }>();
-export function enclosingContainer(nodes: Node[], line: number): Node | null {
+function covers(n: Node, line: number, column: number): boolean {
+  return (n.startLine < line || (n.startLine === line && n.startColumn <= column)) &&
+    (n.endLine > line || (n.endLine === line && column < n.endColumn));
+}
+
+// Cache candidates per line, not a single winner. Multiple callers can occupy
+// one line and each occurrence must select the smallest enclosing span.
+const enclosingCache = new WeakMap<Node[], { containers: Node[]; byLine: Map<number, Node[]> }>();
+export function enclosingContainer(nodes: Node[], line: number, column?: number): Node | null {
   let c = enclosingCache.get(nodes);
   if (!c) {
-    c = { containers: nodes.filter((n) => CONTAINER_KINDS.has(n.kind)), byLine: new Map() };
+    c = { containers: nodes.filter(n => CONTAINER_KINDS.has(n.kind)), byLine: new Map() };
     enclosingCache.set(nodes, c);
   }
-  const memo = c.byLine.get(line);
-  if (memo !== undefined) return memo;
-  let best: Node | null = null;
-  for (const n of c.containers) {
-    if (n.startLine > line || n.endLine < line) continue;
-    if (!best || n.endLine - n.startLine < best.endLine - best.startLine) best = n;
+  let candidates = c.byLine.get(line);
+  if (!candidates) {
+    candidates = c.containers.filter(n => n.startLine <= line && line <= n.endLine);
+    c.byLine.set(line, candidates);
   }
-  c.byLine.set(line, best);
-  return best;
+  if (candidates.length < 2) return candidates[0] ?? null;
+  let best: Node | null = null;
+  let ambiguous = false;
+  for (const n of candidates) {
+    if (column !== undefined && !covers(n, line, column)) continue;
+    const span = n.endLine - n.startLine;
+    if (!best || span < best.endLine - best.startLine ||
+        (span === best.endLine - best.startLine && column !== undefined &&
+         n.startColumn >= best.startColumn && n.endColumn <= best.endColumn &&
+         (n.startColumn !== best.startColumn || n.endColumn !== best.endColumn))) {
+      best = n;
+      ambiguous = false;
+    } else if (span === best.endLine - best.startLine && (column === undefined ||
+        (n.startColumn === best.startColumn && n.endColumn === best.endColumn))) ambiguous = true;
+  }
+  return ambiguous ? null : best;
 }
 
 /** Node defined at a SCIP def site (name match, nearest startLine, ±2
  *  tolerance), memoized per symbol. The def-site lookup is injected: a Map
  *  on the sequential path, the shared phonebook in workers. */
 export function createNodeAtDef(
-  defLookup: (symbol: string) => { relPath: string; line: number } | null,
+  defLookup: (symbol: string) => ScipDefinition | null,
   fileNodes: (relPath: string) => Node[] | null
 ): (symbol: string) => Node | null {
   const memo = new Map<string, Node | null>();
@@ -546,19 +588,27 @@ export function createNodeAtDef(
       const defLine = def.line + 1; // SCIP is 0-based
       let best: Node | null = null;
       let bestDist = Infinity;
+      let tied = false;
+      const owner = parsed.shape === 'method' && symbol.includes(`#${parsed.name}(`)
+        ? parseSymbolName(ownerTypeSymbol(symbol) ?? '')?.name : undefined;
       for (const n of nodes) {
         // Synthetic `file:<relPath>` container nodes are never SCIP symbol
         // definitions (and exceed `symbol_defs.node_id STRING(64)` on deep paths).
         if (n.kind === 'file') continue;
         if (n.name !== parsed.name) continue;
+        if (owner && n.qualifiedName?.includes('::') && n.qualifiedName.split('::').at(-2) !== owner) continue;
         const dist = Math.abs(n.startLine - defLine);
         if (dist > 2) continue;
+        // Some older writers emit column zero for all sites. Never use
+        // row order as the tie-break for two otherwise identical matches.
+        if (dist === 0 && def.column && !covers(n, defLine, def.column)) continue;
         if (dist < bestDist) {
           best = n;
           bestDist = dist;
-        }
+          tied = false;
+        } else if (dist === bestDist) tied = true;
       }
-      return best;
+      return tied ? null : best;
     };
     const result = compute();
     memo.set(symbol, result);
@@ -583,18 +633,18 @@ export function bindScipDoc(doc: ScipDocument, ctx: ScipBindCtx): ScipDocBindRes
   if (!nodes) return out; // outside our index (generated sources, excluded)
   out.coveredFile = nodes[0]!.filePath;
   const { nodeAtDef, dbg } = ctx;
-  const addEdge = (source: string, target: string, kind: EdgeKind, line: number | undefined, refName: string) =>
-    out.edgeEvents.push({ source, target, kind, line, refName });
-  const addExtRef = (filePath: string, symbolFull: string, nodeId: string, edgeKind: string, line: number | null) => {
+  const addEdge = (source: string, target: string, kind: EdgeKind, line: number | undefined, refName: string, column?: number) =>
+    out.edgeEvents.push({ source, target, kind, line, refName, column });
+  const addExtRef = (filePath: string, symbolFull: string, nodeId: string, edgeKind: string, line: number | null, column?: number) => {
     if (ctx.defsHas(symbolFull)) return; // defined in-corpus: unbound ≠ external
-    out.extRefEvents.push({ filePath, symbolFull, nodeId, edgeKind, line });
+    out.extRefEvents.push({ filePath, symbolFull, nodeId, edgeKind, line, column });
   };
 
   for (const occ of doc.occurrences) {
     if ((occ.roles & 1) !== 0 || occ.line < 0) continue; // definitions handled below
     if (occ.symbol.startsWith('local ')) continue;
     const line = occ.line + 1;
-    const caller = enclosingContainer(nodes, line);
+    const caller = enclosingContainer(nodes, line, occ.column);
     if (!caller) continue;
 
     const parsed = parseSymbolName(occ.symbol);
@@ -604,10 +654,10 @@ export function bindScipDoc(doc: ScipDocument, ctx: ScipBindCtx): ScipDocBindRes
     if (parsed.shape === 'method' && parsed.name === '<init>') {
       const owner = ownerTypeSymbol(occ.symbol);
       const target = owner ? nodeAtDef(owner) : null;
-      if (target) addEdge(caller.id, target.id, 'instantiates', line, target.name);
+      if (target) addEdge(caller.id, target.id, 'instantiates', line, target.name, occ.column);
       else {
         out.unmatched++;
-        addExtRef(caller.filePath, owner ?? occ.symbol, caller.id, 'instantiates', line);
+        addExtRef(caller.filePath, owner ?? occ.symbol, caller.id, 'instantiates', line, occ.column);
       }
       continue;
     }
@@ -619,14 +669,14 @@ export function bindScipDoc(doc: ScipDocument, ctx: ScipBindCtx): ScipDocBindRes
         console.error(`[scip-debug] UNBOUND ref ${occ.symbol} @${doc.relativePath}:${occ.line + 1} — def=${def ? `${def.relPath}:${def.line + 1}` : 'NONE'} parsed=${JSON.stringify(parseSymbolName(occ.symbol))}`);
       }
       out.unmatched++; // external (stdlib/deps) or unindexed
-      addExtRef(caller.filePath, occ.symbol, caller.id, parsed.shape === 'method' ? 'calls' : 'references', line);
+      addExtRef(caller.filePath, occ.symbol, caller.id, parsed.shape === 'method' ? 'calls' : 'references', line, occ.column);
       continue;
     }
     if (dbg && occ.symbol.includes(dbg)) {
       console.error(`[scip-debug] bound ref ${occ.symbol} @${doc.relativePath}:${occ.line + 1} -> ${target.name}@${target.filePath}:${target.startLine} caller=${caller.name}`);
     }
     const kind: EdgeKind = CALLABLE_KINDS.has(target.kind) ? 'calls' : 'references';
-    addEdge(caller.id, target.id, kind, line, target.name);
+    addEdge(caller.id, target.id, kind, line, target.name, occ.column);
   }
 
   // implements/extends/overrides from SCIP relationships.
@@ -659,12 +709,19 @@ export function bindScipDoc(doc: ScipDocument, ctx: ScipBindCtx): ScipDocBindRes
   return out;
 }
 
+export class ScipPartialRefreshError extends Error {}
+
 /**
  * Apply a SCIP index as an edge overlay. MUST run after extraction and
  * BEFORE the resolution phase: covered files' unresolved refs are consumed
  * here, which is exactly what makes SCIP their sole cross-file resolver.
  */
-export async function applyScipOverlay(queries: QueryBuilder, scipPath: string | string[], _projectRoot?: string, onDoc?: (current: number, total: number) => void): Promise<ScipOverlayStats> {
+export async function applyScipOverlay(queries: QueryBuilder, scipPath: string | string[], projectRoot?: string, onDoc?: (current: number, total: number) => void): Promise<ScipOverlayStats> {
+  // A partial scratch cannot distinguish dropped compiler coverage from
+  // unloaded files. Only a proven no-op may reuse its remote corpus memo.
+  if (queries.partialGraph) {
+    throw new ScipPartialRefreshError('Incomplete graph for SCIP refresh. Run spannercg index --scip <artifact> to rebuild with all nodes.');
+  }
   // Per-file node cache — shared factory (createFileNodes): the SAME lookup
   // (and cache) backs the load-time keep predicate and the apply below.
   // In-memory suffix index for coverage MISSES: the SQL fallback
@@ -802,7 +859,7 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
 
   let docs: ScipDocument[] | null = null;
   let pool: OverlayWorkerPool | null = null;
-  let defs: Map<string, { relPath: string; line: number }>;
+  let defs: Map<string, ScipDefinition>;
   if (parallelBoundaries) {
     console.log(`SCIP overlay: ${parallelBoundaries.length} covered documents — parallel mode, ${workerCount} workers`);
     pool = new OverlayWorkerPool(workerCount, dbFile, workerPath, dbg);
@@ -828,7 +885,7 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
     for (const doc of docs) {
       for (const occ of doc.occurrences) {
         if ((occ.roles & 1) !== 0 && occ.line >= 0 && !defs.has(occ.symbol)) {
-          defs.set(occ.symbol, { relPath: doc.relativePath, line: occ.line });
+          defs.set(occ.symbol, { relPath: doc.relativePath, line: occ.line, column: occ.column });
         }
       }
     }
@@ -848,7 +905,8 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
   // Overlay persistence (registry phase 1, task #24): collect what this
   // function already knows and previously DISCARDED — references whose
   // target is outside this corpus (stats.unmatchedTargets was their only
-  // trace). Aggregated per (file, symbol, kind); "external" means the corpus
+  // trace). Aggregate repeated occurrences only within one caller and one
+  // full (versioned) symbol and edge kind. "External" means the corpus
   // has NO Definition occurrence for the symbol (an internal-but-unbound
   // symbol is an extraction gap, not an external dependency).
   const extRefAgg = new Map<string, { filePath: string; symbolFull: string; nodeId: string; edgeKind: string; firstLine: number | null; occCount: number }>();
@@ -856,7 +914,7 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
   // bindScipDoc (ctx.defsHas) so both scheduling modes share it; events
   // arriving here are pre-gated.
   const addExtRef = (filePath: string, symbolFull: string, nodeId: string, edgeKind: string, line: number | null) => {
-    const key = `${filePath}\n${symbolFull}\n${edgeKind}`;
+    const key = `${filePath}\0${symbolFull}\0${edgeKind}\0${nodeId}`;
     const cur = extRefAgg.get(key);
     if (cur) {
       cur.occCount++;
@@ -865,8 +923,8 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
       extRefAgg.set(key, { filePath, symbolFull, nodeId, edgeKind, firstLine: line, occCount: 1 });
     }
   };
-  const addEdge = (source: string, target: string, kind: EdgeKind, line: number | undefined, refName: string) => {
-    const key = `${source}|${target}|${kind}|${line ?? -1}`;
+  const addEdge = (source: string, target: string, kind: EdgeKind, line: number | undefined, refName: string, column?: number) => {
+    const key = `${source}|${target}|${kind}|${line ?? -1}|${column ?? -1}`;
     if (seen.has(key) || source === target) return;
     seen.add(key);
     edges.push({
@@ -874,21 +932,40 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
       target,
       kind,
       line,
+      column,
       metadata: { resolvedBy: 'scip-overlay', refName, confidence: 1.0 },
       provenance: 'scip',
     } as Edge);
     stats.byKind[kind] = (stats.byKind[kind] ?? 0) + 1;
   };
 
-  const coveredFiles: string[] = [];
+  const prior = queries.getScipStamps();
+  const values = queries.scipValueSites();
+  const ownerBySource = new Map<string, string>();
   const docHashByFile = new Map<string, string>();
   const mergeDoc = (r: ScipDocBindResult) => {
     if (!r.coveredFile) return; // outside our index (generated sources, excluded)
-    coveredFiles.push(r.coveredFile);
-    docHashByFile.set(r.coveredFile, r.docHash);
+    // SCIP identifies the target but a callable can be passed as a value.
+    // Use the extractor's exact site, including the column, for both sinks.
+    if (values.size) {
+      for (const e of r.edgeEvents) {
+        if (e.kind === 'calls' && values.has(`${e.source}:${e.line}:${e.column}`)) e.kind = 'references';
+      }
+      for (const x of r.extRefEvents) {
+        if (x.edgeKind === 'calls' && values.has(`${x.nodeId}:${x.line}:${x.column}`)) x.edgeKind = 'references';
+      }
+    }
+    // The same caller document can bind to another target after a dependency
+    // changes. Include its bound facts in both graph and registry receipts.
+    const digest = createHash('sha256').update(docHashByFile.get(r.coveredFile) ?? '')
+      .update(r.docHash).update(JSON.stringify(r.edgeEvents)).update(JSON.stringify(r.extRefEvents));
+    docHashByFile.set(r.coveredFile, digest.digest('hex'));
     stats.coveredFiles++;
     stats.unmatchedTargets += r.unmatched;
-    for (const e of r.edgeEvents) addEdge(e.source, e.target, e.kind, e.line, e.refName);
+    for (const e of r.edgeEvents) {
+      if (prior.size) ownerBySource.set(e.source, r.coveredFile);
+      addEdge(e.source, e.target, e.kind, e.line, e.refName, e.column);
+    }
     for (const x of r.extRefEvents) addExtRef(x.filePath, x.symbolFull, x.nodeId, x.edgeKind, x.line);
   };
 
@@ -912,69 +989,18 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
     }
   }
 
-  const consumeTargets = [...new Set(coveredFiles)];
-
-  // Restore the partition invariant before inserting SCIP edges: if a covered
-  // file was previously synced without SCIP (plain sync, file watcher, or
-  // newly covered unchanged file), its pre-overlay `scip_doc_hash` is empty
-  // and it may carry stale resolver edges alongside our fresh SCIP edges
-  // (which `INSERT OR IGNORE` won't replace). Purge those in one batch for
-  // only the uncovered subset — deletes nothing on a fresh `index --scip` (no
-  // resolver edges exist yet) or healthy `sync --scip`, and never touches
-  // partially hydrated stamped files in `sync --ephemeral`.
-  const purgeTargets = queries.getUncoveredFiles(consumeTargets);
-  if (purgeTargets.length > 0) {
-    const rawDbPurge = (queries as unknown as { db: { transaction(fn: () => void): () => void } }).db;
-    rawDbPurge.transaction(() => {
-      queries.deleteResolverEdgesFromFiles(purgeTargets);
-    })();
-  }
-
   // Canonical order before insert: run-to-run byte stability of the graph.
   edges.sort((a, b) =>
     a.kind < b.kind ? -1 : a.kind > b.kind ? 1 :
     a.source < b.source ? -1 : a.source > b.source ? 1 :
     a.target < b.target ? -1 : a.target > b.target ? 1 :
-    (a.line ?? -1) - (b.line ?? -1)
+    (a.line ?? -1) - (b.line ?? -1) || (a.column ?? -1) - (b.column ?? -1)
   );
-  queries.insertEdges(edges);
   stats.edges = edges.length;
-
-  // Consume covered files' unresolved refs — this is the partition: the
-  // name-matcher never runs where the compiler already answered. Each covered
-  // file also records its document's hash — the derivation component of the
-  // push fingerprint (task #25): a regenerated artifact changes these hashes,
-  // so the push comparison detects overlay refreshes without any file-content
-  // change (the case that used to need a manual full push).
-  // One transaction for the whole consume+stamp sweep — the per-file
-  // autocommit version paid one implicit commit per covered file, a real
-  // cost at mega-corpus scale (48K covered files at IntelliJ). Progress
-  // prints every ~10% on large corpora: this loop is where a missing
-  // unresolved_refs index once ground for hours with zero output.
-  const tConsume = Date.now();
-  const consumeStep = Math.max(1, Math.floor(consumeTargets.length / 10));
-  const rawDbConsume = (queries as unknown as { db: { transaction(fn: () => void): () => void } }).db;
-  rawDbConsume.transaction(() => {
-    for (let i = 0; i < consumeTargets.length; i++) {
-      if (consumeTargets.length >= 2048 && i > 0 && i % consumeStep === 0) {
-        console.log(`SCIP overlay: consuming refs — ${i}/${consumeTargets.length} files`);
-      }
-      const filePath = consumeTargets[i]!;
-      stats.refsConsumed += queries.deleteUnresolvedByFile(filePath);
-      const h = docHashByFile.get(filePath);
-      if (h) {
-        try { queries.setFileScipDocHash(filePath, h); } catch { /* pre-migration schema */ }
-      }
-    }
-  })();
-  if (consumeTargets.length >= 2048) {
-    console.log(`SCIP overlay: consumed refs for ${consumeTargets.length} files in ${Date.now() - tConsume}ms`);
-  }
 
   // Persist the overlay's knowledge (registry phase 1, task #24): the defs
   // this corpus binds and the references whose targets live OUTSIDE it —
-  // per-file replace for every covered file (which also clears stale rows
-  // when a file's coverage shrinks), one transaction for the whole batch.
+  // compare the derived facts as well as the serialized document below.
   const defsByFile = new Map<string, Array<{ symbolFull: string; nodeId: string; kind: string | null }>>();
   for (const symbol of defs.keys()) {
     if (symbol.startsWith('local ')) continue;
@@ -994,22 +1020,66 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
   }
   // Canonical order inside each file: run-to-run byte stability, as for edges.
   for (const list of defsByFile.values()) list.sort((a, b) => (a.symbolFull < b.symbolFull ? -1 : 1));
-  for (const list of extByFile.values()) list.sort((a, b) => (a.symbolFull < b.symbolFull ? -1 : a.symbolFull > b.symbolFull ? 1 : a.edgeKind < b.edgeKind ? -1 : 1));
-  const tPersist = Date.now();
-  const persistTargets = [...new Set(coveredFiles)];
-  const persistStep = Math.max(1, Math.floor(persistTargets.length / 10));
-  const rawDb = (queries as unknown as { db: { transaction(fn: () => void): () => void } }).db;
-  rawDb.transaction(() => {
-    for (let i = 0; i < persistTargets.length; i++) {
-      if (persistTargets.length >= 2048 && i > 0 && i % persistStep === 0) {
-        console.log(`SCIP overlay: persisting rows — ${i}/${persistTargets.length} files`);
-      }
-      const filePath = persistTargets[i]!;
-      queries.replaceScipRowsForFile(filePath, defsByFile.get(filePath) ?? [], extByFile.get(filePath) ?? []);
-    }
-  })();
-  if (persistTargets.length >= 2048) {
-    console.log(`SCIP overlay: persisted rows for ${persistTargets.length} files in ${Date.now() - tPersist}ms`);
+  for (const list of extByFile.values()) list.sort((a, b) =>
+    a.symbolFull < b.symbolFull ? -1 : a.symbolFull > b.symbolFull ? 1 :
+    a.edgeKind < b.edgeKind ? -1 : a.edgeKind > b.edgeKind ? 1 :
+    a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0
+  );
+  const changed: string[] = [];
+  const newlyCovered: string[] = [];
+  const retract: string[] = [];
+  for (const [file, hash] of docHashByFile) {
+    const stamp = createHash('sha256').update(hash).update(JSON.stringify(defsByFile.get(file) ?? [])).digest('hex');
+    docHashByFile.set(file, stamp);
+    if (prior.get(file) === stamp) continue;
+    changed.push(file);
+    if (prior.has(file)) retract.push(file);
+    else newlyCovered.push(file);
   }
+  const dropped = [...prior.keys()].filter(file => !docHashByFile.has(file));
+
+  // Lost coverage returns a file to the normal resolver. Recreate only the
+  // references the old compiler overlay consumed, using the indexed bytes.
+  const fallback: UnresolvedReference[] = [];
+  if (dropped.length) {
+    const { extractFromSource, hashContent } = await import('./index');
+    for (const file of dropped) {
+      const rec = queries.getFileByPath(file);
+      const abs = projectRoot && validatePathWithinRoot(projectRoot, file);
+      const text = abs ? fs.readFileSync(abs, 'utf8') : null;
+      if (!rec || text === null || hashContent(text) !== rec.contentHash) {
+        throw new Error(`SCIP coverage changed for ${file} without verified source. Re-index this project.`);
+      }
+      const result = extractFromSource(file, text, rec.language);
+      if (result.errors.length) throw new Error(`Could not recover references after SCIP coverage changed for ${file}. Re-index this project.`);
+      for (const ref of result.unresolvedReferences) {
+        if (ref.referenceKind !== 'imports' && ref.referenceKind !== 'exports') {
+          fallback.push({ ...ref, filePath: file, language: rec.language });
+        }
+      }
+    }
+  }
+
+  queries.refreshScipFiles([...retract, ...dropped], () => {
+    queries.deleteResolverEdgesFromFiles(newlyCovered);
+    for (const file of dropped) {
+      queries.deleteScipRowsByFile(file);
+      queries.deleteUnresolvedByFile(file);
+      queries.setFileScipDocHash(file, null);
+    }
+    queries.insertUnresolvedRefsBatch(fallback);
+    // A target re-parse cascades incoming edges even if its node ID survives.
+    // Replay those inserts idempotently, while replacing only changed owners.
+    if (newlyCovered.length) queries.insertEdges(edges);
+    else if (changed.length) {
+      const owners = new Set(changed);
+      queries.insertEdges(edges.filter(e => owners.has(ownerBySource.get(e.source)!)));
+    }
+    for (const file of changed) {
+      stats.refsConsumed += queries.deleteUnresolvedByFile(file);
+      queries.replaceScipRowsForFile(file, defsByFile.get(file) ?? [], extByFile.get(file) ?? []);
+      queries.setFileScipDocHash(file, docHashByFile.get(file)!);
+    }
+  });
   return stats;
 }

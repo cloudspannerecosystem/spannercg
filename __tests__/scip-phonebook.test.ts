@@ -45,6 +45,13 @@ describe('scip phonebook (SharedArrayBuffer codec)', () => {
     }
   });
 
+  it('preserves zero and nonzero start columns in worker lookups', () => {
+    const reader = roundTrip([{ symbol: 'a', relPathIdx: 0, line: 1, column: 0 },
+      { symbol: 'b', relPathIdx: 0, line: 1, column: 52 }]);
+    expect(reader.lookup('a')?.column).toBe(0);
+    expect(reader.lookup('b')?.column).toBe(52);
+  });
+
   it('handles empty and single-entry books', () => {
     expect(roundTrip([]).lookup('anything')).toBeNull();
     const one = roundTrip([{ symbol: 'only', relPathIdx: 9, line: 99 }]);
