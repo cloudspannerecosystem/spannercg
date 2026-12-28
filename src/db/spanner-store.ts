@@ -38,7 +38,8 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
+import type { ReadBounds } from './spanner-client';
 import {
   Node,
   Edge,
@@ -290,6 +291,56 @@ const NODE_COLS =
 const EDGE_COLS = 'id AS source, target, kind, line, col, provenance, metadata';
 
 export class SpannerStore implements GraphStore {
+  private pinned?: ReadBounds;
+  private generation: string | null = null;
+  get publicationId(): string | null { return this.generation; }
+  get readBounds(): ReadBounds | undefined { return this.pinned; }
+
+  // Use Spanner's clock. An older timestamp may fall outside MVCC retention.
+  // Let that read fail rather than combining it with data from a newer push.
+  private async serverMicros(): Promise<number> {
+    const [row] = await this.q<{ us: string }>('SELECT UNIX_MICROS(CURRENT_TIMESTAMP()) AS us');
+    const us = Number(row?.us);
+    if (!Number.isSafeInteger(us) || us <= 0) throw new Error('Invalid Spanner snapshot timestamp');
+    return us;
+  }
+
+  private pin(us: number): void {
+    if (!Number.isSafeInteger(us) || us <= 0) throw new Error('Invalid publication timestamp');
+    this.pinned = { readTimestamp: { seconds: Math.floor(us / 1e6), nanos: (us % 1e6) * 1000 } };
+  }
+
+  /** Called once on a fresh reader, before even starting the search build.
+   * Read the marker AT the chosen timestamp, closing the check/use race.
+   * A writer retains the instant before its first mutation for new readers. */
+  async pinPublication(at?: ReadBounds): Promise<void> {
+    if (at) this.pinned = at;
+    else this.pin(await this.serverMicros());
+    let marker = await this.getMetadata('publication_id');
+    if (marker?.startsWith('writing:')) {
+      this.pin(Number(marker.split(':')[2]));
+      marker = await this.getMetadata('publication_id');
+    }
+    if (marker !== null && !marker.startsWith('ready:')) throw new Error('Incomplete graph publication');
+    this.generation = marker;
+  }
+
+  /** The ledger serializes writers. For a takeover, carry the original
+   * rollback timestamp forward, never a snapshot of partially written data. */
+  async beginPublication(fence?: { key: string; expect: (value: string | null) => boolean }): Promise<string> {
+    const previous = await this.getMetadata('publication_id');
+    const before = previous?.startsWith('writing:') ? previous.split(':')[2] : await this.serverMicros();
+    const token = `writing:${randomUUID()}:${before}`;
+    const started = await this.stampMetadataAtomic({ publication_id: token },
+      fence ?? { key: 'publication_id', expect: current => current === previous });
+    if (!started) throw new Error('Fenced before publishing the graph');
+    return token;
+  }
+
+  async finishPublication(token: string): Promise<boolean> {
+    return this.casMetadata('publication_id', `ready:${token.split(':')[1]}`, current => current === token);
+  }
+
   /**
    * Set once a closed-subgraph prefetch has overflowed its size cap, so later
    * requests skip a neighbourhood query whose result would be discarded again.
@@ -559,7 +610,7 @@ export class SpannerStore implements GraphStore {
           params,
           json: true,
           gaxOptions: { timeout: SpannerStore.RPC_TIMEOUT_MS },
-        })
+        }, this.pinned)
       );
       return rows as T[];
     } catch (err) {
@@ -602,7 +653,7 @@ export class SpannerStore implements GraphStore {
         params,
         json: true,
         gaxOptions: { timeout: timeoutMs },
-      });
+      }, this.pinned);
       const flush = (): boolean => {
         if (batch.length === 0) return true;
         const p0 = Date.now();
