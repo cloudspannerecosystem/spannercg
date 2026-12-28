@@ -26,6 +26,26 @@ You never index anything. You read graphs that the platform team already publish
 
 Your agent gets one tool, `spannercg_explore`. The tool takes a question or a few symbol names and returns the relevant source code, the call paths between the symbols, and a list of what depends on them. One call usually replaces a long chain of file reads and searches. A second tool, `spannercg_list_repos`, lets the agent list every repo on the instance.
 
+When you know a function or method name, ask for just its definition and pointers
+to callers, callees and tests. For example, pass
+`{"query":"#calculateRetryDelay","focus":true}` to `spannercg_explore`.
+This narrows the result only for one current, locally checked-out definition
+that fits in full. Ambiguous names, stale files, remote-only source and broader
+questions keep the usual exploration path.
+
+If several functions share a name and you have a diagnostic, pass
+`{"query":"send","at":"src/network.ts:42"}`. This requests focused output
+only if exactly one definition matches both the repository-relative path and
+the one-based line. Otherwise you get the broader context. The path only
+filters graph results.
+
+For repeat investigations, set `evidence` to `"list"`. Complete local source
+blocks that have room for a label end with `[source ID]`. Repeat the same
+request with `evidence` set to the ID to fetch only that block. SpannerCG
+runs the authorized query again and checks the rendered content, repository
+and path. If the block is absent or changed, rerun without `evidence`.
+There is no separate source store or lookup by arbitrary path.
+
 You don't call these tools yourself. The agent picks them up automatically after you configure it.
 
 ## Configure your agents
