@@ -102,6 +102,22 @@ describe('attached graph batching', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it('delivers oversized rows but never retains them, charging multi-byte payloads by bytes', async () => {
+    const blob = '🔎'.repeat(2048);
+    const fetch = vi.fn(async () => [{ ...call('a', 'b'), metadata: { blob } }]);
+    const nodes = vi.fn(async () => new Map([['a', { id: 'a', docstring: blob }]]));
+    const sources = vi.fn(async () => new Map([['a', blob.repeat(9)]]));
+    const search = vi.fn(async () => [{ node: { id: 'a', docstring: blob.repeat(5) }, score: 1 }]);
+    const store = wrap({ getEdgesForNodes: fetch, getNodesByIds: nodes, getFileContents: sources, searchNodes: search });
+    for (let i = 0; i < 2; i++) {
+      expect((await store.getOutgoingEdges('a'))[0]?.metadata?.blob).toBe(blob);
+      expect((await store.getNodeById('a'))?.docstring).toBe(blob);
+      expect((await store.getFileContents(['a'])).get('a')).toBe(blob.repeat(9));
+      expect((await store.searchNodes('a'))[0]?.node.docstring).toBe(blob.repeat(5));
+    }
+    for (const fn of [fetch, nodes, sources, search]) expect(fn).toHaveBeenCalledTimes(2);
+  });
+
   it('isolates rejected multi-searches across request boundaries', async () => {
     const search = deferred<never>();
     const multi = vi.fn().mockReturnValueOnce(search.promise).mockResolvedValue(new Map([['x', []]]));

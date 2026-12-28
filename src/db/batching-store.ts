@@ -63,13 +63,30 @@ interface PendingNodeBatch {
 type Direction = 'outgoing' | 'incoming';
 type EdgeGroups = Map<string, Edge[]>;
 
+// Bound retained, completed payloads per attached snapshot: 2 × 16 MiB
+// adjacency, 8 nodes, 4 file records, 4 names, 8 bodies and 8 searches.
+// These are UTF-8 payload budgets, not claims about V8 heap or live requests.
+// Charge only on insertion; a bypassed row still reaches every waiter.
+function fits(key: string, value: unknown, bytes: number): boolean {
+  try {
+    return Buffer.byteLength(key) + Buffer.byteLength(typeof value === 'string' ? value : JSON.stringify(value)) <= bytes;
+  } catch { return false; }
+}
+
+class RowCache<T> extends LRUCache<string, T> {
+  constructor(entries: number, private readonly entryBytes: number) { super(entries); }
+  override set(key: string, value: T): void {
+    if (fits(key, value, this.entryBytes)) super.set(key, value);
+  }
+}
+
 /**
  * One owner per (direction, id), from enqueue through RPC settlement. A
  * completed adjacency is published in one step, never appended to. Callers
  * retain their own group references so eviction cannot truncate a response.
  */
 class Adjacency {
-  private readonly rows = new LRUCache<string, Edge[]>(4096);
+  private readonly rows = new RowCache<Edge[]>(4096, 4096);
   private readonly pending = new Map<string, Promise<EdgeGroups>>();
   private batch: { ids: Set<string>; result: Promise<EdgeGroups> } | null = null;
 
@@ -146,10 +163,10 @@ class Adjacency {
 }
 
 export class BatchingStore implements GraphStore {
-  private readonly nodeMemo = new LRUCache<string, Node>(16384);
+  private readonly nodeMemo = new RowCache<Node>(4096, 2048);
   private readonly adjacency: Record<Direction, Adjacency>;
-  private readonly fileMemo = new LRUCache<string, FileRecord | null>(4096);
-  private readonly contentMemo = new LRUCache<string, string>(128);
+  private readonly fileMemo = new RowCache<FileRecord | null>(4096, 1024);
+  private readonly contentMemo = new RowCache<string>(128, 65536);
   private nodeBatch: PendingNodeBatch | null = null;
 
   constructor(private readonly inner: GraphStore) {
@@ -517,7 +534,7 @@ export class BatchingStore implements GraphStore {
     waiters: Array<{ name: string; resolve: (n: Node[]) => void; reject: (e: unknown) => void }>;
     timer: NodeJS.Timeout | null;
   } | null = null;
-  private readonly nameMemo = new LRUCache<string, Node[]>(1024);
+  private readonly nameMemo = new RowCache<Node[]>(512, 8192);
 
   private flushNames(): void {
     const batch = this.nameBatch;
@@ -568,11 +585,15 @@ export class BatchingStore implements GraphStore {
   private memoized<T>(key: string, run: () => Promise<T>): Promise<T> {
     const hit = this.searchMemo.get(key) as Promise<T> | undefined;
     if (hit) return hit;
-    const p = run().catch((e) => {
+    if (this.searchMemo.size >= 256 || Buffer.byteLength(key) > 32768) return run();
+    const p = run().then((rows) => {
+      if (this.searchMemo.get(key) === p && !fits(key, rows, 32768)) this.searchMemo.delete(key);
+      return rows;
+    }, (e) => {
       if (this.searchMemo.get(key) === p) this.searchMemo.delete(key);
       throw e;
     });
-    if (this.searchMemo.size < 512) this.searchMemo.set(key, p);
+    this.searchMemo.set(key, p);
     return p;
   }
 
