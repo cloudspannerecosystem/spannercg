@@ -224,6 +224,10 @@ function intLit(n: number): string {
   return String(Math.trunc(n));
 }
 
+// SQLite lower()/NOCASE folds ASCII only. Spanner's Unicode index retrieves
+// a superset, which must be filtered before scoring or exposing exact hits.
+const sqliteFold = (name: string) => name.replace(/[A-Z]/g, c => c.toLowerCase());
+
 function rowToNode(row: SpannerNodeRow): Node {
   return {
     id: row.id,
@@ -316,14 +320,22 @@ export class SpannerStore implements GraphStore {
   /**
    * In-memory SQLite FTS5 search index over this graph's nodes — EXACT
    * SQLite search parity (see search-shim.ts). Built once per process from
-   * one full-nodes fetch, launched in the background by
-   * {@link startSearchShim} (called at attach open so it overlaps session
-   * startup); every search-family method awaits it and serves from it.
+   * one full-nodes fetch when a ranked search first needs it.
    * Resolves null when disabled (SPANNERCG_NO_SEARCH_SHIM=1) or the build
    * failed — callers then keep the server-side search path. Dropped on every
    * write, like the other immutable-graph caches.
    */
   private searchShimPromise: Promise<SearchShim | null> | null = null;
+
+  private async fileOrder(): Promise<string[] | null> {
+    const raw = await this.getMetadata('agg_file_order').catch(() => null);
+    try { return raw ? JSON.parse(raw) : null; } catch { return null; }
+  }
+
+  // Preserve SQLite rowid tie breaks even before the search index exists.
+  private async inFileOrder(rows: SpannerNodeRow[]) {
+    return rows.length < 2 ? rows : SearchShim.ordered(rows, await this.fileOrder());
+  }
 
   /** Kick off the background shim build (idempotent). */
   startSearchShim(): void {
@@ -339,14 +351,10 @@ export class SpannerStore implements GraphStore {
         // in-memory under 250k symbols, throwaway temp file beyond — flat
         // ~15-40MB RSS either way at large scale. The only paths that skip
         // the shim are SPANNERCG_NO_SEARCH_SHIM=1 and an FTS5-less runtime.
-        const [rows, orderRaw] = await Promise.all([
+        const [rows, fileOrder] = await Promise.all([
           this.q<ShimNodeRow>(`SELECT ${NODE_COLS} FROM nodes`),
-          this.getMetadata('agg_file_order').catch(() => null),
+          this.fileOrder(),
         ]);
-        let fileOrder: string[] | null = null;
-        if (orderRaw) {
-          try { fileOrder = JSON.parse(orderRaw) as string[]; } catch { fileOrder = null; }
-        }
         const shim = SearchShim.build(rows, fileOrder);
         shim.setProjectNameTokens(this.projectNameTokens);
         return shim;
@@ -367,7 +375,7 @@ export class SpannerStore implements GraphStore {
     })();
   }
 
-  /** Await the shim, starting it lazily if attach open didn't. */
+  /** Build the shim only for operations requiring search semantics. */
   private shimQB(): Promise<SearchShim | null> {
     this.startSearchShim();
     return this.searchShimPromise!;
@@ -761,10 +769,10 @@ export class SpannerStore implements GraphStore {
   }
 
   async getNodesByName(name: string): Promise<Node[]> {
-    const shim = await this.shimQB();
+    const shim = await this.searchShimPromise;
     if (shim) return shim.qb.getNodesByName(name);
     const rows = await this.q<SpannerNodeRow>(
-      `SELECT ${NODE_COLS} FROM nodes WHERE name = @n`,
+      `SELECT ${NODE_COLS} FROM nodes WHERE name = @n ORDER BY file_path, start_line, kind, id`,
       { n: name }
     );
     return rows.map(rowToNode);
@@ -773,13 +781,13 @@ export class SpannerStore implements GraphStore {
   /** Many exact names in ONE query, grouped by name — the batched form of
    *  repeated `getNodesByName` (the per-token symbol resolution pattern). */
   async getNodesByNames(names: string[]): Promise<Map<string, Node[]>> {
-    const shim = await this.shimQB();
+    const shim = await this.searchShimPromise;
     if (shim) return new Map(names.map((n) => [n, shim.qb.getNodesByName(n)]));
     const out = new Map<string, Node[]>();
     for (const n of names) out.set(n, []);
     if (names.length === 0) return out;
     const rows = await this.q<SpannerNodeRow>(
-      `SELECT ${NODE_COLS} FROM nodes WHERE name IN UNNEST(@names)`,
+      `SELECT ${NODE_COLS} FROM nodes WHERE name IN UNNEST(@names) ORDER BY file_path, start_line, kind, id`,
       { names: [...new Set(names)] }
     );
     for (const row of rows) out.get(row.name)?.push(rowToNode(row));
@@ -788,20 +796,22 @@ export class SpannerStore implements GraphStore {
 
   /** Many lowercased names in ONE query, grouped by lowercased name. */
   async getNodesByLowerNames(lowerNames: string[]): Promise<Map<string, Node[]>> {
-    const shim = await this.shimQB();
+    const shim = await this.searchShimPromise;
     if (shim) return new Map(lowerNames.map((n) => [n, shim.qb.getNodesByLowerName(n)]));
     const out = new Map<string, Node[]>();
     for (const n of lowerNames) out.set(n, []);
     if (lowerNames.length === 0) return out;
     const rows = await this.q<SpannerNodeRow>(
       `SELECT ${NODE_COLS} FROM nodes WHERE name_lower IN UNNEST(@names)`,
-      { names: [...new Set(lowerNames)] }
+      { names: [...new Set(lowerNames.map(n => n.toLowerCase()))] }
     );
-    for (const row of rows) out.get(row.name.toLowerCase())?.push(rowToNode(row));
+    for (const row of await this.inFileOrder(rows)) out.get(sqliteFold(row.name))?.push(rowToNode(row));
     return out;
   }
 
   async getNodesByNamePrefix(prefix: string, limit = 20): Promise<Node[]> {
+    // A prefix LIMIT can cut through a same-name tie. Keep the SQLite
+    // range and row order for this non-exact search.
     const shim = await this.shimQB();
     if (shim) return shim.qb.getNodesByNamePrefix(prefix, limit);
     const rows = await this.q<SpannerNodeRow>(
@@ -812,23 +822,17 @@ export class SpannerStore implements GraphStore {
   }
 
   async getNodesByLowerName(lowerName: string): Promise<Node[]> {
-    const shim = await this.shimQB();
-    if (shim) return shim.qb.getNodesByLowerName(lowerName);
-    const rows = await this.q<SpannerNodeRow>(
-      `SELECT ${NODE_COLS} FROM nodes WHERE name_lower = @n`,
-      { n: lowerName }
-    );
-    return rows.map(rowToNode);
+    return (await this.getNodesByLowerNames([lowerName])).get(lowerName) ?? [];
   }
 
   async getNodesByQualifiedNameExact(qualifiedName: string): Promise<Node[]> {
-    const shim = await this.shimQB();
+    const shim = await this.searchShimPromise;
     if (shim) return shim.qb.getNodesByQualifiedNameExact(qualifiedName);
     const rows = await this.q<SpannerNodeRow>(
       `SELECT ${NODE_COLS} FROM nodes WHERE qualified_name = @q`,
       { q: qualifiedName }
     );
-    return rows.map(rowToNode);
+    return (await this.inFileOrder(rows)).map(rowToNode);
   }
 
   // --- edge lookups ---
@@ -1452,48 +1456,43 @@ export class SpannerStore implements GraphStore {
   }
 
   async findNodesByExactName(names: string[], options: SearchOptions = {}): Promise<SearchResult[]> {
-    const shim = await this.shimQB();
+    if (!names.length) return [];
+    const shim = await this.searchShimPromise;
     if (shim) return shim.qb.findNodesByExactName(names, options);
-    if (names.length === 0) return [];
     const { kinds, languages, limit = 50 } = options;
-    const lowered = names.map((n) => n.toLowerCase());
+    const lowered = names.map(sqliteFold);
 
-    // ONE query for pass 1 (name -> files) and ONE for pass 2 (name -> nodes),
-    // instead of two per name. Same co-location boost, same per-name limits.
+    // Both ranking passes need only the matching names. Pass one deliberately
+    // includes all languages, mirroring the SQLite co-location boost.
     const kindFilter = kinds && kinds.length > 0 ? ' AND kind IN UNNEST(@kinds)' : '';
-    const langFilter = languages && languages.length > 0 ? ' AND language IN UNNEST(@langs)' : '';
-    const params: Record<string, unknown> = { names: [...new Set(lowered)] };
-    if (kinds && kinds.length > 0) params.kinds = kinds;
-    if (languages && languages.length > 0) params.langs = languages;
-
-    const fileRows = await this.q<{ name_lower: string; file_path: string }>(
-      `SELECT DISTINCT name_lower, file_path FROM nodes
-       WHERE name_lower IN UNNEST(@names)${kindFilter}`,
+    const params: Record<string, unknown> = { names: [...new Set(lowered.map(n => n.toLowerCase()))] };
+    if (kinds?.length) params.kinds = kinds;
+    const rows = await this.q<SpannerNodeRow>(
+      `SELECT ${NODE_COLS} FROM nodes WHERE name_lower IN UNNEST(@names)${kindFilter}`,
       params
     );
     const nameToFiles = new Map<string, Set<string>>();
-    for (const n of lowered) nameToFiles.set(n, new Set());
-    for (const r of fileRows) nameToFiles.get(r.name_lower)?.add(r.file_path);
+    const byName = new Map<string, Node[]>();
+    for (const n of lowered) {
+      nameToFiles.set(n, new Set());
+      byName.set(n, []);
+    }
+    for (const row of await this.inFileOrder(rows)) {
+      const key = sqliteFold(row.name);
+      nameToFiles.get(key)?.add(row.file_path);
+      if (!languages?.length || languages.includes(row.language as Language)) byName.get(key)?.push(rowToNode(row));
+    }
     const distinctiveFiles = new Set<string>();
     for (const [, files] of nameToFiles) {
       if (files.size > 0 && files.size < 10) for (const f of files) distinctiveFiles.add(f);
     }
-
-    const nodeRows = await this.q<SpannerNodeRow>(
-      `SELECT ${NODE_COLS} FROM nodes
-       WHERE name_lower IN UNNEST(@names)${kindFilter}${langFilter}`,
-      params
-    );
-    const byName = new Map<string, Node[]>();
-    for (const n of lowered) byName.set(n, []);
-    for (const row of nodeRows) byName.get(row.name.toLowerCase())?.push(rowToNode(row));
 
     const perNameLimit = Math.max(8, Math.ceil(limit / names.length));
     const allResults: SearchResult[] = [];
     const seenIds = new Set<string>();
     for (const name of names) {
       const nameResults: SearchResult[] = [];
-      for (const node of (byName.get(name.toLowerCase()) ?? []).slice(0, Math.max(perNameLimit * 3, 50))) {
+      for (const node of (byName.get(sqliteFold(name)) ?? []).slice(0, Math.max(perNameLimit * 3, 50))) {
         if (seenIds.has(node.id)) continue;
         nameResults.push({ node, score: 1.0 + (distinctiveFiles.has(node.filePath) ? 20 : 0) });
       }
