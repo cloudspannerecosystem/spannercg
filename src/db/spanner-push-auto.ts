@@ -36,6 +36,7 @@ import { QueryBuilder } from './queries';
 import { SpannerStore, SpannerStoreOptions } from './spanner-store';
 import { serializePushWorkerProfile, toConnectionProfile } from './connection-profile';
 import {
+  clearPublishedDirtySet,
   computePushDiff,
   pushFileSlabs,
   pushFileContents,
@@ -165,6 +166,7 @@ export async function pushGraphToSpannerAuto(opts: {
       };
     }
 
+    await store.setMetadata('push_manifest_job', ''); // Unclaimed writes invalidate the fused writer's checkpoint.
     const rawQ = raw as unknown as Parameters<typeof pushFileSlabs>[0];
     const rowsPlanned = estimateRows(rawQ, allChanged, diff.localByPath.size);
     const plan = planFromEnv(rowsPlanned);
@@ -228,7 +230,7 @@ export async function pushGraphToSpannerAuto(opts: {
       edgesRestored = await restoreIncomingEdges(rawQ, store, changedNodeIds, changedSet);
     }
 
-    try { queries.setMetadata('push_dirty_files', '[]'); } catch { /* advisory */ }
+    clearPublishedDirtySet(raw, diff);
     await stampMetadata(store, queries, projectRoot, undefined, { storeSource });
 
     return {

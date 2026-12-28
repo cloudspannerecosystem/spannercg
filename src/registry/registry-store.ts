@@ -417,10 +417,12 @@ export class RegistryStore {
   }
 
   /** The repo's receipt wall: path → fingerprint, one strong read. */
-  async getRegistryFiles(repoId: string): Promise<Map<string, string>> {
+  async getRegistryFiles(repoId: string, paths?: readonly string[]): Promise<Map<string, string>> {
+    if (paths?.length === 0) return new Map();
     const rows = await this.q<{ file_path: string; fingerprint: string }>(
-      'SELECT file_path, fingerprint FROM registry_files WHERE repo_id = @repo',
-      { repo: repoId }
+      'SELECT file_path, fingerprint FROM registry_files WHERE repo_id = @repo' +
+        (paths ? ' AND file_path IN UNNEST(@paths)' : ''),
+      paths ? { repo: repoId, paths: [...new Set(paths)] } : { repo: repoId }
     );
     return new Map(rows.map((r) => [r.file_path, r.fingerprint]));
   }
