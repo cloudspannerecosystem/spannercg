@@ -1279,7 +1279,8 @@ export class ToolHandler {
    *  ambiguous names and a missing router raise RepoGuidanceError — a
    *  success-shaped list the agent corrects from in one round trip. */
   private async getRepoGraph(repo: string): Promise<CodeGraph> {
-    if (!this.repoRouter) {
+    const router = this.repoRouter;
+    if (!router) {
       throw new RepoGuidanceError(
         `Cross-repo queries aren't available here — this spannercg server isn't bound to a shared ` +
         `instance. Query the local project (omit \`repo\`), or point the server at an instance ` +
@@ -1288,14 +1289,15 @@ export class ToolHandler {
     }
     let res;
     try {
-      res = await this.repoRouter.resolve(repo);
+      res = await router.resolve(repo);
     } catch (err) {
       // Registry unreachable → environmental, not a malfunction. Success-shaped
       // so the agent retries later instead of abandoning the toolset.
       if (err instanceof RegistryUnavailableError) {
+        if (repo.includes('::')) throw new RepoGuidanceError(err.message);
         const detail = err.message ? `\n${err.message}` : '';
         throw new RepoGuidanceError(
-          `Can't reach the shared instance (${this.repoRouter.instanceLabel}) to look up "${repo}" right now — ` +
+          `Can't reach the shared instance (${router.instanceLabel}) to look up "${repo}" right now — ` +
           `the registry is unavailable. The local project still works; retry the cross-repo query shortly.${detail}`
         );
       }
@@ -1303,7 +1305,7 @@ export class ToolHandler {
     }
     if (res.ok) {
       try {
-        return await this.repoRouter.open(res.repo);
+        return await router.open(res.repo);
       } catch (err) {
         // The repo resolves, but its graph isn't servable yet — never created,
         // mid-first-push, or being rebuilt (schema_version not stamped). An
@@ -1312,22 +1314,25 @@ export class ToolHandler {
         // tool with an "internal error". A raw backend outage (SpannerBackendError)
         // rethrows and is handled success-shaped by execute's own catch.
         if (err instanceof SpannerBackendError) throw err;
+        if (res.repo.catalog) throw new RepoGuidanceError(
+          `Unable to open "${res.repo.repoId}". Verify graph access and publication status in that catalog.`
+        );
         throw new RepoGuidanceError(
-          `"${res.repo.repoId}" is on instance ${this.repoRouter.instanceLabel} but isn't servable right now — ` +
+          `"${res.repo.repoId}" is on instance ${router.instanceLabel} but isn't servable right now — ` +
           `it's likely mid-index or being rebuilt. Try again shortly; spannercg_list_repos shows what's ready.`
         );
       }
     }
     if (res.reason === 'ambiguous') {
       throw new RepoGuidanceError(
-        `"${repo}" matches more than one repo on instance ${this.repoRouter.instanceLabel} — pass one of:\n` +
+        `"${repo}" matches more than one repo on instance ${router.instanceLabel} — pass one of:\n` +
         formatRepoList(res.candidates)
       );
     }
     throw new RepoGuidanceError(
       res.candidates.length === 0
-        ? `Instance ${this.repoRouter.instanceLabel} has no indexed repos yet.`
-        : `No repo "${repo}" on instance ${this.repoRouter.instanceLabel}. It serves:\n` +
+        ? `Instance ${router.instanceLabel} has no indexed repos yet.`
+        : `No repo "${repo}" on instance ${router.instanceLabel}. It serves:\n` +
           formatRepoList(res.candidates)
     );
   }
@@ -1666,7 +1671,9 @@ export class ToolHandler {
       // a worker (whose read connection has no watcher). It also skips the
       // auto-banner wrapper to avoid duplicating its own pending-files section.
       if (toolName === 'spannercg_status') {
-        return await this.handleStatus(args);
+        return await (this.repoRouter && args.repo
+          ? this.repoRouter.withRequest(() => this.handleStatus(args))
+          : this.handleStatus(args));
       }
 
       // Read tools: off-load the CPU-heavy dispatch to the worker pool when one
@@ -1691,6 +1698,8 @@ export class ToolHandler {
       const result = (!crossRepo && this.queryPool && this.queryPool.healthy && this.queryPool.ready)
         ? await this.queryPool.run(toolName, args)
         : await this.executeReadTool(toolName, args);
+      // The local checkout's watcher and worktree say nothing about a routed graph.
+      if (crossRepo) return result;
       const withWorktree = await this.withWorktreeNotice(result, args.projectPath as string | undefined);
       return await this.withStalenessNotice(withWorktree, args.projectPath as string | undefined);
     } catch (err) {
@@ -1747,7 +1756,9 @@ export class ToolHandler {
    */
   async executeReadTool(toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
     try {
-      return await this.dispatchTool(toolName, args);
+      return await (this.repoRouter && args.repo
+        ? this.repoRouter.withRequest(() => this.dispatchTool(toolName, args))
+        : this.dispatchTool(toolName, args));
     } catch (err) {
       if (err instanceof NotIndexedError) {
         return this.textResult(err.message);
@@ -1775,6 +1786,15 @@ export class ToolHandler {
     }
   }
 
+  /** Reset the search memo on the graph the handler will actually use.
+   * An eager lookup here and a second lookup inside the handler could silently
+   * retry a denied request or switch catalogs after a configuration reload. */
+  private async getReadGraph(args: Record<string, unknown>): Promise<CodeGraph> {
+    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    (cg.getRemoteGraphOps?.() as unknown as { beginRequest?: () => void } | null)?.beginRequest?.();
+    return cg;
+  }
+
   /**
    * Pure dispatch over the read tools — the switch, with no gate, no notices, no
    * allowlist/validation (the caller owns those). `spannercg_status` is handled
@@ -1782,15 +1802,6 @@ export class ToolHandler {
    * NotIndexed/PathRefusal, which {@link executeReadTool} classifies.
    */
   private async dispatchTool(toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
-    // Remote serving: per-request memo hygiene (see BatchingStore.beginRequest)
-    // — cross-request SEARCH memoization is output-affecting and, with the
-    // local search shim, saves nothing. No-op on local backends.
-    try {
-      const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
-      (cg.getRemoteGraphOps?.() as unknown as { beginRequest?: () => void } | null)?.beginRequest?.();
-    } catch {
-      // Not attached / not indexed — the tool handler below reports it.
-    }
     switch (toolName) {
       case 'spannercg_search': return await this.handleSearch(args);
       case 'spannercg_callers': return await this.handleCallers(args);
@@ -1829,7 +1840,7 @@ export class ToolHandler {
     const query = this.validateString(args.query, 'query');
     if (typeof query !== 'string') return query;
 
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     const rawKind = args.kind as string | undefined;
     // The schema enum says 'type' (what agents naturally reach for); the
     // NodeKind is 'type_alias'. Without the mapping, kind: "type" silently
@@ -1908,7 +1919,7 @@ export class ToolHandler {
     const symbol = this.validateString(args.symbol, 'symbol');
     if (typeof symbol !== 'string') return symbol;
 
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     const limit = clamp((args.limit as number) || 20, 1, 100);
     const fileFilter = typeof args.file === 'string' ? args.file : undefined;
 
@@ -1981,7 +1992,7 @@ export class ToolHandler {
     const symbol = this.validateString(args.symbol, 'symbol');
     if (typeof symbol !== 'string') return symbol;
 
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     const limit = clamp((args.limit as number) || 20, 1, 100);
     const fileFilter = typeof args.file === 'string' ? args.file : undefined;
 
@@ -2051,7 +2062,7 @@ export class ToolHandler {
     const symbol = this.validateString(args.symbol, 'symbol');
     if (typeof symbol !== 'string') return symbol;
 
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     const depth = clamp((args.depth as number) || 2, 1, 10);
     const fileFilter = typeof args.file === 'string' ? args.file : undefined;
 
@@ -3066,7 +3077,7 @@ export class ToolHandler {
     // ranking all see the same canonical spelling (Erlang `mod:fn/arity`).
     const query = normalizeQuerySpelling(rawQuery);
 
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     // One SourceProvider per call (E3 / task #54): every body read below —
     // Source Code section, dynamic-boundary scan, drift check — goes through
     // it, so bodies come from local disk when checked out and from stored
@@ -4535,7 +4546,7 @@ export class ToolHandler {
    * Handle spannercg_node
    */
   private async handleNode(args: Record<string, unknown>): Promise<ToolResult> {
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     // Bodies via the SourceProvider (E3 / task #54) — disk when checked out,
     // stored as-built content otherwise. One per call, memoised.
     const src = createSourceProvider(cg);
@@ -4947,11 +4958,12 @@ export class ToolHandler {
    */
   private async handleStatus(args: Record<string, unknown>): Promise<ToolResult> {
     let cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const routed = typeof args.repo === 'string' && !!args.repo.trim();
     // Same trick as withStalenessNotice — when an explicit projectPath
     // resolves to the same project as the default session cg, prefer the
     // default so getPendingFiles() (only populated by the default's watcher)
     // is non-empty when there are pending edits.
-    if (this.cg && cg !== this.cg) {
+    if (!routed && this.cg && cg !== this.cg) {
       try {
         if (resolvePath(this.cg.getProjectRoot()) === resolvePath(cg.getProjectRoot())) {
           cg = this.cg;
@@ -4965,7 +4977,7 @@ export class ToolHandler {
     // Queries then reflect that tree's branch, not the worktree being edited.
     // status shows the verbose, multi-line form; the read tools get the compact
     // one-liner via withWorktreeNotice. Both share the cached detection.
-    const mismatch = await this.worktreeMismatchFor(args.projectPath as string | undefined);
+    const mismatch = routed ? null : await this.worktreeMismatchFor(args.projectPath as string | undefined);
 
     const lines: string[] = [
       '**SpannerCG Status**',
@@ -4981,22 +4993,26 @@ export class ToolHandler {
       `**Database size:** ${(stats.dbSizeBytes / 1024 / 1024).toFixed(2)} MB`,
     );
 
-    // Surface the active SQLite backend (node:sqlite, Node's built-in real
-    // SQLite — full WAL + FTS5, no native build).
-    lines.push(`**Backend:** node:sqlite (Node built-in) — full WAL + FTS5`);
-
-    // Effective journal mode. 'wal' ⇒ concurrent reads never block on a writer;
-    // anything else ⇒ they can ("database is locked"). node:sqlite supports WAL
-    // everywhere, so a non-wal mode means the filesystem can't (network/
-    // virtualized mounts, WSL2 /mnt). See issue #238.
-    const journalMode = cg.getJournalMode();
-    if (journalMode === 'wal') {
-      lines.push(`**Journal mode:** wal (concurrent reads safe)`);
+    if (cg.isAttached?.()) {
+      lines.push(`**Backend:** Spanner (read-only)`);
     } else {
-      lines.push(
-        `**Journal mode:** ⚠ ${journalMode || 'unknown'} — WAL not active, so reads ` +
-        `can block on a concurrent write (WAL appears unsupported on this filesystem)`
-      );
+      // Surface the active SQLite backend (node:sqlite, Node's built-in real
+      // SQLite — full WAL + FTS5, no native build).
+      lines.push(`**Backend:** node:sqlite (Node built-in) — full WAL + FTS5`);
+
+      // Effective journal mode. 'wal' ⇒ concurrent reads never block on a writer;
+      // anything else ⇒ they can ("database is locked"). node:sqlite supports WAL
+      // everywhere, so a non-wal mode means the filesystem can't (network/
+      // virtualized mounts, WSL2 /mnt). See issue #238.
+      const journalMode = cg.getJournalMode();
+      if (journalMode === 'wal') {
+        lines.push(`**Journal mode:** wal (concurrent reads safe)`);
+      } else {
+        lines.push(
+          `**Journal mode:** ⚠ ${journalMode || 'unknown'} — WAL not active, so reads ` +
+          `can block on a concurrent write (WAL appears unsupported on this filesystem)`
+        );
+      }
     }
 
     // A newer release exists (#1243) — status is where users and agents look
@@ -5070,7 +5086,7 @@ export class ToolHandler {
    * Handle spannercg_files - get project file structure from the index
    */
   private async handleFiles(args: Record<string, unknown>): Promise<ToolResult> {
-    const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
+    const cg = await this.getReadGraph(args);
     const pathFilter = args.path as string | undefined;
     const pattern = args.pattern as string | undefined;
     const format = (args.format as 'tree' | 'flat' | 'grouped') || 'tree';

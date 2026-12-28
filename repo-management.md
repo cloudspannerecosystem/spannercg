@@ -134,6 +134,35 @@ For a compact list, run `spannercg repos`. Both commands accept `--json` for scr
 
 When you run `spannercg status` inside an onboarded checkout, the output adds a line that points at that repo's row. In a checkout that isn't onboarded yet, it points at `spannercg index` instead.
 
+## Read from several Spanner instances
+
+Keep the existing graph database per repository. When capacity or access boundaries require another instance, give it its own catalog and provision its repositories with the usual writer configuration. The reader can use additional Cloud Spanner catalogs from the same machine. This setting changes no permissions and creates no resources.
+
+Add `catalogs` to your machine's `~/.config/spannercg/config.json` (or the platform-specific configuration directory). Keep your existing default connection. Each alias needs a complete destination.
+
+```json
+{
+  "backend": "cloud",
+  "project": "engineering-prod",
+  "instance": "code-core",
+  "registryDatabase": "codegraph-registry",
+  "catalogs": {
+    "payments": {
+      "project": "payments-prod",
+      "instance": "code-payments",
+      "registryDatabase": "codegraph-registry"
+    }
+  }
+}
+```
+
+Run `spannercg explore "authorize" --repo payments::acme/checkout` or pass `"repo": "payments::acme/checkout"` to `spannercg_explore`. The prefix names a local alias. The rest must match the complete, case-sensitive repository ID. A missing alias, denied catalog read or unknown ID stops that lookup. The router never tries another instance. A successful lookup reads one registry row by primary key and opens that repository's database with the reader's existing credentials.
+
+- Bare names, suffix search, `spannercg repos`, automatic checkout attachment and writers stay on the default instance. A committed `spannercg.json` cannot add a destination.
+- Catalog aliases start with a lowercase letter and can contain up to 32 lowercase letters, digits, hyphens and underscores. Reserve `::` for explicit reader routing. Credentials never belong in this configuration.
+- Select boundaries according to who can see the catalog, including repository names, and who can read each graph. Grant readers access at those boundaries. The router cannot grant access. Avoid placing repositories with different visibility requirements in a catalog exposed to all readers.
+- Plan capacity using the current [Spanner database limits](https://cloud.google.com/spanner/quotas#database-limits). Count each catalog and each repository database. Separate instances retain independent publication and access policies.
+
 ## Inspect one repo
 
 To see one repo's details, run the following command:
