@@ -39,6 +39,13 @@ only if exactly one definition matches both the repository-relative path and
 the one-based line. Otherwise you get the broader context. The path only
 filters graph results.
 
+For repeat investigations, set `evidence` to `"list"`. Complete local source
+blocks that have room for a label end with `[source ID]`. Repeat the same
+request with `evidence` set to the ID to fetch only that block. SpannerCG
+runs the authorized query again and checks the rendered content, repository
+and path. If the block is absent or changed, rerun without `evidence`.
+There is no separate source store or lookup by arbitrary path.
+
 You don't call these tools yourself. The agent picks them up automatically after you configure it.
 
 ## Configure your agents

@@ -79,4 +79,20 @@ describe('spannercg_explore focused lookups', () => {
     fs.writeFileSync(file, '\n\n' + fs.readFileSync(file, 'utf8'));
     expect(await explore('build')).toEqual(await explore('build', false));
   });
+
+  const request = (query: string, evidence: string, focus = false) =>
+    handler.execute('spannercg_explore', { query, evidence, focus });
+
+  it.each([false, true])('retrieves a complete block only from the current result (focus=%s)', async focus => {
+    const listed = (await request('build', 'list', focus)).content[0].text;
+    const id = listed.match(/\[source ([\w-]{22})\]/)?.[1];
+    expect(id).toBeDefined();
+    const expanded = (await request('build', id!, focus)).content[0].text;
+    expect(expanded).toContain('flow.ts');
+    expect(expanded).toContain('export function build()');
+    expect(listed).toContain(expanded.slice(expanded.indexOf('\n') + 1));
+    expect((await request('build', '../../flow.ts', focus)).isError).toBe(true);
+    fs.appendFileSync(path.join(root, 'flow.ts'), '\n// shifted checkout');
+    expect((await request('build', id!, focus)).isError).toBe(true);
+  });
 });

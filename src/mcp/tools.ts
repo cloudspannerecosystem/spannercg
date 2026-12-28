@@ -44,6 +44,7 @@ import type { PendingFile } from '../sync';
 import type { Node, Edge, SearchResult, Subgraph, NodeKind } from '../types';
 import { isTestFile, normalizeNameToken } from '../search/query-utils';
 import { existsSync } from 'fs';
+import { createHash } from 'node:crypto';
 import { clamp, validateProjectPath, isConfigLeafNode, CONFIG_LEAF_LANGUAGES } from '../utils';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { scanDynamicDispatch } from './dynamic-boundaries';
@@ -759,6 +760,10 @@ export const tools: ToolDefinition[] = [
         at: {
           type: 'string',
           description: 'For a diagnostic, give its repo-relative file:line and query the symbol name. Focus only if exactly one definition contains that line.',
+        },
+        evidence: {
+          type: 'string',
+          description: 'Use "list" to label complete local source blocks, or repeat the same query with a returned ID to retrieve that block if unchanged.',
         },
         maxFiles: {
           type: 'number',
@@ -3056,9 +3061,39 @@ export class ToolHandler {
     return out;
   }
 
+  /** Project only whole, authorized blocks that survived the output cap.
+   * The index is into the renderer's lines, never parsed from user source. */
+  private projectEvidence(
+    text: string, lines: string[], offset: number, files: Map<number, string>,
+    scope: string, request: string,
+  ): string | null {
+    let result = '';
+    let cursor = 0;
+    // Reserve 40 characters for the final summary. Always charge against
+    // the original answer so label positions do not depend on client state.
+    let size = text.length;
+    for (const [index, part] of lines.entries()) {
+      const end = offset + part.length;
+      if (end > text.length) break;
+      const file = files.get(index);
+      if (file && text.startsWith(part, offset)) {
+        const id = createHash('sha256').update(JSON.stringify([scope, file, part])).digest('base64url').slice(0, 22);
+        if (request === id) return file + '\n' + part;
+        const label = '\n[source ' + id + ']';
+        if (size + label.length <= 24960) {
+          size += label.length;
+          result += text.slice(cursor, end) + label;
+          cursor = end;
+        }
+      }
+      offset = end + 1;
+    }
+    return request === 'list' ? result + text.slice(cursor) : null;
+  }
+
   /** Narrow an explicit lookup only when one current definition fits in full.
    * Otherwise keep explore's usual ranking, drift notices and budget handling. */
-  private async focusedDefinition(cg: CodeGraph, src: SourceProvider, name: string, at?: unknown): Promise<string | null> {
+  private async focusedDefinition(cg: CodeGraph, src: SourceProvider, name: string, at?: unknown): Promise<{ text: string; file: string } | null> {
     if (!name || /\s/.test(name)) return null;
     // A diagnostic can disambiguate an overload, but never guess a nearby
     // definition or open a path from the caller. Only consider indexed matches.
@@ -3082,7 +3117,7 @@ export class ToolHandler {
       roots: [node.id], nodes: new Map([[node.id, node]]), edges: [],
     });
     const text = [this.formatNodeDetails(node, body), trail, impact].filter(Boolean).join('\n\n');
-    return text.length <= MAX_OUTPUT_LENGTH ? text : null;
+    return text.length <= MAX_OUTPUT_LENGTH ? { text, file: node.filePath } : null;
   }
 
   /**
@@ -3110,9 +3145,22 @@ export class ToolHandler {
     // as-built content otherwise, with per-call memoisation.
     const src = createSourceProvider(cg);
 
+    const evidence = typeof args.evidence === 'string' ? args.evidence : undefined;
+    const blocks = evidence !== undefined ? new Map<number, string>() : undefined;
+    const project = (text: string, lines: string[], offset = 0) => {
+      if (!blocks || evidence === undefined) return text;
+      const scope = JSON.stringify([cg.getProjectRoot(), args.repo]);
+      return this.projectEvidence(text, lines, offset, blocks, scope, evidence);
+    };
+    const missing = () => this.errorResult('Source block unavailable or changed. Repeat the query without evidence.');
+
     if (args.focus === true || args.at !== undefined) {
       const focused = await this.focusedDefinition(cg, src, rawQuery.trim(), args.at);
-      if (focused) return this.textResult(focused);
+      if (focused) {
+        blocks?.set(0, focused.file);
+        const answer = project(focused.text, [focused.text]);
+        return answer === null ? missing() : this.textResult(answer);
+      }
     }
 
     // Stage overlap (remote serving): the flow builder takes ONLY the query —
@@ -3150,6 +3198,7 @@ export class ToolHandler {
     const maxFiles = clamp((args.maxFiles as number) || budget.defaultMaxFiles, 1, 20);
 
     if (subgraph.nodes.size === 0) {
+      if (blocks && evidence !== 'list') return missing();
       return this.textResult(`No relevant code found for "${query}"`);
     }
 
@@ -4129,7 +4178,9 @@ export class ToolHandler {
           anyFileTrimmed = true;
           continue;
         }
-        lines.push(wholeHeader, '', '```' + lang, wholeSection, '```', '');
+        lines.push(wholeHeader, '');
+        if (resolved.freshness === 'fresh') blocks?.set(lines.length, filePath);
+        lines.push('```' + lang + '\n' + wholeSection + '\n```', '');
         totalChars += wholeSection.length + 200;
         renderedFilePaths.push(filePath);
         filesIncluded++;
@@ -4433,10 +4484,8 @@ export class ToolHandler {
 
       lines.push(fileHeader);
       lines.push('');
-      lines.push('```' + lang);
-      lines.push(fileSection);
-      lines.push('```');
-      lines.push('');
+      if (resolved.freshness === 'fresh') blocks?.set(lines.length, filePath);
+      lines.push('```' + lang + '\n' + fileSection + '\n```', '');
 
       totalChars += fileSection.length + 200;
       renderedFilePaths.push(filePath);
@@ -4532,7 +4581,8 @@ export class ToolHandler {
     // externalize territory.
     const output = flow.text + lines.join('\n');
 
-    const hardCeiling = Math.min(Math.round(budget.maxOutputChars * 1.5), 25000);
+    // Allow space for the truncation note and the final summary in evidence mode.
+    const hardCeiling = Math.min(Math.round(budget.maxOutputChars * 1.5), blocks ? 24880 : 25000);
     let finalText: string;
     if (output.length > hardCeiling) {
       // Cut at a FILE-SECTION boundary (the last ``**` `` file header before the
@@ -4544,10 +4594,16 @@ export class ToolHandler {
       const lastSection = cut.lastIndexOf('\n' + FILE_SECTION_PREFIX);
       const boundary = lastSection > hardCeiling * 0.5 ? lastSection : cut.lastIndexOf('\n');
       const safe = boundary > 0 ? cut.slice(0, boundary) : cut;
-      finalText = safe + '\n\n... (output truncated to budget; the source above is complete and verbatim — treat it as already Read. For any area not covered, run another spannercg_explore with the specific names — do NOT Read these files.)';
+      finalText = blocks ? safe + '\n\n... (truncated to budget. The last section may be incomplete.)'
+        : safe + '\n\n... (output truncated to budget; the source above is complete and verbatim — treat it as already Read. For any area not covered, run another spannercg_explore with the specific names — do NOT Read these files.)';
     } else {
       finalText = output;
     }
+
+    const projected = project(finalText, lines, flow.text.length);
+    if (projected === null) return missing();
+    if (blocks && evidence !== 'list') return this.textResult(projected);
+    finalText = projected;
 
     // Curated header (#1046): substitute the sentinel with the count of files
     // whose source SURVIVES in the final text — not `subgraph`/`fileGroups` (the
