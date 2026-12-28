@@ -30,6 +30,7 @@ import {
   type RegistryJobEventRow,
 } from '../registry/registry-store';
 import { SpannerStore } from '../db/spanner-store';
+import { readStatusSummary } from '../registry/status-summary';
 import {
   DEFAULT_OMNI_ENDPOINT,
   fromConnectionProfile,
@@ -128,9 +129,10 @@ function toJobSummary(row: RegistryJobRow, nowMs: number): JobSummary {
 /** Terminal job states never carry a live heartbeat. */
 const TERMINAL = new Set(['DONE', 'FAILED', 'ABANDONED']);
 
-async function buildRepo(row: RegistryRepoRow, src: PortalSources): Promise<RepoSummary> {
+async function buildRepo(row: RegistryRepoRow, src: PortalSources, overview: boolean): Promise<RepoSummary> {
   const { nowMs } = src;
-  const jobRows = await src.listRecentJobs(row.repo_id).catch(() => [] as RegistryJobRow[]);
+  const published = overview ? readStatusSummary(row) : null;
+  const jobRows = published ? [] : await src.listRecentJobs(row.repo_id).catch(() => [] as RegistryJobRow[]);
   const jobs = jobRows.map((j) => toJobSummary(j, nowMs));
 
   // The active (non-terminal) job, else the most recent — it drives status +
@@ -153,17 +155,17 @@ async function buildRepo(row: RegistryRepoRow, src: PortalSources): Promise<Repo
   // Last successful index — freshness anchor.
   const lastDone = jobs.find((j) => j.state === 'DONE') ?? null;
 
-  const sample = await src.sampleGraph(row).catch(() => null);
+  const sample = published ? null : await src.sampleGraph(row).catch(() => null);
   const stats = sample?.stats ?? null;
 
   // "Last successful index" anchors freshness — null when nothing ever
   // committed. The graph's own MAX(indexed_at) only fills a completed job whose
   // finished_at is missing; it never invents a timestamp for a 'never' repo.
-  const indexedAtMs = lastDone ? (lastDone.finishedAtMs ?? sample?.indexedAtMs ?? null) : null;
+  const indexedAtMs = published?.indexedAtMs ?? (lastDone ? (lastDone.finishedAtMs ?? sample?.indexedAtMs ?? null) : null);
   const activeHeartbeat = active?.heartbeatAgeSec ?? null;
 
   const status: RepoStatus = deriveStatus({
-    latestState: latest?.state ?? null,
+    latestState: published ? 'DONE' : latest?.state ?? null,
     heartbeatAgeSec: activeHeartbeat,
     indexedAtMs,
     nowMs,
@@ -177,7 +179,7 @@ async function buildRepo(row: RegistryRepoRow, src: PortalSources): Promise<Repo
   // scip / total-of-scoped (valkey: 80.9% vs a misleading 62.9% over all
   // edges). The ratio bar renders the same rows, so bar and headline agree.
   const verifiableEdges = prov.reduce((s, p) => s + p.count, 0);
-  const compilerVerifiedPct = verifiableEdges > 0 ? pct(scipEdges, verifiableEdges) : null;
+  const compilerVerifiedPct = published ? published.verified : pct(scipEdges, verifiableEdges);
   // Resolved references = every edge that came from resolving a name usage:
   // ALL kinds except the purely-structural `contains` (parent→child, which
   // never went through resolution and has no unresolved counterpart). The old
@@ -195,25 +197,26 @@ async function buildRepo(row: RegistryRepoRow, src: PortalSources): Promise<Repo
   const languages = row.languages ?? [];
 
   // ── scale + shape ──
-  const nodes = stats?.nodeCount ?? 0;
-  const edges = stats?.edgeCount ?? 0;
-  const files = stats?.fileCount ?? 0;
+  const nodes = published?.nodes ?? stats?.nodeCount ?? 0;
+  const edges = published?.edges ?? stats?.edgeCount ?? 0;
+  const files = published?.files ?? stats?.fileCount ?? 0;
   const nodesByKind = stats
     ? Object.entries(stats.nodesByKind).map(([kind, count]) => ({ kind, count })).sort((a, b) => b.count - a.count)
     : [];
   const edgesByKind = stats
     ? Object.entries(stats.edgesByKind).map(([kind, count]) => ({ kind, count })).sort((a, b) => b.count - a.count)
     : [];
-  const filesByLanguage = stats
-    ? Object.entries(stats.filesByLanguage).map(([language, f]) => ({ language, files: f })).sort((a, b) => b.files - a.files)
-    : [];
+  const filesByLanguage = Object.entries(published?.languages ?? stats?.filesByLanguage ?? {})
+    .map(([language, f]) => ({ language, files: f })).sort((a, b) => b.files - a.files);
 
   return {
+    ...(published && { overviewOnly: true as const }),
     identity: {
       repoId: row.repo_id,
       gitRemote: row.git_remote,
       defaultBranch: row.default_branch,
       graphDatabase: row.graph_database,
+      updatedAt: row.updated_at,
       languages,
       artifactPolicy: row.artifact_policy,
       extractorVersion: row.extractor_version,
@@ -263,9 +266,14 @@ async function buildRepo(row: RegistryRepoRow, src: PortalSources): Promise<Repo
 }
 
 /** Assemble the whole snapshot from injected reads. Pure of any Spanner client. */
-export async function buildPortalData(src: PortalSources): Promise<PortalData> {
+export async function buildPortalData(src: PortalSources, overview = false): Promise<PortalData> {
   const rows = await src.listRepos();
-  const repos = await Promise.all(rows.map((r) => buildRepo(r, src)));
+  // Legacy, failed and in-flight rows need live reads. Bound open graph clients
+  // even on a completely unmigrated fleet and preserve registry order.
+  const repos: RepoSummary[] = [];
+  for (let i = 0; i < rows.length; i += 8) {
+    repos.push(...await Promise.all(rows.slice(i, i + 8).map((r) => buildRepo(r, src, overview))));
+  }
 
   const reposByStatus = {
     indexing: 0, healthy: 0, stale: 0, failed: 0, never: 0, wedged: 0,
@@ -303,10 +311,14 @@ export async function buildPortalData(src: PortalSources): Promise<PortalData> {
  *  build the snapshot. `nowMs` is injected so the caller stamps a single clock
  *  across the whole snapshot. */
 export async function collectPortalData(
-  cfg: { registry: RegistryConfig; project: string | null; nowMs: number },
+  cfg: {
+    registry: RegistryConfig; project: string | null; nowMs: number;
+    repoId?: string; overview?: boolean; limit?: number; after?: string;
+  },
 ): Promise<PortalData> {
   const registry = RegistryStore.open(cfg.registry);
   const isOmni = isOmniConfig(cfg.registry);
+  let page: PortalData['page'];
   const sources: PortalSources = {
     instance: {
       backend: isOmni ? 'omni' : 'cloud',
@@ -318,13 +330,28 @@ export async function collectPortalData(
       processingUnits: null,
     },
     nowMs: cfg.nowMs,
-    listRepos: () => registry.listRepos(),
+    listRepos: async () => {
+      if (cfg.repoId !== undefined) {
+        const row = await registry.getRepo(cfg.repoId);
+        return row ? [row] : [];
+      }
+      if (cfg.limit !== undefined || cfg.after !== undefined) {
+        const limit = cfg.limit ?? 100;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new RangeError('Expected --limit between 1 and 1000');
+        const rows = await registry.listStatusPage(cfg.after ?? '', limit + 1);
+        page = { limit, nextAfter: rows.length > limit ? rows[limit - 1]!.repo_id : null };
+        return rows.slice(0, limit);
+      }
+      return registry.listRepos(cfg.overview);
+    },
     listRecentJobs: (repoId) => registry.listRecentJobs(repoId),
     getJobEvents: (repoId, jobId) => registry.getJobEvents(repoId, jobId),
     sampleGraph: (repo) => sampleGraphDb(repo, cfg.registry),
   };
   try {
-    return await buildPortalData(sources);
+    const data = await buildPortalData(sources, !!cfg.overview && cfg.repoId === undefined);
+    if (page) data.page = page;
+    return data;
   } finally {
     await registry.close().catch(() => {});
   }
@@ -342,6 +369,7 @@ async function sampleGraphDb(
     store = SpannerStore.open({
       ...fromConnectionProfile(toConnectionProfile(reg)),
       database: repo.graph_database,
+      repoId: repo.repo_id,
     });
     const [stats, unresolvedRefs, unresolvedDistinct, topUnresolvedRefs, prov, dominant, indexedAtMs, schemaRaw] = await Promise.all([
       store.getStats(),

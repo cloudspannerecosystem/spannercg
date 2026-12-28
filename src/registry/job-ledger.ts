@@ -20,6 +20,7 @@
  * every remote write happens inside the claimed window. The platform runner
  * will claim before cloning, per §4.6.
  */
+import { releaseTransaction } from '../db/spanner-client';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 import type { RegistryStore } from './registry-store';
@@ -29,11 +30,15 @@ export interface JobHandle {
   jobId: string;
   epoch: number;
   ttlMs: number;
+  supportsSummary?: boolean;
 }
 
 export type ClaimResult =
   | { claimed: true; handle: JobHandle; adopted: boolean; plannedHeal: string[] }
   | { claimed: false; reason: 'writer-active' | 'artifact-required' };
+
+// Reserved non-UUID marker. A shared purge spans multiple transactions.
+export const SHARED_PURGE = 'purging-shared-graph';
 
 export const DEFAULT_JOB_TTL_MS = 300_000;
 
@@ -62,6 +67,7 @@ export class JobLedger {
     kind: 'index' | 'sync';
     targetSha: string | null;
     artifactCarried: boolean;
+    expected?: { database: string; head: string | null };
     artifactUri?: string;
     corpusHash?: string;
   }): Promise<ClaimResult> {
@@ -69,19 +75,30 @@ export class JobLedger {
     const ttlMs = this.ttlMs;
     return this.store.runTransaction<ClaimResult>(async (txn) => {
       const [repoRows] = await txn.run({
-        sql: `SELECT writer_epoch, active_job_id, head_sha, artifact_policy,
-                     CURRENT_TIMESTAMP() AS now FROM repos WHERE repo_id = @repo`,
+        sql: `SELECT r.*, CURRENT_TIMESTAMP() AS now FROM repos r WHERE r.repo_id = @repo`,
         params: { repo: repoId },
         json: true,
       });
       const repo = repoRows[0] as
-        | { writer_epoch: number; active_job_id: string | null; head_sha: string | null; artifact_policy: string; now: string }
+        | { graph_database: string; writer_epoch: number; active_job_id: string | null; head_sha: string | null; artifact_policy: string; now: string }
         | undefined;
-      if (!repo) { txn.end(); throw new Error(`repo '${repoId}' is not registered (ensureRepo first)`); }
+      if (!repo) { await releaseTransaction(txn); throw new Error(`repo '${repoId}' is not registered (ensureRepo first)`); }
+
+      if (opts.expected && (repo.graph_database !== opts.expected.database || repo.head_sha !== opts.expected.head)) {
+        await releaseTransaction(txn);
+        throw new Error('Repository changed before the writer claim. Retry the push.');
+      }
+      if (repo.active_job_id === SHARED_PURGE) {
+        await releaseTransaction(txn);
+        return { claimed: false, reason: 'writer-active' };
+      }
+
+      // Older registries can still publish without the optional status columns.
+      const supportsSummary = 'status_summary' in repo && 'status_published_at' in repo;
 
       // Guards before any write (§4.6 creation).
       if (repo.artifact_policy === 'required' && !artifactCarried) {
-        txn.end();
+        await releaseTransaction(txn);
         return { claimed: false, reason: 'artifact-required' };
       }
       // NOTE on F16 (older-sha refusal): the registry cannot ORDER git shas
@@ -108,13 +125,13 @@ export class JobLedger {
           if (fresh) {
             if (repo.active_job_id === jobId) {
               // §4.1 2a: our own ambiguous claim landed — adopt it.
-              txn.end();
+              await releaseTransaction(txn);
               return {
                 claimed: true, adopted: true, plannedHeal: [],
-                handle: { repoId, jobId, epoch: Number(active!.epoch), ttlMs },
+                handle: { repoId, jobId, epoch: Number(active!.epoch), ttlMs, supportsSummary },
               };
             }
-            txn.end();
+            await releaseTransaction(txn);
             return { claimed: false, reason: 'writer-active' };
           }
           // Stale: take over. Mark ABANDONED + event; collect its plan.
@@ -154,7 +171,7 @@ export class JobLedger {
         updated_at: 'spanner.commit_timestamp()',
       });
       await txn.commit();
-      return { claimed: true, adopted: false, plannedHeal, handle: { repoId, jobId, epoch, ttlMs } };
+      return { claimed: true, adopted: false, plannedHeal, handle: { repoId, jobId, epoch, ttlMs, supportsSummary } };
     });
   }
 
@@ -189,7 +206,7 @@ export class JobLedger {
       });
       const row = rows[0] as { state: string; epoch: number; writer_epoch: number } | undefined;
       if (!row || Number(row.epoch) !== handle.epoch || Number(row.writer_epoch) !== handle.epoch || !expected.includes(row.state)) {
-        txn.end();
+        await releaseTransaction(txn);
         return false;
       }
       await mutate(txn, row.state);
@@ -266,7 +283,7 @@ export class JobLedger {
         });
         const row = rows[0] as { epoch: number; writer_epoch: number } | undefined;
         if (!row || Number(row.epoch) !== handle.epoch || Number(row.writer_epoch) !== handle.epoch) {
-          txn.end();
+          await releaseTransaction(txn);
           return false;
         }
         txn.upsert('job_planned_files', chunk.map((p, k) => ({
@@ -311,12 +328,16 @@ export class JobLedger {
    * transaction, then advance head_sha, self-configure artifact_policy on
    * the first artifact-carrying DONE, clear active_job_id, flip DONE.
    */
-  async commitPoint(handle: JobHandle, opts: { targetSha: string | null; artifactCarried: boolean }): Promise<boolean> {
+  async commitPoint(handle: JobHandle, opts: { targetSha: string | null; artifactCarried: boolean; summary?: string }): Promise<boolean> {
     return this.predicated(handle, 'PUSH_REGISTRY', async (txn, current) => {
       const repoUpdate: Record<string, unknown> = {
         repo_id: handle.repoId, active_job_id: null, updated_at: 'spanner.commit_timestamp()',
       };
       if (opts.targetSha) repoUpdate.head_sha = opts.targetSha;
+      if (handle.supportsSummary) {
+        repoUpdate.status_summary = opts.summary ?? null;
+        repoUpdate.status_published_at = opts.summary ? 'spanner.commit_timestamp()' : null;
+      }
       if (opts.artifactCarried) {
         const [rows] = await txn.run({
           sql: 'SELECT artifact_policy FROM repos WHERE repo_id = @repo',

@@ -11,6 +11,7 @@
  * clean shutdown. Uses an ephemeral port (0) and a fake collector, so no
  * Spanner and no fixed port.
  */
+import { runInNewContext } from 'node:vm';
 import { describe, it, expect, afterEach } from 'vitest';
 import { startDashboard, type DashboardHandle } from '../src/portal/dashboard';
 import type { PortalData, RepoSummary } from '../src/portal/types';
@@ -132,6 +133,74 @@ describe('GET /api/search + /api/suggest', () => {
   type Suggest = NonNullable<Parameters<typeof startDashboard>[0]['suggest']>;
   const start = (search?: Search, suggest?: Suggest) =>
     startDashboard({ port: 0, collect: async () => fixtureWithRepo(), search, suggest });
+
+  it('loads only the expanded card and rejects unknown repo IDs before collecting', async () => {
+    const reads: Array<string | undefined> = [];
+    handle = await startDashboard({
+      port: 0,
+      collect: async (repoId) => {
+        reads.push(repoId);
+        const data = fixtureWithRepo();
+        if (!repoId) data.repos[0]!.overviewOnly = true;
+        return data;
+      },
+    });
+    const html = await (await fetch(handle.url)).text();
+    expect(html).toContain('data-repo="valkey"');
+    expect(html).not.toContain('Latest run');
+    expect((await fetch(handle.url + 'api/detail?repo=unknown')).status).toBe(404);
+    expect(reads).toEqual([undefined]);
+    const detail = await (await fetch(handle.url + 'api/detail?repo=valkey')).text();
+    expect(detail).toContain('class="card-detail" open');
+    expect(detail).toContain('Latest run');
+    expect(reads).toEqual([undefined, 'valkey']);
+  });
+
+  it('passes the repo and current publication when two repos share a database', async () => {
+    const data = fixtureWithRepo();
+    data.repos.push(repoFixture('other'));
+    for (const row of data.repos) {
+      row.identity.graphDatabase = 'shared:pool-a';
+      row.identity.updatedAt = '1';
+    }
+    handle = await startDashboard({
+      port: 0, cacheMs: 0, collect: async () => data,
+      hint: async (db, { repoId, updatedAt }) => ({ symbol: `${db}/${repoId}/${updatedAt}` }),
+    });
+    for (const repo of ['other', 'valkey']) {
+      const res = await fetch(handle.url + 'api/hint?repo=' + repo);
+      expect(await res.json()).toEqual({ symbol: 'shared:pool-a/' + repo + '/1' });
+    }
+    data.repos[0]!.identity.updatedAt = '2';
+    const next = await fetch(handle.url + 'api/hint?repo=valkey');
+    expect(await next.json()).toEqual({ symbol: 'shared:pool-a/valkey/2' });
+  });
+
+  it('discards a search response arriving after a repository switch', async () => {
+    handle = await start(async () => emptyResult);
+    const html = await (await fetch(handle.url)).text();
+    const from = html.indexOf("var f=document.getElementById('xf')");
+    const script = '(function(){' + html.slice(from, html.indexOf('</script>', from));
+    class Element extends EventTarget {
+      style = {}; value = ''; textContent = ''; hidden = false;
+    }
+    const elements: Record<string, Element> = {};
+    const el = (id: string) => elements[id] ??= new Element();
+    const document = Object.assign(new EventTarget(), { getElementById: el });
+    runInNewContext(script, {
+      document, window: new EventTarget(), clearTimeout,
+      fetch: async () => ({ json: async () => emptyResult }),
+    });
+    el('xr').value = 'valkey';
+    el('xq').value = 'dictFind';
+    el('xf').dispatchEvent(new Event('submit'));
+    expect(el('xs').textContent).toContain('valkey');
+    el('xr').value = 'other';
+    el('xr').dispatchEvent(new Event('change'));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(el('xp').hidden).toBe(true);
+    expect(el('xs').textContent).toBe('');
+  });
 
   it('search runs the injected runner with the repo GRAPH DATABASE; the page shows the bar', async () => {
     const seen: string[] = [];

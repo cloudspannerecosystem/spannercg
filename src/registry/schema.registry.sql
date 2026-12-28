@@ -22,6 +22,8 @@ CREATE TABLE repos (
   artifact_policy   STRING(16) NOT NULL DEFAULT ('optional'),
   writer_epoch      INT64 NOT NULL,
   active_job_id     STRING(64),
+  status_summary    STRING(MAX),
+  status_published_at TIMESTAMP OPTIONS (allow_commit_timestamp = true),
   updated_at        TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
 ) PRIMARY KEY (repo_id);
 
