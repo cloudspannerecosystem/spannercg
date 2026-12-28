@@ -71,3 +71,21 @@ it('withholds receipts from an interrupted consumer publication even when the SH
     expect(graph.close).toHaveBeenCalledTimes(2);
   } finally { router.closeAll(); vi.restoreAllMocks(); }
 });
+
+it('does not attribute one database read to two different repo identities or commits', async () => {
+  for (const mismatch of [{ head_sha: '456' }, { head_sha: null }, { repo_id: 'another-shop' }]) {
+    const probe = vi.fn(read);
+    const result = await renderConsumers(roots, [row, { ...row, ...mismatch }], probe);
+    expect(probe).not.toHaveBeenCalled();
+    expect(result).toContain('Partial');
+    expect(result).not.toContain('order.ts');
+  }
+});
+
+it('isolates malformed detail from valid consumers and flags incomplete evidence', async () => {
+  const broken = { ...row, repo_id: 'broken', graph_database: 'cg-broken', sites: '[null]' };
+  const result = await renderConsumers(roots, [broken, row], read);
+  expect(result).toContain('Partial');
+  expect(result).toContain('order.ts:3');
+  expect(result).not.toContain('broken');
+});

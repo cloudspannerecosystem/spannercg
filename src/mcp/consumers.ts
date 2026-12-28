@@ -12,7 +12,7 @@ function sites(row: ConsumerRow): RefSite[] {
   if (row.version_ref && row.sites) {
     const values: RefSite[] = JSON.parse(row.sites);
     if (!Array.isArray(values) || !values.length ||
-        values.some(s => typeof s.nodeId !== 'string' || typeof s.version !== 'string' ||
+        values.some(s => !s || typeof s.nodeId !== 'string' || typeof s.version !== 'string' ||
           !Number.isSafeInteger(s.occCount) || s.occCount < 1 || (s.firstLine !== null && !Number.isSafeInteger(s.firstLine))) ||
         values.reduce((n, s) => n + s.occCount, 0) !== Number(row.occ_count)) {
       throw new Error('Invalid registry sites');
@@ -43,7 +43,13 @@ export async function renderConsumers(
     if (!row.repo_id) return [];
     if (!row.version_ref) partial = true;
     if (!row.available || !row.graph_database) { partial = true; return []; }
-    return sites(row).slice(0, 21).map(site => ({ row, root, site, version: def.version }));
+    try {
+      return sites(row).slice(0, 21).map(site => ({ row, root, site, version: def.version }));
+    } catch {
+      // A malformed optional detail must not suppress unrelated evidence.
+      partial = true;
+      return [];
+    }
   });
   if (!covered.size) return heading + 'No published SCIP package definitions for these entry symbols. Coverage unknown.';
   partial ||= candidates.length > 20 || covered.size < roots.length;
@@ -52,8 +58,15 @@ export async function renderConsumers(
   const visible = new Map<string, Awaited<ReturnType<typeof read>>>();
   await Promise.all(databases.map(async db => {
     const group = selected.filter(c => c.row.graph_database === db);
+    // One graph probe verifies only one repository at one revision. Never
+    // transfer it to a conflicting catalog entry that reuses the database.
+    const { repo_id, head_sha } = group[0]!.row;
+    if (rows.some(r => r.graph_database === db && (r.repo_id !== repo_id || r.head_sha !== head_sha))) {
+      partial = true;
+      return;
+    }
     try {
-      visible.set(db, await read(db, [...new Set(group.map(c => c.site.nodeId))], group[0]!.row.head_sha));
+      visible.set(db, await read(db, [...new Set(group.map(c => c.site.nodeId))], head_sha));
     } catch { partial = true; }
   }));
   const lines: string[] = [];
