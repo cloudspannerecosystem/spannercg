@@ -119,6 +119,9 @@ describeOmni('registry data plane against local Omni (invariant-1 suite)', () =>
       expect(found.refs).toHaveLength(1);
       expect(found.refs[0]!.repoId).toBe('repoB');
       expect(found.refs[0]!.occCount).toBe(2);
+      const consumers = await store.consumers('repoA', [{ id: found.defs[0]!.nodeId, filePath: 'a.ts' }]);
+      expect(consumers).toHaveLength(1);
+      expect(consumers[0]).toMatchObject({ repo_id: 'repoB', version_ref: '1.0', available: true });
 
       // (b) Convergence: re-push both → zero work.
       expect((await pushRegistry({ ...ctx(cgA), store, repoId: 'repoA', graphDatabase: 'cg-a' })).filesPushed).toBe(0);

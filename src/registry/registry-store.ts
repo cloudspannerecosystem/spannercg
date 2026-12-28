@@ -32,6 +32,7 @@ import {
   loadSpannerModule,
   recordProfileRpcError,
   withOmniHealthWatch,
+  type ReadBounds,
   type SpannerClient,
   type SpannerDatabase,
   type SpannerModule,
@@ -65,11 +66,11 @@ export const PENDING_RECEIPT_FINGERPRINT = '__pending__';
 
 // Exact Spanner mutation counts measured via `returnCommitStats: true`:
 // - symbol_defs upsert: 11 (7 base cols + 4 defs_by_symbol index cols)
-// - symbol_refs upsert: 14 (9 base cols + 5 refs_by_symbol index cols)
+// - symbol_refs upsert: 15 including optional sites (14 on older registries)
 // - symbol_defs / symbol_refs delete: 2 (1 base key + 1 index key)
 // - registry_files upsert/delete: 3 (3 base cols)
 const MODS_PER_DEF_UPSERT = 11;
-const MODS_PER_REF_UPSERT = 14;
+const MODS_PER_REF_UPSERT = 15;
 const MODS_PER_DEF_DELETE = 2;
 const MODS_PER_REF_DELETE = 2;
 const MODS_PER_RECEIPT = 3;
@@ -98,11 +99,35 @@ export interface RegistryConfig {
   endpoint?: string;
 }
 
+export interface RefSite {
+  nodeId: string;
+  version: string;
+  occCount: number;
+  firstLine: number | null;
+}
+
+export interface ConsumerRow {
+  definition_id: string;
+  definition_path: string;
+  symbol_full: string;
+  repo_id: string | null;
+  graph_database: string;
+  head_sha: string | null;
+  file_path: string;
+  edge_kind: string;
+  version_ref: string | null;
+  node_id: string;
+  occ_count: number;
+  first_line: number | null;
+  sites?: string | null;
+  available: boolean;
+}
+
 export interface RegistryFileBundle {
   path: string;
   fingerprint: string;
   defs: Array<{ symbolHash: Buffer; symbolNorm: string; symbolFull: string; nodeId: string; kind: string | null }>;
-  refs: Array<{ symbolHash: Buffer; symbolNorm: string; symbolFull: string; edgeKind: string; nodeId: string; occCount: number; firstLine: number | null }>;
+  refs: Array<{ symbolHash: Buffer; symbolNorm: string; symbolFull: string; edgeKind: string; nodeId: string; occCount: number; firstLine: number | null; version?: string; sites?: RefSite[] }>;
 }
 
 /** Raw `repos` row as the portal reads it (Spanner JSON mode: timestamps are
@@ -267,11 +292,11 @@ export class RegistryStore {
     this.client.close();
   }
 
-  private async q<T>(sql: string, params?: Record<string, unknown>): Promise<T[]> {
+  private async q<T>(sql: string, params?: Record<string, unknown>, bounds?: ReadBounds): Promise<T[]> {
     await this.ensureReady();
     try {
       const [rows] = await withOmniHealthWatch(this.profile, () =>
-        this.db.run({ sql, params, json: true, gaxOptions: { timeout: READ_TIMEOUT_MS } })
+        this.db.run({ sql, params, json: true, gaxOptions: { timeout: READ_TIMEOUT_MS } }, bounds)
       );
       return rows as T[];
     } catch (err) {
@@ -421,6 +446,11 @@ export class RegistryStore {
     existing: Awaited<ReturnType<RegistryStore['getExistingSymbolKeys']>>,
     beforeRequest?: () => Promise<void>
   ): Promise<void> {
+    // One schema probe per non-empty push, outside the per-file loop. Keep
+    // serving older databases during the additive column rollout.
+    const hasSites = bundles.some(b => b.refs.length) && (await this.q(
+      "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = '' AND TABLE_NAME = 'symbol_refs' AND COLUMN_NAME = 'sites'"
+    )).length > 0;
     const MAX_GROUP_MODS = resolveRegistryMaxGroupMods();
     const maxDefDeletes = Math.max(1, Math.floor(MAX_GROUP_MODS / MODS_PER_DEF_DELETE));
     const maxRefDeletes = Math.max(1, Math.floor(MAX_GROUP_MODS / MODS_PER_REF_DELETE));
@@ -463,7 +493,10 @@ export class RegistryStore {
         symbol_hash: r.symbolHash,
         edge_kind: r.edgeKind,
         symbol_norm: r.symbolNorm,
-        version_ref: null,
+        // Null marks aggregate-only data, including rows touched by legacy
+        // writers (which cannot clear a previous writer's sites column).
+        version_ref: !hasSites && r.sites ? null : r.version ?? null,
+        ...(hasSites ? { sites: r.sites ? JSON.stringify(r.sites) : null } : {}),
         node_id: r.nodeId,
         occ_count: r.occCount,
         first_line: r.firstLine,
@@ -629,6 +662,29 @@ export class RegistryStore {
       one('registry_files'), one('symbol_defs'), one('symbol_refs'), one('index_jobs'),
     ]);
     return { files, defs, refs, jobs };
+  }
+
+  /** One bounded join for all selected roots. r.* also works on registries
+   * predating the nullable sites column. Never match on a hash alone. */
+  async consumers(repo: string, roots: { id: string; filePath: string }[], bounds?: ReadBounds): Promise<ConsumerRow[]> {
+    if (!roots.length) return [];
+    return this.q<ConsumerRow>(
+      `SELECT d.node_id AS definition_id, d.file_path AS definition_path, d.symbol_full,
+              r.*, c.graph_database, c.head_sha,
+              c.active_job_id IS NULL AND rf.fingerprint != @pending AS available
+       FROM symbol_defs AS d
+       JOIN repos AS src ON src.repo_id = d.repo_id
+       JOIN registry_files AS df ON df.repo_id = d.repo_id AND df.file_path = d.file_path
+       LEFT JOIN symbol_refs@{FORCE_INDEX=refs_by_symbol} AS r
+         ON r.symbol_hash = d.symbol_hash AND r.symbol_norm = d.symbol_norm AND r.repo_id != @repo
+       LEFT JOIN repos AS c ON c.repo_id = r.repo_id
+       LEFT JOIN registry_files AS rf ON rf.repo_id = r.repo_id AND rf.file_path = r.file_path
+       WHERE d.repo_id = @repo AND d.file_path IN UNNEST(@paths) AND d.node_id IN UNNEST(@ids)
+         AND src.active_job_id IS NULL AND df.fingerprint != @pending
+       ORDER BY d.node_id, r.repo_id, r.file_path, r.edge_kind LIMIT 21`,
+      { repo, paths: roots.map(r => r.filePath), ids: roots.map(r => r.id), pending: PENDING_RECEIPT_FINGERPRINT },
+      bounds
+    );
   }
 
   /** The cross-repo read surface (minimal, for validation): who defines /

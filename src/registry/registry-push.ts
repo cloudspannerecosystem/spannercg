@@ -101,14 +101,43 @@ export async function pushRegistry(opts: {
       }
       const parsed = parseScipSymbol(r.symbolFull);
       if (!parsed) return [];
-      return [{ symbolHash: symbolHash(parsed.symbolNorm), symbolNorm: parsed.symbolNorm, symbolFull: r.symbolFull, edgeKind: r.edgeKind, nodeId: r.nodeId, occCount: r.occCount, firstLine: r.firstLine }];
+      const version = parsed.version && parsed.version.length <= 128 ? parsed.version : '.';
+      return [{ version, symbolHash: symbolHash(parsed.symbolNorm), symbolNorm: parsed.symbolNorm, symbolFull: r.symbolFull, edgeKind: r.edgeKind, nodeId: r.nodeId, occCount: r.occCount, firstLine: r.firstLine }];
     });
     // One row per (file, hash[, kind]) — PK discipline: distinct symbol_fulls
-    // can normalize to one hash (they can't here, but cheap insurance).
+    // can normalize to one hash.
     const seenDef = new Set<string>();
     const dedupDefs = defs.filter((d) => { const k = d.symbolHash.toString('hex'); if (seenDef.has(k)) return false; seenDef.add(k); return true; });
-    const seenRef = new Set<string>();
-    const dedupRefs = refs.filter((r) => { const k = `${r.symbolHash.toString('hex')}|${r.edgeKind}`; if (seenRef.has(k)) return false; seenRef.add(k); return true; });
+    // Preserve every caller even when several versions share one index key.
+    // Inline the common single-caller case. Keep the earliest site as the
+    // representative for aggregate-only readers.
+    const groups = new Map<string, RegistryFileBundle['refs'][number]>();
+    for (const ref of refs) {
+      const key = `${ref.symbolHash.toString('hex')}|${ref.edgeKind}`;
+      const group = groups.get(key);
+      if (!group) {
+        groups.set(key, { ...ref });
+        continue;
+      }
+      const site = { nodeId: ref.nodeId, version: ref.version, firstLine: ref.firstLine, occCount: ref.occCount };
+      group.sites ??= [{ nodeId: group.nodeId, version: group.version!, firstLine: group.firstLine, occCount: group.occCount }];
+      group.sites.push(site);
+      group.occCount += site.occCount;
+      if (group.version !== site.version) group.version = '.';
+      if ((site.firstLine ?? Infinity) < (group.firstLine ?? Infinity)) {
+        group.nodeId = site.nodeId;
+        group.firstLine = site.firstLine;
+      }
+    }
+    const dedupRefs = [...groups.values()];
+    // Do not let one pathological generated file make the registry row
+    // unwriteable. Keep an explicitly aggregate-only result in that case.
+    for (const ref of dedupRefs) {
+      if (ref.sites && Buffer.byteLength(JSON.stringify(ref.sites)) > 512 * 1024) {
+        delete ref.sites;
+        delete ref.version;
+      }
+    }
     defRows += dedupDefs.length;
     refRows += dedupRefs.length;
     return { path: p, fingerprint: expected.get(p)!, defs: dedupDefs, refs: dedupRefs };
