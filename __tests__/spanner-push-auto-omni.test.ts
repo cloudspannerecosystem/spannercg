@@ -54,6 +54,7 @@ describeOmni('dynamic multi-process push against local Omni (E2E)', () => {
     const cg = await CodeGraph.init(dir, { index: false });
     const dbPath = path.join(dir, '.spannercg', 'spannercg.db');
     let store: SpannerStore | null = null;
+    let reader: SpannerStore | null = null;
     let storeD: SpannerStore | null = null;
     let storeE: SpannerStore | null = null;
     try {
@@ -65,6 +66,7 @@ describeOmni('dynamic multi-process push against local Omni (E2E)', () => {
       const fresh = await pushGraphToSpannerAuto({ dbPath, projectRoot: dir, spanner: cfg });
       expect(fresh.workersUsed).toBeGreaterThanOrEqual(2);
       expect(fresh.filesPushed).toBe(FILES);
+      expect(await store.getMetadata('publication_id')).toMatch(/^ready:/);
       expect(fresh.rowsPlanned).toBeGreaterThan(50);
       const local = await cg.getStats();
       const remote = await store.getNodeAndEdgeCount();
@@ -75,6 +77,17 @@ describeOmni('dynamic multi-process push against local Omni (E2E)', () => {
       const rerun = await pushGraphToSpannerAuto({ dbPath, projectRoot: dir, spanner: cfg });
       expect(rerun.filesPushed).toBe(0);
       expect(rerun.workersUsed).toBe(1);
+
+      // Open between mutations. The SDK must use the pre-write timestamp
+      // for the initial metadata query and for streams after a later push.
+      const prior = await store.getMetadata('publication_id');
+      const token = await store.beginPublication();
+      await store.setMetadata('probe', 'partial');
+      reader = SpannerStore.open(cfg);
+      await reader.pinPublication();
+      expect(reader.publicationId).toBe(prior);
+      expect(await reader.getMetadata('probe')).toBeNull();
+      expect(await store.finishPublication(token)).toBe(true);
 
       // (c) Incremental single-file change: below threshold even at 50 →
       // in-process path, still converges (rename churns cross-file edges).
@@ -95,6 +108,10 @@ describeOmni('dynamic multi-process push against local Omni (E2E)', () => {
       expect(remote2.nodes).toBe(local2.nodeCount);
       expect(remote2.edges).toBe(local2.edgeCount);
       expect((await store.getNodesByName('f5renamed')).length).toBeGreaterThan(0);
+      const names: string[] = [];
+      await reader.streamNodesByNames(['f5', 'f5renamed'], rows => names.push(...rows.map(n => n.name)));
+      expect(names).toContain('f5');
+      expect(names).not.toContain('f5renamed');
 
       // (d) TRANSIENT worker failure: fresh database (distinct name —
       // Omni's async drop races a same-name recreate), worker 1 injected
@@ -123,8 +140,10 @@ describeOmni('dynamic multi-process push against local Omni (E2E)', () => {
       await expect(
         pushGraphToSpannerAuto({ dbPath, projectRoot: dir, spanner: cfgE })
       ).rejects.toThrow(/respawn budget is exhausted/);
+      expect(await storeE.getMetadata('publication_id')).toMatch(/^writing:/);
       delete process.env.SPANNERCG_TEST_WORKER_FAIL;
       const heal = await pushGraphToSpannerAuto({ dbPath, projectRoot: dir, spanner: cfgE });
+      expect(await storeE.getMetadata('publication_id')).toMatch(/^ready:/);
       expect(heal.workersUsed).toBeGreaterThanOrEqual(2);
       expect(heal.workersRespawned).toBe(0);
       const remote4 = await storeE.getNodeAndEdgeCount();
@@ -137,6 +156,7 @@ describeOmni('dynamic multi-process push against local Omni (E2E)', () => {
         if (saved[k] === undefined) delete process.env[k];
         else process.env[k] = saved[k];
       }
+      await reader?.close().catch(() => undefined);
       for (const s of [store, storeD, storeE]) {
         await s?.dropDatabase().catch(() => undefined);
         await s?.close().catch(() => undefined);

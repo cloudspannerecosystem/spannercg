@@ -2541,7 +2541,10 @@ export class CodeGraph {
       // Takeover healing (§4.3 rule 3): clean any partial/stale rows for the
       // predecessor's planned files and force-re-push them — graph side only;
       // registry groups are receipt-atomic and self-heal through their own wall.
-      const healPaths = claim.plannedHeal.filter((p) => diff.localByPath.has(p));
+      // A stale plan can predate beginPublication. In that case no graph
+      // writes need healing and scratch has no complete unchanged bundles.
+      // An actual interrupted publication already forced a full workbench.
+      const healPaths = this.queries.partialGraph ? [] : claim.plannedHeal.filter((p) => diff.localByPath.has(p));
       if (healPaths.length > 0) {
         await guard();
         const tHealDel = Date.now();

@@ -156,9 +156,16 @@ export async function pushGraphToSpannerAuto(opts: {
     );
     const { remoteByPath, removed, allChanged, unchanged } = diff;
     const changedSet = new Set(allChanged);
+    // Only the parent publishes. Failed workers leave a rollback timestamp
+    // in place until all buckets and the incoming-edge restore have landed.
+    const publication = await store.beginPublication();
+    const finish = async () => {
+      await stampMetadata(store, queries, projectRoot, undefined, { storeSource });
+      if (!await store.finishPublication(publication)) throw new Error('Graph publication superseded');
+    };
 
     if (allChanged.length === 0 && removed.length === 0) {
-      await stampMetadata(store, queries, projectRoot, undefined, { storeSource });
+      await finish();
       return {
         filesPushed: 0, filesDeleted: 0, edgesRestored: 0, unchanged,
         splitPointsAdded: 0, workersUsed: 1, rowsPlanned: 0, workersRespawned: 0,
@@ -177,10 +184,10 @@ export async function pushGraphToSpannerAuto(opts: {
     if (hasRemoteData) {
       const receiptedChanged = allChanged.filter((p) => remoteByPath.has(p));
       const unreceiptedChanged = allChanged.filter((p) => !remoteByPath.has(p));
-      const orphanUnreceipted =
+      const orphanUnreceipted = diff.unreceipted ?? (
         unreceiptedChanged.length > 0 && typeof store.filterPathsWithRemoteNodes === 'function'
           ? await store.filterPathsWithRemoteNodes(unreceiptedChanged)
-          : [];
+          : []);
       toDelete = [...new Set([...receiptedChanged, ...orphanUnreceipted, ...removed])];
     }
     if (toDelete.length > 0) await store.deleteFiles(toDelete);
@@ -229,7 +236,7 @@ export async function pushGraphToSpannerAuto(opts: {
     }
 
     try { queries.setMetadata('push_dirty_files', '[]'); } catch { /* advisory */ }
-    await stampMetadata(store, queries, projectRoot, undefined, { storeSource });
+    await finish();
 
     return {
       filesPushed: allChanged.length,

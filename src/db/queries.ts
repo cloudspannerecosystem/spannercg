@@ -197,6 +197,9 @@ function rowToFileRecord(row: FileRow): FileRecord {
  * Query builder for the knowledge graph database
  */
 export class QueryBuilder {
+  /** Disposable hydration does not contain all source and target nodes. */
+  partialGraph = false;
+
   private db: SqliteDatabase;
 
   // Project-name tokens (go.mod / package.json / repo dir), normalized. A query
@@ -2203,9 +2206,6 @@ export class QueryBuilder {
   // ===========================================================================
   // SCIP overlay persistence (registry phase 1, task #24)
   // ===========================================================================
-
-  /** Disposable hydration does not contain all source and target nodes. */
-  partialGraph = false;
 
   /** The overlay consumes unresolved refs. Keep only the coordinates of
    * functions used as values for artifact-only refreshes. The node FK clears

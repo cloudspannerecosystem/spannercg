@@ -159,6 +159,34 @@ describe('file_edge_stats incremental maintenance', () => {
     expect(JSON.parse(remote.get('agg_dominant_file')!).edgeCount).toBe(33);
   });
 
+  it('invalidates failed refreshes without copying local writer state into the remote fence', async () => {
+    const { q } = graphFixture();
+    const metadata: Record<string, string> = {
+      publication_id: 'writing:current:123', 'writer_epoch:repo': '9',
+      agg_dominant_file: 'null', agg_graph_stats: '{"nodeCount":500}', agg_file_order: '["old.ts"]',
+    };
+    const store = {
+      setMetadata: async (k: string, v: string) => { metadata[k] = v; },
+    } as unknown as SpannerStore;
+    q.setMetadata('publication_id', 'ready:old');
+    q.setMetadata('writer_epoch:repo', '1');
+    const fail = (): never => { throw new Error('unavailable'); };
+    q.getDominantFileFromStats = fail;
+    q.getStats = fail;
+    q.getFileOrderByRowid = fail;
+    await stampMetadata(store, q, '/nope', ['new.ts']);
+    expect(metadata).toMatchObject({
+      publication_id: 'writing:current:123', 'writer_epoch:repo': '9',
+      agg_dominant_file: '', agg_graph_stats: '', agg_file_order: '[]',
+    });
+    const write = store.setMetadata;
+    store.setMetadata = async (k, v) => {
+      if (k === 'agg_graph_stats') throw new Error('invalidation failed');
+      await write(k, v);
+    };
+    await expect(stampMetadata(store, q, '/nope', ['new.ts'])).rejects.toThrow('invalidation failed');
+  });
+
   it('sample-verify catches a corrupted row and triggers a rebuild', async () => {
     const { raw, q, addNode, addEdge } = graphFixture();
     const ns = Array.from({ length: 25 }, () => addNode('x.ts'));
