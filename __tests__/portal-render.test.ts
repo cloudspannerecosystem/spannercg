@@ -13,7 +13,7 @@
  * self-refresh poller.
  */
 import { describe, it, expect } from 'vitest';
-import { renderPortal } from '../src/portal/render';
+import { renderPortal, repoOwner, groupByOwner, NO_OWNER } from '../src/portal/render';
 import { buildPortalData, type PortalSources, type GraphSample } from '../src/portal/collect';
 import type { RegistryRepoRow, RegistryJobRow, RegistryJobEventRow } from '../src/registry/registry-store';
 import type { GraphStats } from '../src/types';
@@ -184,6 +184,75 @@ describe('renderPortal', () => {
     const html = renderPortal(empty);
     expect(html).toContain('No repositories indexed on this instance yet');
     expect(html).toContain('spannercg index');
+  });
+
+  /** One snapshot holding a copy of the fixture repo under each id. */
+  async function fleet(ids: string[]): Promise<PortalData> {
+    const data = await makeData();
+    const base = data.repos[0]!;
+    data.repos = ids.map((repoId) => ({ ...structuredClone(base), identity: { ...base.identity, repoId } }));
+    return data;
+  }
+  const cardCount = (html: string) => (html.match(/<article class="card card-/g) ?? []).length;
+
+  it('derives the owner from the repo id', () => {
+    expect(repoOwner('acme/app')).toBe('acme');
+    expect(repoOwner('gitlab-group/sub/app')).toBe('gitlab-group');
+    expect(repoOwner('standalone')).toBe(NO_OWNER);
+    expect(repoOwner('/leading')).toBe(NO_OWNER);
+  });
+
+  it('rolls metrics up by owner, biggest owner first', async () => {
+    const data = await fleet(['b/x', 'a/y', 'b/z', 'solo']);
+    const groups = groupByOwner(data.repos);
+    expect(groups.map((g) => [g.owner, g.repos])).toEqual([['b', 2], [NO_OWNER, 1], ['a', 1]]);
+    expect(groups[0]!.nodes).toBe(2 * 12345);
+    expect(groups[0]!.byStatus.healthy).toBe(2);
+  });
+
+  it('paginates repo cards on the live page and keeps the static snapshot whole', async () => {
+    const data = await fleet(Array.from({ length: 7 }, (_, i) => `acme/r${i}`));
+    expect(cardCount(renderPortal(data))).toBe(7); // static: no view → everything
+    expect(renderPortal(data)).not.toContain('class="pager"');
+
+    const p1 = renderPortal(data, { live: true, view: { page: 1, perPage: 3 } });
+    expect(cardCount(p1)).toBe(3);
+    expect(p1).toContain('page 1 of 3 · 7 repositories');
+    expect(p1).toContain('href="?page=2&amp;per=3"');
+    expect(p1).toContain('<span class="pg pg-off">← Prev</span>');
+
+    const last = renderPortal(data, { live: true, view: { page: 99, perPage: 3 } }); // clamped
+    expect(cardCount(last)).toBe(1);
+    expect(last).toContain('page 3 of 3');
+  });
+
+  it('shows one summary card per owner, linking to that owner\'s repos', async () => {
+    const data = await fleet(['acme/a', 'acme/b', 'globex/c']);
+    const html = renderPortal(data, { live: true, view: { groupBy: 'owner', perPage: 25 } });
+    expect(cardCount(html)).toBe(0);
+    expect((html.match(/class="card owner-card"/g) ?? []).length).toBe(2);
+    expect(html).toContain('href="?owner=acme"');
+    expect(html.indexOf('>acme</a>')).toBeLessThan(html.indexOf('>globex</a>'));
+    expect(html).toContain('<span class="vb-tab vb-on">By owner</span>');
+  });
+
+  it('filters to one owner, and says so when it has no repos', async () => {
+    const data = await fleet(['acme/a', 'acme/b', 'globex/c']);
+    const html = renderPortal(data, { live: true, view: { owner: 'acme', perPage: 25 } });
+    expect(cardCount(html)).toBe(2);
+    expect(html).not.toContain('<span class="repo-id">globex/c</span>'); // the search picker still lists every repo
+    expect(html).toContain('href="?group=owner"'); // clear filter → back to owners
+    expect(renderPortal(data, { live: true, view: { owner: 'nobody', perPage: 25 } }))
+      .toContain('No repositories for owner');
+  });
+
+  it('HTML-escapes owner names in links and the filter label', async () => {
+    const data = await fleet(['<b>x"/repo']);
+    const grouped = renderPortal(data, { live: true, view: { groupBy: 'owner', perPage: 25 } });
+    expect(grouped).not.toContain('<b>x"');
+    const filtered = renderPortal(data, { live: true, view: { owner: '<img src=x>', perPage: 25 } });
+    expect(filtered).not.toContain('<img src=x>');
+    expect(filtered).toContain('&lt;img src=x&gt;');
   });
 
   it('renders local Spanner Omni instance bar as "omni @ <endpoint> / <catalog> · OMNI" without synthetic project', async () => {

@@ -12,7 +12,7 @@
  * Spanner and no fixed port.
  */
 import { describe, it, expect, afterEach } from 'vitest';
-import { startDashboard, type DashboardHandle } from '../src/portal/dashboard';
+import { startDashboard, parseView, type DashboardHandle } from '../src/portal/dashboard';
 import type { PortalData, RepoSummary } from '../src/portal/types';
 
 const NOW = Date.parse('2026-08-21T12:00:00.000Z');
@@ -118,6 +118,35 @@ function fixtureWithRepo(): PortalData {
   const data = fixture();
   return { ...data, repos: [repoFixture()], instance: { ...data.instance, repoCount: 1 } };
 }
+
+describe('page view (pagination + owner grouping)', () => {
+  let handle: DashboardHandle | null = null;
+  afterEach(async () => { if (handle) await handle.close(); handle = null; });
+
+  it('parses the query string, falling back to defaults on junk', () => {
+    const v = (q: string) => parseView(new URLSearchParams(q));
+    expect(v('')).toEqual({ page: 1, perPage: 25 });
+    expect(v('page=3&per=10&group=owner&owner=acme')).toEqual({ page: 3, perPage: 10, groupBy: 'owner', owner: 'acme' });
+    expect(v('page=junk&per=-4&group=nope')).toEqual({ page: 1, perPage: 25 });
+    expect(v('per=100000').perPage).toBe(200);
+  });
+
+  it('serves the requested page and owner rollup', async () => {
+    const data = fixture();
+    data.repos = Array.from({ length: 30 }, (_, i) => repoFixture(`${i < 20 ? 'acme' : 'globex'}/r${i}`));
+    handle = await startDashboard({ port: 0, collect: async () => data });
+
+    const p2 = await (await fetch(handle.url + '?page=2')).text();
+    expect(p2).toContain('page 2 of 2 · 30 repositories');
+    expect((p2.match(/<article class="card card-/g) ?? []).length).toBe(5);
+
+    const owners = await (await fetch(handle.url + '?group=owner')).text();
+    expect((owners.match(/class="card owner-card"/g) ?? []).length).toBe(2);
+
+    const globex = await (await fetch(handle.url + '?owner=globex')).text();
+    expect((globex.match(/<article class="card card-/g) ?? []).length).toBe(10);
+  });
+});
 
 const emptyResult = {
   symbol: 'dictFind', kinds: ['function'], definitions: [], files: [],
