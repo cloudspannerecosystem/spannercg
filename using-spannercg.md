@@ -272,6 +272,32 @@ references. An alias or an untyped dependency can leave the result unknown.
 This models an explicit upgrade of the supplied projects. It cannot discover all consumers,
 resolve a new dependency tree or establish runtime compatibility. Keep full CI enabled.
 
+#### Which tests should I run first?
+
+If a local SpannerCG index exists in the consumer, `verify-change` follows dependents up
+to five edges from compiler errors and import sites. Run `spannercg index` in a consumer
+to build an index. No remote lookup or automatic indexing occurs. Each `plan` reports
+`graph` as `available`, `missing`, `unavailable` or `stale`. A stale graph can still offer
+leads. The freshness check only sees visited files, so a new file can be missing even
+from an available graph.
+
+Optionally pass `--evidence tests.json` with per-test coverage and prior failures.
+Use the exact project argument as the key and project-relative paths with forward slashes.
+
+```json
+{
+  "./checkout": [
+    { "test": "test/cart.test.ts", "covers": ["src/cart.ts"], "failed": true }
+  ]
+}
+```
+
+A test covering a diagnostic comes first, followed by graph dependents of diagnostic
+files, then coverage and graph matches for import sites. Previous failures break ties
+and add otherwise unmatched tests. Every test lists its reasons. Use evidence from
+the same checkout. The command cannot verify the age of a CI export. The plan always
+sets `fullCI` to true and never executes tests or skips jobs.
+
 ## Ask questions across repos
 
 Every repo on the instance is queryable from anywhere, including repos you never cloned.

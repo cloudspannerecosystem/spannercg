@@ -3527,14 +3527,23 @@ program
   .command('verify-change <candidate> <projects...>')
   .description('Type-check local TypeScript consumers before and after a proposed npm package upgrade')
   .option('-j, --json', 'Output as JSON')
-  .action(async (candidate: string, projects: string[], options: { json?: boolean }) => {
+  .option('--evidence <file>', 'JSON mapping consumer project arguments to test coverage and failures')
+  .action(async (candidate: string, projects: string[], options: { json?: boolean; evidence?: string }) => {
     try {
       // Keep the compiler optional for indexing, MCP and all other commands.
       try { require.resolve('typescript'); } catch {
         throw new Error('Install TypeScript 5.9 alongside SpannerCG to use verify-change');
       }
       const { verifyChange } = await import('../verification/typescript');
-      const report = verifyChange(candidate, projects);
+      const { planTests, readEvidence } = await import('../verification/test-plan');
+      const evidence = options.evidence ? readEvidence(options.evidence) : undefined;
+      const checks = verifyChange(candidate, projects);
+      const consumers = [];
+      for (const check of checks.consumers) {
+        const plan = await planTests(check.project, check, evidence?.get(check.project));
+        consumers.push({ ...check, plan });
+      }
+      const report = { ...checks, consumers };
       if (options.json) console.log(JSON.stringify(report, null, 2));
       else {
         console.log(`Checking ${report.candidate.name}@${report.candidate.version} with TypeScript ${report.typescript}`);
@@ -3544,6 +3553,8 @@ program
             const site = d.file ? `${d.file}:${d.line}:${d.column} ` : '';
             console.log(`  ${site}TS${d.code} ${d.message}`);
           }
+          console.log(`  Graph ${c.plan.graph}. Run full CI.`);
+          for (const test of c.plan.tests) console.log(`  ${test.file} (${test.reasons.join(', ')})`);
         }
       }
       process.exitCode = report.consumers.some(c => c.status === 'regression') ? 1
