@@ -383,12 +383,160 @@ header.top{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin-bott
 .job-when{font-size:11.5px;margin-top:2px}
 .step.tip{text-decoration:underline dotted;text-underline-offset:2px}
 .empty{text-align:center;color:var(--muted);padding:50px 0}
+.view-bar{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:0 0 12px;font-size:13px}
+.vb-tab{padding:5px 12px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--accent-ink);font-weight:600;text-decoration:none}
+.vb-tab:hover{border-color:var(--accent)}
+.vb-on{background:var(--accent);border-color:var(--accent);color:#fff}
+.vb-filter{margin-left:10px;color:var(--muted)}
+.vb-filter a{color:var(--accent-ink);margin-left:4px}
+.pager{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:0 0 14px;font-size:13px}
+.cards + .pager{margin:14px 0 0}
+.pg{min-width:32px;text-align:center;padding:4px 9px;border-radius:7px;border:1px solid var(--border);background:var(--surface);color:var(--accent-ink);text-decoration:none}
+a.pg:hover{border-color:var(--accent)}
+.pg-cur{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:650}
+.pg-off{color:var(--muted);opacity:.6}
+.pg-gap{color:var(--muted);padding:0 3px}
+.pg-info{margin-left:10px;font-size:12px}
+.owner-link{color:var(--ink);text-decoration:none}
+.owner-link:hover{color:var(--accent-ink);text-decoration:underline}
+.owner-chips{display:flex;gap:6px;flex-wrap:wrap}
 footer{margin-top:34px;color:var(--muted);font-size:12px;text-align:center}
 @media (max-width:640px){.detail-grid,.shape-cols{grid-template-columns:1fr}.inst-metrics{margin-left:0}}
 `;
 
+/**
+ * How the live page slices a large fleet. Absent (the static `status --html`
+ * snapshot) → every repo card on one page, exactly as before. The dashboard
+ * builds this from the request's query string.
+ */
+export interface PortalView {
+  /** 1-based page; clamped into range. */
+  page?: number;
+  /** Cards (or owner groups) per page. Absent → no pagination. */
+  perPage?: number;
+  /** `owner` → one summary card per owner instead of one card per repo. */
+  groupBy?: 'owner';
+  /** Only the repos of this owner (the first `owner/` segment of the repo id). */
+  owner?: string;
+}
+
+/** Default cards per page on the live page — a large fleet stays light. */
+export const DEFAULT_PER_PAGE = 25;
+
+/** Repo ids without an `owner/` prefix share one bucket. */
+export const NO_OWNER = '(no owner)';
+
+/** The owner (user or organization) of a repo id: its first path segment. */
+export function repoOwner(repoId: string): string {
+  const i = repoId.indexOf('/');
+  return i > 0 ? repoId.slice(0, i) : NO_OWNER;
+}
+
+interface OwnerGroup {
+  owner: string;
+  repos: number;
+  nodes: number;
+  edges: number;
+  files: number;
+  byStatus: Record<RepoStatus, number>;
+}
+
+/** Roll repos up by owner — biggest owners first, then by name. */
+export function groupByOwner(repos: RepoSummary[]): OwnerGroup[] {
+  const groups = new Map<string, OwnerGroup>();
+  for (const r of repos) {
+    const owner = repoOwner(r.identity.repoId);
+    let g = groups.get(owner);
+    if (!g) {
+      g = { owner, repos: 0, nodes: 0, edges: 0, files: 0,
+        byStatus: { indexing: 0, healthy: 0, stale: 0, failed: 0, never: 0, wedged: 0 } };
+      groups.set(owner, g);
+    }
+    g.repos++;
+    g.nodes += r.scale.nodes;
+    g.edges += r.scale.edges;
+    g.files += r.scale.files;
+    g.byStatus[r.status]++;
+  }
+  return [...groups.values()].sort((a, b) => b.repos - a.repos || a.owner.localeCompare(b.owner));
+}
+
+/** Query string for a view — only the parameters that differ from the default. */
+function viewHref(v: PortalView): string {
+  const p = new URLSearchParams();
+  if (v.groupBy) p.set('group', v.groupBy);
+  if (v.owner) p.set('owner', v.owner);
+  if (v.page && v.page > 1) p.set('page', String(v.page));
+  if (v.perPage && v.perPage !== DEFAULT_PER_PAGE) p.set('per', String(v.perPage));
+  const s = p.toString();
+  return s ? `?${s}` : '?';
+}
+
+function ownerCard(g: OwnerGroup, perPage?: number): string {
+  const chips = STATUS_ORDER.filter((s) => g.byStatus[s] > 0).map((s) => statusChip(s, g.byStatus[s])).join('');
+  return `<article class="card owner-card">
+  <header class="card-head">
+    <div class="card-title">
+      <a class="repo-id owner-link" href="${esc(viewHref({ owner: g.owner, perPage }))}">${esc(g.owner)}</a>
+      <span class="owner-chips">${chips}</span>
+    </div>
+  </header>
+  <div class="metrics">
+    ${metric(countLabel(g.repos), 'repositories', { emphasis: true })}
+    ${metric(countLabel(g.nodes), 'symbols')}
+    ${metric(countLabel(g.edges), 'relationships')}
+    ${metric(countLabel(g.files), 'files')}
+  </div>
+</article>`;
+}
+
+/** Slice `items` to the view's page. No `perPage` → everything, no pager. */
+function paginate<T>(items: T[], view: PortalView): { slice: T[]; page: number; pages: number } {
+  if (!view.perPage || view.perPage <= 0) return { slice: items, page: 1, pages: 1 };
+  const pages = Math.max(1, Math.ceil(items.length / view.perPage));
+  const page = Math.min(pages, Math.max(1, Math.trunc(view.page ?? 1) || 1));
+  const start = (page - 1) * view.perPage;
+  return { slice: items.slice(start, start + view.perPage), page, pages };
+}
+
+function pager(view: PortalView, page: number, pages: number, total: number, noun: string): string {
+  if (pages <= 1) return '';
+  const link = (p: number, label: string) =>
+    `<a class="pg" href="${esc(viewHref({ ...view, page: p }))}">${label}</a>`;
+  // First, last, and a window around the current page; gaps collapse to "…".
+  const nums: string[] = [];
+  let last = 0;
+  for (let p = 1; p <= pages; p++) {
+    if (p !== 1 && p !== pages && Math.abs(p - page) > 2) continue;
+    if (p - last > 1) nums.push('<span class="pg-gap">…</span>');
+    nums.push(p === page ? `<span class="pg pg-cur">${p}</span>` : link(p, String(p)));
+    last = p;
+  }
+  const prev = page > 1 ? link(page - 1, '← Prev') : '<span class="pg pg-off">← Prev</span>';
+  const next = page < pages ? link(page + 1, 'Next →') : '<span class="pg pg-off">Next →</span>';
+  return `<nav class="pager" aria-label="Pages">${prev}${nums.join('')}${next}`
+    + `<span class="pg-info muted">page ${page} of ${pages} · ${countLabel(total)} ${esc(noun)}</span></nav>`;
+}
+
+/** Repositories ↔ by-owner switch, plus the active owner filter. */
+function viewBar(view: PortalView): string {
+  const grouped = view.groupBy === 'owner' && !view.owner;
+  const tab = (on: boolean, href: string, label: string) =>
+    on ? `<span class="vb-tab vb-on">${label}</span>` : `<a class="vb-tab" href="${esc(href)}">${label}</a>`;
+  const per = view.perPage;
+  const filter = view.owner
+    ? `<span class="vb-filter">owner <b class="mono">${esc(view.owner)}</b> `
+      + `<a href="${esc(viewHref({ groupBy: 'owner', perPage: per }))}" title="Back to all owners">× clear</a></span>`
+    : '';
+  return `<div class="view-bar">${tab(!grouped && !view.owner, viewHref({ perPage: per }), 'Repositories')}`
+    + `${tab(grouped, viewHref({ groupBy: 'owner', perPage: per }), 'By owner')}${filter}</div>`;
+}
+
 /** Render the full portal page from a snapshot. Self-contained HTML. */
-export function renderPortal(data: PortalData, opts: { live?: boolean; search?: boolean } = {}): string {
+export function renderPortal(
+  data: PortalData,
+  opts: { live?: boolean; search?: boolean; view?: PortalView } = {},
+): string {
   const inst = data.instance;
   const genIso = new Date(data.generatedAtMs).toISOString().replace('T', ' ').slice(0, 19); // seconds — the live clock
 
@@ -403,10 +551,29 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
     return (b.freshness.indexedAtMs ?? 0) - (a.freshness.indexedAtMs ?? 0);
   });
 
-  const cards = sortedRepos.length
-    ? `<div class="cards">${sortedRepos.map(repoCard).join('\n')}</div>`
-    : `<div class="empty">No repositories indexed on this instance yet.<br>`
+  const view = opts.view;
+  let cards: string;
+  if (!sortedRepos.length) {
+    cards = `<div class="empty">No repositories indexed on this instance yet.<br>`
       + `Run <span class="mono">spannercg index</span> from a project to onboard it.</div>`;
+  } else if (!view) {
+    cards = `<div class="cards">${sortedRepos.map(repoCard).join('\n')}</div>`;
+  } else if (view.groupBy === 'owner' && !view.owner) {
+    const groups = groupByOwner(sortedRepos);
+    const pg = paginate(groups, view);
+    const nav = pager(view, pg.page, pg.pages, groups.length, groups.length === 1 ? 'owner' : 'owners');
+    cards = `${viewBar(view)}${nav}<div class="cards">${pg.slice.map((g) => ownerCard(g, view.perPage)).join('\n')}</div>${nav}`;
+  } else {
+    const listed = view.owner
+      ? sortedRepos.filter((r) => repoOwner(r.identity.repoId) === view.owner)
+      : sortedRepos;
+    const pg = paginate(listed, view);
+    const nav = pager(view, pg.page, pg.pages, listed.length, listed.length === 1 ? 'repository' : 'repositories');
+    const body = listed.length
+      ? `<div class="cards">${pg.slice.map(repoCard).join('\n')}</div>`
+      : `<div class="empty">No repositories for owner <span class="mono">${esc(view.owner)}</span>.</div>`;
+    cards = `${viewBar(view)}${nav}${body}${nav}`;
+  }
 
   const edition = inst.edition ? ` · ${esc(inst.edition)}` : '';
   const pu = inst.processingUnits != null ? ` · ${inst.processingUnits} PU` : '';

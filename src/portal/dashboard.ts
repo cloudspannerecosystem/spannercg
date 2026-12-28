@@ -9,7 +9,9 @@
 /**
  * Live status dashboard — a tiny localhost HTTP server that serves the portal
  * and refreshes itself. Four routes:
- *   GET /                → the live HTML page (renderPortal, live mode)
+ *   GET /                → the live HTML page (renderPortal, live mode);
+ *                          ?page=&per= paginate, ?group=owner rolls repos up
+ *                          by owner, ?owner=<name> filters to one owner
  *   GET /api/state.json  → the raw PortalData snapshot the page polls
  *   GET /api/search      → code search (?repo=<repoId>&q=<symbol>) via the
  *                          injected `search` runner; JSON CodeSearchResult
@@ -27,7 +29,23 @@
 import * as http from 'http';
 import type { PortalData } from './types';
 import type { CallerExpansion, CodeSearchResult, FileView, SuggestItem, SymbolGraph } from './code-search';
-import { renderPortal } from './render';
+import { DEFAULT_PER_PAGE, renderPortal, type PortalView } from './render';
+
+/**
+ * The page's view from its query string: `page`, `per` (1–200), `group=owner`,
+ * `owner=<name>`. Anything malformed falls back to the default, never an error.
+ */
+export function parseView(search: URLSearchParams): PortalView {
+  const int = (v: string | null) => Math.trunc(Number(v ?? '')) || 0;
+  const per = int(search.get('per'));
+  const owner = (search.get('owner') ?? '').trim().slice(0, 200);
+  return {
+    page: Math.max(1, int(search.get('page'))),
+    perPage: per > 0 ? Math.min(200, per) : DEFAULT_PER_PAGE,
+    ...(search.get('group') === 'owner' ? { groupBy: 'owner' as const } : {}),
+    ...(owner ? { owner } : {}),
+  };
+}
 
 export interface DashboardOptions {
   port: number;
@@ -226,7 +244,8 @@ async function handle(
     }
     if (url === '/' || url === '/index.html') {
       const data = await snapshot();
-      const html = renderPortal(data, { live: true, search: searchable });
+      const view = parseView(new URL(req.url ?? '/', 'http://127.0.0.1').searchParams);
+      const html = renderPortal(data, { live: true, search: searchable, view });
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
