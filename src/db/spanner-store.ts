@@ -385,20 +385,34 @@ export class SpannerStore implements GraphStore {
     }
     this.searchShimPromise = (async (): Promise<SearchShim | null> => {
       try {
-        // No size gate: the shim ALWAYS builds, so exact-parity search holds
-        // at every scale. Storage tiers by size instead (SearchShim.build):
-        // in-memory under 250k symbols, throwaway temp file beyond — flat
-        // ~15-40MB RSS either way at large scale. The only paths that skip
-        // the shim are SPANNERCG_NO_SEARCH_SHIM=1 and an FTS5-less runtime.
-        const [rows, orderRaw] = await Promise.all([
-          this.q<ShimNodeRow>(`SELECT ${NODE_COLS} FROM nodes`),
-          this.getMetadata('agg_file_order').catch(() => null),
-        ]);
-        let fileOrder: string[] | null = null;
-        if (orderRaw) {
-          try { fileOrder = JSON.parse(orderRaw) as string[]; } catch { fileOrder = null; }
-        }
-        const shim = SearchShim.build(rows, fileOrder);
+        const shim = await SearchShim.attach({
+          resource: this.db.formattedName_ ? JSON.stringify([this.profile, this.db.formattedName_]) : null,
+          verify: async () => {
+            // Publication is pinned for the lifetime of this attach. Check
+            // CURRENT access to the whole projection, not just its metadata.
+            if (!this.publicationId) return null;
+            await this.ensureReady();
+            await withOmniHealthWatch(this.profile, () => this.db.run({
+              sql: `SELECT ${NODE_COLS} FROM nodes LIMIT 1`,
+              json: true, gaxOptions: { timeout: SpannerStore.RPC_TIMEOUT_MS },
+            }));
+            return this.publicationId;
+          },
+          load: async () => {
+            const [rows, orderRaw] = await Promise.all([
+              this.q<ShimNodeRow>(`SELECT ${NODE_COLS} FROM nodes`),
+              this.getMetadata('agg_file_order').catch(() => undefined),
+            ]);
+            let fileOrder: string[] | null = null;
+            if (orderRaw) {
+              try {
+                const parsed = JSON.parse(orderRaw);
+                if (Array.isArray(parsed) && parsed.every((v) => typeof v === 'string')) fileOrder = parsed;
+              } catch { /* retain the walk-order fallback only for this session */ }
+            }
+            return { rows, fileOrder, cacheable: orderRaw === null || fileOrder !== null };
+          },
+        });
         shim.setProjectNameTokens(this.projectNameTokens);
         return shim;
       } catch (e) {
@@ -576,6 +590,7 @@ export class SpannerStore implements GraphStore {
   }
 
   async close(): Promise<void> {
+    this.dropSearchShim();
     await this.db.close();
     this.client.close();
   }

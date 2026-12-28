@@ -404,3 +404,34 @@ It was never indexed, or it was dropped. Change to its checkout and follow [Onbo
 
 - For the engineer side, see [Use SpannerCG with your AI agent](using-spannercg.md).
 - To build SCIP artifacts in CI, see [SCIP build recipes](docs/examples/scip-build-recipes/README.md).
+
+### Attached readers during publication
+
+Writers mark the graph before the first mutation and change the marker to
+`ready:<uuid>` after graph, source and registry writes succeed. Attached
+readers pin Spanner reads to one timestamp. During a push they use the
+pre-write timestamp, including through a retry. An interrupted first publish
+has no prior graph. Complete the next sync before attaching.
+
+Upgrade all writers before relying on this behavior. Keep a single writer
+for databases without a registry lease. An expired Spanner read timestamp
+requires reopening the handle. If recovery takes longer than the database's
+version retention, finish recovery before opening another reader.
+
+### Reuse the local search index
+
+On POSIX machines, set both variables in the reader's environment to opt in.
+
+```sh
+export SPANNERCG_SEARCH_CACHE_DIR="$HOME/.cache/spannercg/search"
+export SPANNERCG_SEARCH_CACHE_SCOPE="my-work-account"
+```
+
+Use a private directory (mode 0700) outside your checkout. Give each
+permission boundary its own scope and rotate it when changing accounts.
+Keep credentials out of the scope. The cache contains symbol names,
+signatures, paths and documentation. Each attach checks live node access.
+The next build replaces the previous image for that database and scope.
+To reclaim space, stop readers and remove the dedicated cache directory.
+Leave reuse disabled on machines shared across trust boundaries or while
+legacy writers can modify a graph without advancing its publication.
