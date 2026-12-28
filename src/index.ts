@@ -195,6 +195,8 @@ export class CodeGraph {
    */
   private readonly attachMode: boolean;
   private spannerStore: SpannerStore | null = null;
+  /** Registry lookups for an attached graph use the same published snapshot. */
+  get readBounds() { return this.spannerStore?.readBounds; }
   /** Attach mode only: whether the §7 memory mirror is serving reads. */
   private mirrorEngaged = false;
   /** Whether the most recent `indexAll()`/`sync()` on this instance supplied a `--scip` artifact. */
@@ -545,7 +547,14 @@ export class CodeGraph {
     const store = SpannerStore.open(cfg);
     // Connectivity + provenance probe: one metadata read tells us the
     // database exists, we can auth, and which graph schema wrote it.
-    const schemaVersion = await store.getMetadata('schema_version');
+    let schemaVersion: string | null;
+    try {
+      await store.pinPublication();
+      schemaVersion = await store.getMetadata('schema_version');
+    } catch (err) {
+      await store.close().catch(() => undefined);
+      throw err;
+    }
     if (schemaVersion === null) {
       await store.close().catch(() => undefined);
       throw new Error(
@@ -2360,11 +2369,20 @@ export class CodeGraph {
     const regCfg = resolveRegistryTarget(this.projectRoot);
     if (!regCfg) {
       // No registry target (env pin with no repo identity): the original
-      // single-target push, unchanged.
-      return pushGraphToSpanner({
-        raw, queries: this.queries, store: this.spannerStore, projectRoot: this.projectRoot,
-        storeSource: opts?.storeSource,
+      // single-writer push. Publish only after the source bodies and metadata.
+      // Compare with the pinned hydration snapshot before opening this publication.
+      const { computePushDiff } = await import('./db/spanner-push');
+      const previous = await this.spannerStore.getMetadata('publication_id');
+      const diff = await computePushDiff(raw, this.queries, this.spannerStore);
+      const publication = await this.spannerStore.beginPublication({
+        key: 'publication_id', expect: current => current === previous,
       });
+      const result = await pushGraphToSpanner({
+        raw, queries: this.queries, store: this.spannerStore, projectRoot: this.projectRoot,
+        storeSource: opts?.storeSource, diff,
+      });
+      if (!await this.spannerStore.finishPublication(publication)) throw new Error('Graph publication superseded');
+      return result;
     }
 
     // Registry phase 3: both pushes run as ONE CLAIMED JOB (design §4.1/§4.6,
@@ -2497,6 +2515,9 @@ export class CodeGraph {
       }
       tlog(`[push-timing] plan persist + transition: ${Date.now() - tPlan}ms (${diff.allChanged.length} planned)`);
       await testSeam('after-plan', this.projectRoot);
+      const publication = await this.spannerStore.beginPublication({
+        key: fenceKey, expect: current => current === String(myEpoch),
+      });
 
       // Prefetch the registry receipts inventory concurrently with the
       // graph push — this job holds the claim, receipts only advance, and
@@ -2520,7 +2541,10 @@ export class CodeGraph {
       // Takeover healing (§4.3 rule 3): clean any partial/stale rows for the
       // predecessor's planned files and force-re-push them — graph side only;
       // registry groups are receipt-atomic and self-heal through their own wall.
-      const healPaths = claim.plannedHeal.filter((p) => diff.localByPath.has(p));
+      // A stale plan can predate beginPublication. In that case no graph
+      // writes need healing and scratch has no complete unchanged bundles.
+      // An actual interrupted publication already forced a full workbench.
+      const healPaths = this.queries.partialGraph ? [] : claim.plannedHeal.filter((p) => diff.localByPath.has(p));
       if (healPaths.length > 0) {
         await guard();
         const tHealDel = Date.now();
@@ -2566,10 +2590,9 @@ export class CodeGraph {
       const tCommit = Date.now();
       const committed = await ledger.commitPoint(handle, { targetSha, artifactCarried: carriedScip });
       tlog(`[push-timing] registry commit point: ${Date.now() - tCommit}ms`);
-      if (!committed) {
-        // Taken over while finishing: the successor owns the repo; our data
-        // is receipted and its diffs will no-op over it (§4.6). Not an error.
-      }
+      // A successor can claim immediately after commitPoint. Its publication
+      // token must survive a late completion from this writer.
+      if (committed) await this.spannerStore.finishPublication(publication);
       hb.stop();
       return result;
     } catch (err) {
