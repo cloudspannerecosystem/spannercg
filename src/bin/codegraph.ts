@@ -3490,49 +3490,17 @@ program
         return defaultTestPatterns.some(p => p.test(filePath));
       }
 
-      // BFS to find all transitive dependents of changed files, filtered to test files
-      const affectedTests = new Set<string>();
-      const allDependents = new Set<string>();
-
-      for (const file of changedFiles) {
-        // If the changed file is itself a test file, include it
-        if (isTestFile(file)) {
-          affectedTests.add(file);
-          continue;
-        }
-
-        // BFS through dependents
-        const queue: Array<{ file: string; depth: number }> = [{ file, depth: 0 }];
-        const visited = new Set<string>();
-        visited.add(file);
-
-        while (queue.length > 0) {
-          const current = queue.shift()!;
-          if (current.depth >= maxDepth) continue;
-
-          const dependents = await cg.getFileDependents(current.file);
-          for (const dep of dependents) {
-            if (visited.has(dep)) continue;
-            visited.add(dep);
-            allDependents.add(dep);
-
-            if (isTestFile(dep)) {
-              affectedTests.add(dep);
-            } else {
-              queue.push({ file: dep, depth: current.depth + 1 });
-            }
-          }
-        }
-      }
-
-      const sortedTests = Array.from(affectedTests).sort();
+      const { affectedTests } = await import('../graph/affected');
+      const { affectedTests: sortedTests, totalDependentsTraversed } = await affectedTests(
+        changedFiles, maxDepth, isTestFile, file => cg.getFileDependents(file),
+      );
 
       // Output
       if (options.json) {
         console.log(JSON.stringify({
           changedFiles,
           affectedTests: sortedTests,
-          totalDependentsTraversed: allDependents.size,
+          totalDependentsTraversed,
         }, null, 2));
       } else if (options.quiet) {
         for (const t of sortedTests) console.log(t);
