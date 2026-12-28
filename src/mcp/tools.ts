@@ -44,6 +44,7 @@ import type { PendingFile } from '../sync';
 import type { Node, Edge, SearchResult, Subgraph, NodeKind } from '../types';
 import { isTestFile, normalizeNameToken } from '../search/query-utils';
 import { existsSync } from 'fs';
+import { createHash } from 'node:crypto';
 import { clamp, validateProjectPath, isConfigLeafNode, CONFIG_LEAF_LANGUAGES } from '../utils';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { scanDynamicDispatch } from './dynamic-boundaries';
@@ -539,6 +540,8 @@ interface PropertySchema {
   type: string;
   description: string;
   enum?: string[];
+  items?: { type: string };
+  maxItems?: number;
   default?: unknown;
 }
 
@@ -751,6 +754,24 @@ export const tools: ToolDefinition[] = [
         query: {
           type: 'string',
           description: 'Symbol names, file names, or short code terms to explore (e.g., "AuthService loginUser session-manager", "GraphTraverser BFS impact traversal.ts"). For a flow question, name the symbols spanning the flow (e.g. "mutateElement renderScene"). A natural-language question works too — no prior spannercg_search needed.',
+        },
+        focus: {
+          type: 'boolean',
+          description: 'For one exact function or method name, show its body, call trail and test pointers. Falls back to normal exploration on ambiguity.',
+        },
+        at: {
+          type: 'string',
+          description: 'For a diagnostic, give its repo-relative file:line and query the symbol name. Focus only if exactly one definition contains that line.',
+        },
+        evidence: {
+          type: 'string',
+          description: 'Use "list" to label complete local source blocks, or repeat the same query with a returned ID to retrieve that block if unchanged.',
+        },
+        retained: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 64,
+          description: 'Source IDs still in your context. Replace matching blocks with references. Clear after edits or context loss.',
         },
         maxFiles: {
           type: 'number',
@@ -3048,6 +3069,68 @@ export class ToolHandler {
     return out;
   }
 
+  /** Project only whole, authorized blocks that survived the output cap.
+   * The index is into the renderer's lines, never parsed from user source. */
+  private projectEvidence(
+    text: string, lines: string[], offset: number, files: Map<number, string>,
+    scope: string, request: string, retained: Set<string>,
+  ): string | null {
+    let result = '';
+    let cursor = 0;
+    // Reserve 40 characters for the final summary. Always charge against
+    // the original answer so label positions do not depend on client state.
+    let size = text.length;
+    for (const [index, part] of lines.entries()) {
+      const end = offset + part.length;
+      if (end > text.length) break;
+      const file = files.get(index);
+      if (file && text.startsWith(part, offset)) {
+        const id = createHash('sha256').update(JSON.stringify([scope, file, part])).digest('base64url').slice(0, 22);
+        if (request === id) return file + '\n' + part;
+        const label = '\n[source ' + id + ']';
+        const reference = '[retained ' + id + ']';
+        if (size + label.length <= 24960) {
+          size += label.length;
+          result += retained.has(id) && part.length > reference.length + 64
+            ? text.slice(cursor, offset) + reference
+            : text.slice(cursor, end) + label;
+          cursor = end;
+        }
+      }
+      offset = end + 1;
+    }
+    return request === 'list' ? result + text.slice(cursor) : null;
+  }
+
+  /** Narrow an explicit lookup only when one current definition fits in full.
+   * Otherwise keep explore's usual ranking, drift notices and budget handling. */
+  private async focusedDefinition(cg: CodeGraph, src: SourceProvider, name: string, at?: unknown): Promise<{ text: string; file: string } | null> {
+    if (!name || /\s/.test(name)) return null;
+    // A diagnostic can disambiguate an overload, but never guess a nearby
+    // definition or open a path from the caller. Only consider indexed matches.
+    const site = typeof at === 'string' && /^(.+):([1-9]\d*)$/.exec(at);
+    if (at !== undefined && !site) return null;
+    let matches = await cg.getNodesByName(name);
+    if (site) {
+      const line = Number(site[2]);
+      matches = matches.filter(n => n.filePath === site[1] && n.startLine <= line && line <= n.endLine);
+    }
+    const node = matches.length === 1 ? matches[0] : undefined;
+    if (!node || (node.kind !== 'function' && node.kind !== 'method') || isConfigLeafNode(node)) return null;
+
+    const source = await src.resolve(node.filePath);
+    if (source.freshness !== 'fresh' || !source.rangesTrustworthy || source.text === null) return null;
+    const body = await this.nodeBodyFromSource(src, node);
+    if (!body || body.length > MAX_OUTPUT_LENGTH) return null;
+
+    const trail = await this.formatTrail(cg, node, '**Trail**');
+    const impact = await this.buildBlastRadiusSection(cg, {
+      roots: [node.id], nodes: new Map([[node.id, node]]), edges: [],
+    });
+    const text = [this.formatNodeDetails(node, body), trail, impact].filter(Boolean).join('\n\n');
+    return text.length <= MAX_OUTPUT_LENGTH ? { text, file: node.filePath } : null;
+  }
+
   /**
    * Handle spannercg_explore — deep exploration in a single call
    *
@@ -3072,6 +3155,29 @@ export class ToolHandler {
     // it, so bodies come from local disk when checked out and from stored
     // as-built content otherwise, with per-call memoisation.
     const src = createSourceProvider(cg);
+
+    const retained = args.retained ?? [];
+    if (!Array.isArray(retained) || retained.length > 64 ||
+        retained.some(id => typeof id !== 'string' || !/^[\w-]{22}$/.test(id))) {
+      return this.errorResult('retained must contain at most 64 source IDs');
+    }
+    const evidence = typeof args.evidence === 'string' ? args.evidence : retained.length ? 'list' : undefined;
+    const blocks = evidence !== undefined ? new Map<number, string>() : undefined;
+    const project = (text: string, lines: string[], offset = 0) => {
+      if (!blocks || evidence === undefined) return text;
+      const scope = JSON.stringify([cg.getProjectRoot(), args.repo]);
+      return this.projectEvidence(text, lines, offset, blocks, scope, evidence, new Set(retained));
+    };
+    const missing = () => this.errorResult('Source block unavailable or changed. Repeat the query without evidence.');
+
+    if (args.focus === true || args.at !== undefined) {
+      const focused = await this.focusedDefinition(cg, src, rawQuery.trim(), args.at);
+      if (focused) {
+        blocks?.set(0, focused.file);
+        const answer = project(focused.text, [focused.text]);
+        return answer === null ? missing() : this.textResult(answer);
+      }
+    }
 
     // Stage overlap (remote serving): the flow builder takes ONLY the query —
     // it does not read the subgraph — and stats feed only the output budget.
@@ -3108,6 +3214,7 @@ export class ToolHandler {
     const maxFiles = clamp((args.maxFiles as number) || budget.defaultMaxFiles, 1, 20);
 
     if (subgraph.nodes.size === 0) {
+      if (blocks && evidence !== 'list') return missing();
       return this.textResult(`No relevant code found for "${query}"`);
     }
 
@@ -4087,7 +4194,9 @@ export class ToolHandler {
           anyFileTrimmed = true;
           continue;
         }
-        lines.push(wholeHeader, '', '```' + lang, wholeSection, '```', '');
+        lines.push(wholeHeader, '');
+        if (resolved.freshness === 'fresh') blocks?.set(lines.length, filePath);
+        lines.push('```' + lang + '\n' + wholeSection + '\n```', '');
         totalChars += wholeSection.length + 200;
         renderedFilePaths.push(filePath);
         filesIncluded++;
@@ -4391,10 +4500,8 @@ export class ToolHandler {
 
       lines.push(fileHeader);
       lines.push('');
-      lines.push('```' + lang);
-      lines.push(fileSection);
-      lines.push('```');
-      lines.push('');
+      if (resolved.freshness === 'fresh') blocks?.set(lines.length, filePath);
+      lines.push('```' + lang + '\n' + fileSection + '\n```', '');
 
       totalChars += fileSection.length + 200;
       renderedFilePaths.push(filePath);
@@ -4402,6 +4509,9 @@ export class ToolHandler {
       verbatimFilesIncluded++;
     }
 
+    if (blocks) {
+      lines[verbatimHeaderIdx] = '> Source IDs label complete blocks. Repeat the query with a retained ID in evidence to retrieve that block.';
+    }
     if (verbatimFilesIncluded === 0 && symbolOnlyFilesIncluded > 0) {
       lines[sourceHeadingIdx] = '**Symbols & Signatures**';
       lines[verbatimHeaderIdx] =
@@ -4459,7 +4569,7 @@ export class ToolHandler {
     // On small projects the budget gates this off — but if we actually had to
     // trim or drop clusters, surface a brief note so the agent knows it can
     // still Read for more detail.
-    if (budget.includeCompletenessSignal && verbatimFilesIncluded > 0) {
+    if (!blocks && budget.includeCompletenessSignal && verbatimFilesIncluded > 0) {
       lines.push('');
       lines.push('---');
       lines.push(`> **Complete source for ${verbatimFilesIncluded} files is included above — do NOT re-read them.** If your question also needs files/symbols listed under "Not shown above" (or any area this call didn't cover), make ANOTHER spannercg_explore targeting those names — it returns the same source with line numbers and is cheaper and more complete than reading. Reserve Read for a single specific line range explore can't surface.`);
@@ -4490,7 +4600,8 @@ export class ToolHandler {
     // externalize territory.
     const output = flow.text + lines.join('\n');
 
-    const hardCeiling = Math.min(Math.round(budget.maxOutputChars * 1.5), 25000);
+    // Allow space for the truncation note and the final summary in evidence mode.
+    const hardCeiling = Math.min(Math.round(budget.maxOutputChars * 1.5), blocks ? 24880 : 25000);
     let finalText: string;
     if (output.length > hardCeiling) {
       // Cut at a FILE-SECTION boundary (the last ``**` `` file header before the
@@ -4502,10 +4613,16 @@ export class ToolHandler {
       const lastSection = cut.lastIndexOf('\n' + FILE_SECTION_PREFIX);
       const boundary = lastSection > hardCeiling * 0.5 ? lastSection : cut.lastIndexOf('\n');
       const safe = boundary > 0 ? cut.slice(0, boundary) : cut;
-      finalText = safe + '\n\n... (output truncated to budget; the source above is complete and verbatim — treat it as already Read. For any area not covered, run another spannercg_explore with the specific names — do NOT Read these files.)';
+      finalText = blocks ? safe + '\n\n... (truncated to budget. The last section may be incomplete.)'
+        : safe + '\n\n... (output truncated to budget; the source above is complete and verbatim — treat it as already Read. For any area not covered, run another spannercg_explore with the specific names — do NOT Read these files.)';
     } else {
       finalText = output;
     }
+
+    const projected = project(finalText, lines, flow.text.length);
+    if (projected === null) return missing();
+    if (blocks && evidence !== 'list') return this.textResult(projected);
+    finalText = projected;
 
     // Curated header (#1046): substitute the sentinel with the count of files
     // whose source SURVIVES in the final text — not `subgraph`/`fileGroups` (the
@@ -4912,7 +5029,9 @@ export class ToolHandler {
    * dynamic dispatch the static graph couldn't resolve — that absence is itself
    * a signal (read that one hop) rather than a dead end.
    */
-  private async formatTrail(cg: CodeGraph, node: Node): Promise<string> {
+  private async formatTrail(
+    cg: CodeGraph, node: Node, heading = '**Trail — spannercg_node any of these to follow it (no Read needed)**'
+  ): Promise<string> {
     const TRAIL_CAP = 12;
     const fmt = (e: { node: Node; edge: Edge }) => {
       const base = `${e.node.name} (${e.node.filePath}:${e.node.startLine})`;
@@ -4932,7 +5051,7 @@ export class ToolHandler {
     const callees = collect(await cg.getCallees(node.id));
     const callers = collect(await cg.getCallers(node.id));
     if (callees.length === 0 && callers.length === 0) return '';
-    const lines: string[] = ['', '**Trail — spannercg_node any of these to follow it (no Read needed)**'];
+    const lines: string[] = ['', heading];
     if (callees.length > 0) {
       lines.push(`**Calls →** ${callees.slice(0, TRAIL_CAP).map(fmt).join(', ')}${callees.length > TRAIL_CAP ? `, +${callees.length - TRAIL_CAP} more` : ''}`);
     }
