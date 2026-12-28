@@ -21,7 +21,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { CodeGraph } from '../src';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
-import { loadScipDocuments, parseSymbolName, applyScipOverlay } from '../src/extraction/scip-adapter';
+import { loadScipDocuments, parseSymbolName, applyScipOverlay, createNodeAtDef } from '../src/extraction/scip-adapter';
 
 beforeAll(async () => {
   await initGrammars();
@@ -192,7 +192,7 @@ describe('SCIP wire decoding', () => {
     expect(docs.map((d) => d.relativePath)).toEqual(['a.ts', 'b.ts']);
     const b = docs[1];
     expect(b.occurrences).toHaveLength(5);
-    expect(b.occurrences[1]).toEqual({ line: 3, symbol: SYM.greet, roles: 0 });
+    expect(b.occurrences[1]).toEqual({ line: 3, column: 9, symbol: SYM.greet, roles: 0 });
     expect(b.symbols[0].relationships[0]).toEqual({ symbol: SYM.base, isImplementation: true });
   });
 
@@ -200,7 +200,19 @@ describe('SCIP wire decoding', () => {
     const dir = createTempDir();
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
     const docs = loadScipDocuments(writeFixtureScip(dir, { legacyRanges: true }));
-    expect(docs[1].occurrences[1]).toEqual({ line: 3, symbol: SYM.greet, roles: 0 });
+    expect(docs[1].occurrences[1]).toEqual({ line: 3, column: 9, symbol: SYM.greet, roles: 0 });
+  });
+
+  it('projects UTF-8 and UTF-32 sites onto UTF-16 spans only when document text is available', () => {
+    const dir = createTempDir();
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const scip = path.join(dir, 'sites.scip');
+    fs.writeFileSync(scip, index([
+      document('a.ts', [occurrence(0, 4, 9, SYM.greet), str(5, '🚀greet'), vint(6, 1)]),
+      document('b.ts', [occurrence(0, 1, 6, SYM.greet), str(5, '🚀greet'), vint(6, 3)]),
+      document('c.ts', [occurrence(0, 4, 9, SYM.greet), vint(6, 1)]),
+    ]));
+    expect(loadScipDocuments(scip).map(d => d.occurrences[0]!.column)).toEqual([2, 2, undefined]);
   });
 
   it('skips unknown length-delimited fields without desyncing', () => {
@@ -220,8 +232,8 @@ describe('SCIP wire decoding', () => {
     fs.writeFileSync(p, buf);
     const docs = loadScipDocuments(p);
     expect(docs[0].occurrences).toHaveLength(2);
-    expect(docs[0].occurrences[0]).toEqual({ line: 3, symbol: SYM.greet, roles: 0 });
-    expect(docs[0].occurrences[1]).toEqual({ line: 5, symbol: SYM.base, roles: 1 });
+    expect(docs[0].occurrences[0]).toEqual({ line: 3, column: 9, symbol: SYM.greet, roles: 0 });
+    expect(docs[0].occurrences[1]).toEqual({ line: 5, column: 0, symbol: SYM.base, roles: 1 });
   });
 });
 
@@ -248,6 +260,47 @@ describe('multi-input loading (mixed-language repos)', () => {
 });
 
 describe('applyScipOverlay (write-time partition)', () => {
+  it('uses columns for same-line overloads, and abstains on unresolved ties', () => {
+    const target = 'scip-x npm t 1 `a.ts`/Beta#run().';
+    const nodes = ['Alpha', 'Beta'].map((owner, i) => ({
+      id: owner, name: 'run', qualifiedName: owner + '::run', kind: 'method', filePath: 'a.ts',
+      startLine: 1, endLine: 1, startColumn: [14, 52][i], endColumn: [24, 62][i],
+    })) as import('../src/types').Node[];
+    const bind = (column?: number) => createNodeAtDef(() => ({ relPath: 'a.ts', line: 0, column }), () => nodes);
+    expect(bind(52)(target)?.id).toBe('Beta');
+    expect(bind()(target.replace('Beta#', ''))).toBeNull();
+    // An extraction collision can leave only the wrong owner in SQLite.
+    nodes.pop();
+    expect(bind(52)(target)).toBeNull();
+  });
+
+  it('retains exact function-value and invocation sites across a refresh, even for same-line callers', async () => {
+    const dir = createTempDir();
+    const line = 'export function first(){ return [greet,greet()]; } export function second(){ return greet(); }';
+    fs.writeFileSync(path.join(dir, 'a.ts'), A_TS);
+    fs.writeFileSync(path.join(dir, 'b.ts'), "import { greet } from './a';\n" + line);
+    const scipIndexPath = path.join(dir, 'index.scip');
+    const sites = [...line.matchAll(/greet/g)].map(m => occurrence(1, m.index!, m.index! + 5, SYM.greet));
+    const write = (refs: number[][]) => fs.writeFileSync(scipIndexPath, index([
+      document('a.ts', [occurrence(0, 16, 21, SYM.greet, 1)]), document('b.ts', refs),
+    ]));
+    write(sites);
+    const cg = await CodeGraph.init(dir, { index: false });
+    cleanups.push(() => { cg.destroy(); fs.rmSync(dir, { recursive: true, force: true }); });
+    await cg.indexAll({ scipIndexPath });
+    const q = (cg as unknown as { queries: import('../src/db/queries').QueryBuilder }).queries;
+    const edges = (name: string) => q.getOutgoingEdges(q.getNodesByFile('b.ts').find(n => n.name === name)!.id)
+      .filter(e => e.provenance === 'scip').map(e => [e.kind, e.column]).sort();
+    const first = [['calls', line.indexOf('greet()')], ['references', line.indexOf('greet')]];
+    expect(edges('first')).toEqual(first);
+    expect(edges('second')).toEqual([['calls', line.lastIndexOf('greet')]]);
+    write(sites.slice(0, 2));
+    await cg.sync({ scipIndexPath });
+    expect(edges('first')).toEqual(first);
+    expect(edges('second')).toEqual([]);
+  });
+
+
   it('binds a Rust call to the impl method through SCIP', async () => {
     const dir = createTempDir();
     fs.writeFileSync(path.join(dir, 'lib.rs'), `struct Store;

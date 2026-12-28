@@ -34,6 +34,7 @@ import {
   createFileNodes,
   createNodeAtDef,
   type ScipBindCtx,
+  type ScipDefinition,
 } from './scip-adapter';
 import { PhonebookReader } from './scip-phonebook';
 import type { Node } from '../types';
@@ -78,11 +79,12 @@ function rawDb(): RawDb {
 // and nodeAtDef), and only the fields binding reads are materialized.
 function getNodesByFile(filePath: string): Node[] {
   const rows = rawDb()
-    .prepare('SELECT id, kind, name, file_path, start_line, end_line FROM nodes WHERE file_path = ? ORDER BY start_line')
-    .all(filePath) as Array<{ id: string; kind: string; name: string; file_path: string; start_line: number; end_line: number }>;
+    .prepare('SELECT id, kind, name, qualified_name, file_path, start_line, end_line, start_column, end_column FROM nodes WHERE file_path = ? ORDER BY start_line')
+    .all(filePath) as Array<{ id: string; kind: string; name: string; qualified_name: string; file_path: string; start_line: number; end_line: number; start_column: number; end_column: number }>;
   return rows.map((r) => ({
     id: r.id, kind: r.kind, name: r.name,
     filePath: r.file_path, startLine: r.start_line, endLine: r.end_line,
+    qualifiedName: r.qualified_name, startColumn: r.start_column, endColumn: r.end_column,
   })) as unknown as Node[];
 }
 
@@ -103,7 +105,7 @@ function handleDecode(msg: DecodeMsg): void {
     if (!list) byFile.set(d.file, (list = []));
     list.push(d);
   }
-  const results: Array<{ docIndex: number; relPath: string; docHash: string; defCands: Array<[string, number]> }> = [];
+  const results: Array<{ docIndex: number; relPath: string; docHash: string; defCands: Array<[string, number, number | undefined]> }> = [];
   let decoded = 0;
   for (const [file, list] of byFile) {
     const fd = fs.openSync(file, 'r');
@@ -116,11 +118,11 @@ function handleDecode(msg: DecodeMsg): void {
         // First Definition occurrence per symbol IN LIST ORDER — must match
         // the sequential defs.set semantics exactly.
         const seenSym = new Set<string>();
-        const defCands: Array<[string, number]> = [];
+        const defCands: Array<[string, number, number | undefined]> = [];
         for (const occ of doc.occurrences) {
           if ((occ.roles & 1) !== 0 && occ.line >= 0 && !seenSym.has(occ.symbol)) {
             seenSym.add(occ.symbol);
-            defCands.push([occ.symbol, occ.line]);
+            defCands.push([occ.symbol, occ.line, occ.column]);
           }
         }
         results.push({ docIndex: d.docIndex, relPath: doc.relativePath, docHash: doc.docHash, defCands });
@@ -139,9 +141,9 @@ function handleDecode(msg: DecodeMsg): void {
 function handleBind(msg: BindMsg): void {
   const reader = new PhonebookReader(msg.sab);
   const fileNodes = createFileNodes(getNodesByFile, findFileBySuffix);
-  const defLookup = (symbol: string): { relPath: string; line: number } | null => {
+  const defLookup = (symbol: string): ScipDefinition | null => {
     const hit = reader.lookup(symbol);
-    return hit ? { relPath: msg.relPathTable[hit.relPathIdx]!, line: hit.line } : null;
+    return hit ? { relPath: msg.relPathTable[hit.relPathIdx]!, line: hit.line, column: hit.column } : null;
   };
   const ctx: ScipBindCtx = {
     fileNodes,

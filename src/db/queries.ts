@@ -2207,6 +2207,26 @@ export class QueryBuilder {
   /** Disposable hydration does not contain all source and target nodes. */
   partialGraph = false;
 
+  /** The overlay consumes unresolved refs. Keep only the coordinates of
+   * functions used as values for artifact-only refreshes. The node FK clears
+   * them on source replacement, and older workbenches create the cache lazily. */
+  scipValueSites(): Set<string> {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS scip_value_sites (
+        node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        line INTEGER NOT NULL, col INTEGER NOT NULL,
+        PRIMARY KEY(node_id, line, col)
+      ) WITHOUT ROWID;
+      INSERT OR IGNORE INTO scip_value_sites
+        SELECT from_node_id, line, col FROM unresolved_refs WHERE reference_kind = 'function_ref';
+    `);
+    const sites = new Set<string>();
+    for (const row of this.db.prepare('SELECT node_id, line, col FROM scip_value_sites').iterate()) {
+      sites.add(`${row.node_id}:${row.line}:${row.col}`);
+    }
+    return sites;
+  }
+
   getScipStamps(): Map<string, string> {
     const stamps = new Map<string, string>();
     for (const row of this.db.prepare("SELECT path, scip_doc_hash FROM files WHERE scip_doc_hash IS NOT NULL AND scip_doc_hash != ''").iterate()) {

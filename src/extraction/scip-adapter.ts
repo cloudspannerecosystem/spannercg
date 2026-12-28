@@ -107,6 +107,7 @@ class WireReader {
 interface ScipOccurrence {
   /** 0-based start line of the occurrence. */
   line: number;
+  column?: number;
   symbol: string;
   /** SymbolRole bitset; bit 1 = Definition. */
   roles: number;
@@ -133,20 +134,22 @@ export interface ScipDocument {
   docHash: string;
 }
 
-function readLineRange(r: WireReader): number {
+function readLineRange(r: WireReader): { line: number; column: number } {
   // SingleLineRange{line=1,...} / MultiLineRange{start_line=1,...} — field 1
   // is the (0-based) start line in both shapes.
-  let line = 0;
+  let line = 0, column = 0;
   while (!r.done) {
     const [f, w] = r.tag();
     if (f === 1 && w === 0) line = r.varint();
+    else if (f === 2 && w === 0) column = r.varint();
     else r.skip(w);
   }
-  return line;
+  return { line, column };
 }
 
 function readOccurrence(r: WireReader): ScipOccurrence {
   let line = -1;
+  let column: number | undefined;
   let symbol = '';
   let roles = 0;
   while (!r.done) {
@@ -154,15 +157,16 @@ function readOccurrence(r: WireReader): ScipOccurrence {
     if (f === 1) {
       // Deprecated packed range [startLine, startChar, (endLine,) endChar].
       const range = w === 2 ? r.packedVarints() : [r.varint()];
-      if (line < 0 && range.length > 0) line = range[0]!;
+      if (line < 0 && range.length > 0) [line, column] = [range[0]!, range[1]];
+      else if (w === 0 && column === undefined) column = range[0];
     } else if (f === 8 || f === 9) {
       // single_line_range / multi_line_range (current encoding).
-      line = readLineRange(r.sub());
+      ({ line, column } = readLineRange(r.sub()));
     } else if (f === 2) symbol = r.bytes().toString('utf8');
     else if (f === 3 && w === 0) roles = r.varint();
     else r.skip(w);
   }
-  return { line, symbol, roles };
+  return { line, column, symbol, roles };
 }
 
 function readRelationship(r: WireReader): ScipRelationship {
@@ -191,6 +195,8 @@ function readSymbolInfo(r: WireReader): ScipSymbolInfo {
 
 function readDocument(r: WireReader, docHash: string): ScipDocument {
   let relativePath = '';
+  let encoding = 0;
+  let text: string | undefined;
   const occurrences: ScipOccurrence[] = [];
   const symbols: ScipSymbolInfo[] = [];
   while (!r.done) {
@@ -198,7 +204,21 @@ function readDocument(r: WireReader, docHash: string): ScipDocument {
     if (f === 1) relativePath = r.bytes().toString('utf8');
     else if (f === 2) occurrences.push(readOccurrence(r.sub()));
     else if (f === 3) symbols.push(readSymbolInfo(r.sub()));
+    else if (f === 5) text = r.bytes().toString('utf8');
+    else if (f === 6) encoding = r.varint();
     else r.skip(w);
+  }
+  // web-tree-sitter uses UTF-16 offsets. Preserve legacy columns when no
+  // encoding is declared. Never compare a declared byte/codepoint offset
+  // with a UTF-16 span if the producer omitted the text needed to convert it.
+  if (encoding === 1 || encoding === 3) {
+    const lines = text?.split('\n');
+    for (const occ of occurrences) {
+      const line = lines?.[occ.line];
+      if (line === undefined || occ.column === undefined) occ.column = undefined;
+      else if (encoding === 1) occ.column = Buffer.from(line).subarray(0, occ.column).toString('utf8').length;
+      else occ.column = Array.from(line).slice(0, occ.column).join('').length;
+    }
   }
   return { relativePath, occurrences, symbols, docHash };
 }
@@ -357,7 +377,7 @@ export function validateScipInputs(scipPath: string | string[]): string[] {
 export function hashScipInputs(scipPath: string | string[]): string {
   // Rebuild legacy file-level aggregates once, even if the artifact bytes
   // haven't changed. Leave the per-document source digests untouched.
-  const h = createHash('sha256').update('scip-bound-facts-v2\0');
+  const h = createHash('sha256').update('scip-bound-sites-v3\0');
   for (const f of collectScipFiles(scipPath)) {
     h.update(f).update('\0').update(fs.readFileSync(f)).update('\0');
   }
@@ -458,6 +478,7 @@ export interface ScipEdgeEvent {
   target: string;
   kind: EdgeKind;
   line: number | undefined;
+  column?: number;
   refName: string;
 }
 export interface ScipExtRefEvent {
@@ -466,6 +487,7 @@ export interface ScipExtRefEvent {
   nodeId: string;
   edgeKind: string;
   line: number | null;
+  column?: number;
 }
 export interface ScipDocBindResult {
   relPath: string;
@@ -476,12 +498,13 @@ export interface ScipDocBindResult {
   extRefEvents: ScipExtRefEvent[];
   unmatched: number;
 }
+export interface ScipDefinition { relPath: string; line: number; column?: number }
 export interface ScipBindCtx {
   fileNodes(relPath: string): Node[] | null;
   nodeAtDef(symbol: string): Node | null;
   defsHas(symbol: string): boolean;
   /** SPANNERCG_SCIP_DEBUG support only. */
-  defsGet?(symbol: string): { relPath: string; line: number } | null;
+  defsGet?(symbol: string): ScipDefinition | null;
   dbg?: string;
 }
 
@@ -507,32 +530,48 @@ export function createFileNodes(
   };
 }
 
-/** Innermost container whose span holds `line` (1-based). Containers are
- *  filtered once per node list and results memoized per line — pure caching,
- *  byte-identical selection to the original linear scan. */
-const enclosingCache = new WeakMap<Node[], { containers: Node[]; byLine: Map<number, Node | null> }>();
-export function enclosingContainer(nodes: Node[], line: number): Node | null {
+function covers(n: Node, line: number, column: number): boolean {
+  return (n.startLine < line || (n.startLine === line && n.startColumn <= column)) &&
+    (n.endLine > line || (n.endLine === line && column < n.endColumn));
+}
+
+// Cache candidates per line, not a single winner. Multiple callers can occupy
+// one line and each occurrence must select the smallest enclosing span.
+const enclosingCache = new WeakMap<Node[], { containers: Node[]; byLine: Map<number, Node[]> }>();
+export function enclosingContainer(nodes: Node[], line: number, column?: number): Node | null {
   let c = enclosingCache.get(nodes);
   if (!c) {
-    c = { containers: nodes.filter((n) => CONTAINER_KINDS.has(n.kind)), byLine: new Map() };
+    c = { containers: nodes.filter(n => CONTAINER_KINDS.has(n.kind)), byLine: new Map() };
     enclosingCache.set(nodes, c);
   }
-  const memo = c.byLine.get(line);
-  if (memo !== undefined) return memo;
-  let best: Node | null = null;
-  for (const n of c.containers) {
-    if (n.startLine > line || n.endLine < line) continue;
-    if (!best || n.endLine - n.startLine < best.endLine - best.startLine) best = n;
+  let candidates = c.byLine.get(line);
+  if (!candidates) {
+    candidates = c.containers.filter(n => n.startLine <= line && line <= n.endLine);
+    c.byLine.set(line, candidates);
   }
-  c.byLine.set(line, best);
-  return best;
+  if (candidates.length < 2) return candidates[0] ?? null;
+  let best: Node | null = null;
+  let ambiguous = false;
+  for (const n of candidates) {
+    if (column !== undefined && !covers(n, line, column)) continue;
+    const span = n.endLine - n.startLine;
+    if (!best || span < best.endLine - best.startLine ||
+        (span === best.endLine - best.startLine && column !== undefined &&
+         n.startColumn >= best.startColumn && n.endColumn <= best.endColumn &&
+         (n.startColumn !== best.startColumn || n.endColumn !== best.endColumn))) {
+      best = n;
+      ambiguous = false;
+    } else if (span === best.endLine - best.startLine && (column === undefined ||
+        (n.startColumn === best.startColumn && n.endColumn === best.endColumn))) ambiguous = true;
+  }
+  return ambiguous ? null : best;
 }
 
 /** Node defined at a SCIP def site (name match, nearest startLine, ±2
  *  tolerance), memoized per symbol. The def-site lookup is injected: a Map
  *  on the sequential path, the shared phonebook in workers. */
 export function createNodeAtDef(
-  defLookup: (symbol: string) => { relPath: string; line: number } | null,
+  defLookup: (symbol: string) => ScipDefinition | null,
   fileNodes: (relPath: string) => Node[] | null
 ): (symbol: string) => Node | null {
   const memo = new Map<string, Node | null>();
@@ -549,19 +588,27 @@ export function createNodeAtDef(
       const defLine = def.line + 1; // SCIP is 0-based
       let best: Node | null = null;
       let bestDist = Infinity;
+      let tied = false;
+      const owner = parsed.shape === 'method' && symbol.includes(`#${parsed.name}(`)
+        ? parseSymbolName(ownerTypeSymbol(symbol) ?? '')?.name : undefined;
       for (const n of nodes) {
         // Synthetic `file:<relPath>` container nodes are never SCIP symbol
         // definitions (and exceed `symbol_defs.node_id STRING(64)` on deep paths).
         if (n.kind === 'file') continue;
         if (n.name !== parsed.name) continue;
+        if (owner && n.qualifiedName?.includes('::') && n.qualifiedName.split('::').at(-2) !== owner) continue;
         const dist = Math.abs(n.startLine - defLine);
         if (dist > 2) continue;
+        // Some older writers emit column zero for all sites. Never use
+        // row order as the tie-break for two otherwise identical matches.
+        if (dist === 0 && def.column && !covers(n, defLine, def.column)) continue;
         if (dist < bestDist) {
           best = n;
           bestDist = dist;
-        }
+          tied = false;
+        } else if (dist === bestDist) tied = true;
       }
-      return best;
+      return tied ? null : best;
     };
     const result = compute();
     memo.set(symbol, result);
@@ -586,18 +633,18 @@ export function bindScipDoc(doc: ScipDocument, ctx: ScipBindCtx): ScipDocBindRes
   if (!nodes) return out; // outside our index (generated sources, excluded)
   out.coveredFile = nodes[0]!.filePath;
   const { nodeAtDef, dbg } = ctx;
-  const addEdge = (source: string, target: string, kind: EdgeKind, line: number | undefined, refName: string) =>
-    out.edgeEvents.push({ source, target, kind, line, refName });
-  const addExtRef = (filePath: string, symbolFull: string, nodeId: string, edgeKind: string, line: number | null) => {
+  const addEdge = (source: string, target: string, kind: EdgeKind, line: number | undefined, refName: string, column?: number) =>
+    out.edgeEvents.push({ source, target, kind, line, refName, column });
+  const addExtRef = (filePath: string, symbolFull: string, nodeId: string, edgeKind: string, line: number | null, column?: number) => {
     if (ctx.defsHas(symbolFull)) return; // defined in-corpus: unbound ≠ external
-    out.extRefEvents.push({ filePath, symbolFull, nodeId, edgeKind, line });
+    out.extRefEvents.push({ filePath, symbolFull, nodeId, edgeKind, line, column });
   };
 
   for (const occ of doc.occurrences) {
     if ((occ.roles & 1) !== 0 || occ.line < 0) continue; // definitions handled below
     if (occ.symbol.startsWith('local ')) continue;
     const line = occ.line + 1;
-    const caller = enclosingContainer(nodes, line);
+    const caller = enclosingContainer(nodes, line, occ.column);
     if (!caller) continue;
 
     const parsed = parseSymbolName(occ.symbol);
@@ -607,10 +654,10 @@ export function bindScipDoc(doc: ScipDocument, ctx: ScipBindCtx): ScipDocBindRes
     if (parsed.shape === 'method' && parsed.name === '<init>') {
       const owner = ownerTypeSymbol(occ.symbol);
       const target = owner ? nodeAtDef(owner) : null;
-      if (target) addEdge(caller.id, target.id, 'instantiates', line, target.name);
+      if (target) addEdge(caller.id, target.id, 'instantiates', line, target.name, occ.column);
       else {
         out.unmatched++;
-        addExtRef(caller.filePath, owner ?? occ.symbol, caller.id, 'instantiates', line);
+        addExtRef(caller.filePath, owner ?? occ.symbol, caller.id, 'instantiates', line, occ.column);
       }
       continue;
     }
@@ -622,14 +669,14 @@ export function bindScipDoc(doc: ScipDocument, ctx: ScipBindCtx): ScipDocBindRes
         console.error(`[scip-debug] UNBOUND ref ${occ.symbol} @${doc.relativePath}:${occ.line + 1} — def=${def ? `${def.relPath}:${def.line + 1}` : 'NONE'} parsed=${JSON.stringify(parseSymbolName(occ.symbol))}`);
       }
       out.unmatched++; // external (stdlib/deps) or unindexed
-      addExtRef(caller.filePath, occ.symbol, caller.id, parsed.shape === 'method' ? 'calls' : 'references', line);
+      addExtRef(caller.filePath, occ.symbol, caller.id, parsed.shape === 'method' ? 'calls' : 'references', line, occ.column);
       continue;
     }
     if (dbg && occ.symbol.includes(dbg)) {
       console.error(`[scip-debug] bound ref ${occ.symbol} @${doc.relativePath}:${occ.line + 1} -> ${target.name}@${target.filePath}:${target.startLine} caller=${caller.name}`);
     }
     const kind: EdgeKind = CALLABLE_KINDS.has(target.kind) ? 'calls' : 'references';
-    addEdge(caller.id, target.id, kind, line, target.name);
+    addEdge(caller.id, target.id, kind, line, target.name, occ.column);
   }
 
   // implements/extends/overrides from SCIP relationships.
@@ -812,7 +859,7 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
 
   let docs: ScipDocument[] | null = null;
   let pool: OverlayWorkerPool | null = null;
-  let defs: Map<string, { relPath: string; line: number }>;
+  let defs: Map<string, ScipDefinition>;
   if (parallelBoundaries) {
     console.log(`SCIP overlay: ${parallelBoundaries.length} covered documents — parallel mode, ${workerCount} workers`);
     pool = new OverlayWorkerPool(workerCount, dbFile, workerPath, dbg);
@@ -838,7 +885,7 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
     for (const doc of docs) {
       for (const occ of doc.occurrences) {
         if ((occ.roles & 1) !== 0 && occ.line >= 0 && !defs.has(occ.symbol)) {
-          defs.set(occ.symbol, { relPath: doc.relativePath, line: occ.line });
+          defs.set(occ.symbol, { relPath: doc.relativePath, line: occ.line, column: occ.column });
         }
       }
     }
@@ -876,8 +923,8 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
       extRefAgg.set(key, { filePath, symbolFull, nodeId, edgeKind, firstLine: line, occCount: 1 });
     }
   };
-  const addEdge = (source: string, target: string, kind: EdgeKind, line: number | undefined, refName: string) => {
-    const key = `${source}|${target}|${kind}|${line ?? -1}`;
+  const addEdge = (source: string, target: string, kind: EdgeKind, line: number | undefined, refName: string, column?: number) => {
+    const key = `${source}|${target}|${kind}|${line ?? -1}|${column ?? -1}`;
     if (seen.has(key) || source === target) return;
     seen.add(key);
     edges.push({
@@ -885,6 +932,7 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
       target,
       kind,
       line,
+      column,
       metadata: { resolvedBy: 'scip-overlay', refName, confidence: 1.0 },
       provenance: 'scip',
     } as Edge);
@@ -892,10 +940,21 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
   };
 
   const prior = queries.getScipStamps();
+  const values = queries.scipValueSites();
   const ownerBySource = new Map<string, string>();
   const docHashByFile = new Map<string, string>();
   const mergeDoc = (r: ScipDocBindResult) => {
     if (!r.coveredFile) return; // outside our index (generated sources, excluded)
+    // SCIP identifies the target but a callable can be passed as a value.
+    // Use the extractor's exact site, including the column, for both sinks.
+    if (values.size) {
+      for (const e of r.edgeEvents) {
+        if (e.kind === 'calls' && values.has(`${e.source}:${e.line}:${e.column}`)) e.kind = 'references';
+      }
+      for (const x of r.extRefEvents) {
+        if (x.edgeKind === 'calls' && values.has(`${x.nodeId}:${x.line}:${x.column}`)) x.edgeKind = 'references';
+      }
+    }
     // The same caller document can bind to another target after a dependency
     // changes. Include its bound facts in both graph and registry receipts.
     const digest = createHash('sha256').update(docHashByFile.get(r.coveredFile) ?? '')
@@ -905,7 +964,7 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
     stats.unmatchedTargets += r.unmatched;
     for (const e of r.edgeEvents) {
       if (prior.size) ownerBySource.set(e.source, r.coveredFile);
-      addEdge(e.source, e.target, e.kind, e.line, e.refName);
+      addEdge(e.source, e.target, e.kind, e.line, e.refName, e.column);
     }
     for (const x of r.extRefEvents) addExtRef(x.filePath, x.symbolFull, x.nodeId, x.edgeKind, x.line);
   };
@@ -935,7 +994,7 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
     a.kind < b.kind ? -1 : a.kind > b.kind ? 1 :
     a.source < b.source ? -1 : a.source > b.source ? 1 :
     a.target < b.target ? -1 : a.target > b.target ? 1 :
-    (a.line ?? -1) - (b.line ?? -1)
+    (a.line ?? -1) - (b.line ?? -1) || (a.column ?? -1) - (b.column ?? -1)
   );
   stats.edges = edges.length;
 
