@@ -1279,7 +1279,8 @@ export class ToolHandler {
    *  ambiguous names and a missing router raise RepoGuidanceError — a
    *  success-shaped list the agent corrects from in one round trip. */
   private async getRepoGraph(repo: string): Promise<CodeGraph> {
-    if (!this.repoRouter) {
+    const router = this.repoRouter;
+    if (!router) {
       throw new RepoGuidanceError(
         `Cross-repo queries aren't available here — this spannercg server isn't bound to a shared ` +
         `instance. Query the local project (omit \`repo\`), or point the server at an instance ` +
@@ -1288,14 +1289,15 @@ export class ToolHandler {
     }
     let res;
     try {
-      res = await this.repoRouter.resolve(repo);
+      res = await router.resolve(repo);
     } catch (err) {
       // Registry unreachable → environmental, not a malfunction. Success-shaped
       // so the agent retries later instead of abandoning the toolset.
       if (err instanceof RegistryUnavailableError) {
+        if (repo.includes('::')) throw new RepoGuidanceError(err.message);
         const detail = err.message ? `\n${err.message}` : '';
         throw new RepoGuidanceError(
-          `Can't reach the shared instance (${this.repoRouter.instanceLabel}) to look up "${repo}" right now — ` +
+          `Can't reach the shared instance (${router.instanceLabel}) to look up "${repo}" right now — ` +
           `the registry is unavailable. The local project still works; retry the cross-repo query shortly.${detail}`
         );
       }
@@ -1303,7 +1305,7 @@ export class ToolHandler {
     }
     if (res.ok) {
       try {
-        return await this.repoRouter.open(res.repo);
+        return await router.open(res.repo);
       } catch (err) {
         // The repo resolves, but its graph isn't servable yet — never created,
         // mid-first-push, or being rebuilt (schema_version not stamped). An
@@ -1312,22 +1314,25 @@ export class ToolHandler {
         // tool with an "internal error". A raw backend outage (SpannerBackendError)
         // rethrows and is handled success-shaped by execute's own catch.
         if (err instanceof SpannerBackendError) throw err;
+        if (res.repo.catalog) throw new RepoGuidanceError(
+          `Unable to open "${res.repo.repoId}". Verify graph access and publication status in that catalog.`
+        );
         throw new RepoGuidanceError(
-          `"${res.repo.repoId}" is on instance ${this.repoRouter.instanceLabel} but isn't servable right now — ` +
+          `"${res.repo.repoId}" is on instance ${router.instanceLabel} but isn't servable right now — ` +
           `it's likely mid-index or being rebuilt. Try again shortly; spannercg_list_repos shows what's ready.`
         );
       }
     }
     if (res.reason === 'ambiguous') {
       throw new RepoGuidanceError(
-        `"${repo}" matches more than one repo on instance ${this.repoRouter.instanceLabel} — pass one of:\n` +
+        `"${repo}" matches more than one repo on instance ${router.instanceLabel} — pass one of:\n` +
         formatRepoList(res.candidates)
       );
     }
     throw new RepoGuidanceError(
       res.candidates.length === 0
-        ? `Instance ${this.repoRouter.instanceLabel} has no indexed repos yet.`
-        : `No repo "${repo}" on instance ${this.repoRouter.instanceLabel}. It serves:\n` +
+        ? `Instance ${router.instanceLabel} has no indexed repos yet.`
+        : `No repo "${repo}" on instance ${router.instanceLabel}. It serves:\n` +
           formatRepoList(res.candidates)
     );
   }
@@ -1666,7 +1671,9 @@ export class ToolHandler {
       // a worker (whose read connection has no watcher). It also skips the
       // auto-banner wrapper to avoid duplicating its own pending-files section.
       if (toolName === 'spannercg_status') {
-        return await this.handleStatus(args);
+        return await (this.repoRouter && args.repo
+          ? this.repoRouter.withRequest(() => this.handleStatus(args))
+          : this.handleStatus(args));
       }
 
       // Read tools: off-load the CPU-heavy dispatch to the worker pool when one
@@ -1747,7 +1754,9 @@ export class ToolHandler {
    */
   async executeReadTool(toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
     try {
-      return await this.dispatchTool(toolName, args);
+      return await (this.repoRouter && args.repo
+        ? this.repoRouter.withRequest(() => this.dispatchTool(toolName, args))
+        : this.dispatchTool(toolName, args));
     } catch (err) {
       if (err instanceof NotIndexedError) {
         return this.textResult(err.message);
