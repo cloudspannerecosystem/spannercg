@@ -559,15 +559,8 @@ export class CodeGraph {
       resolvedRoot,
       { store }
     );
-    // Exact-parity search index (search-shim.ts): start the background build
-    // NOW so its one full-nodes fetch overlaps session startup — by the time
-    // an agent's first search lands it is usually ready, and every
-    // search-family read then returns byte-identical results to a local
-    // SQLite index of this graph.
-    store.startSearchShim();
-    // Remote serving without the mirror: wrap reads in the batching layer so
-    // the ~40 N+1 call sites across traversal/render coalesce into batched
-    // queries (measured 350 RPCs -> a fraction) without touching them.
+    // A file read needs no search index. The first search starts the shared
+    // FTS build on demand via SpannerStore.shimQB().
     instance.store = BatchingStore.forRequest(store);
     instance.graphManager = new GraphQueryManager(instance.store);
     instance.traverser = new GraphTraverser(instance.store);
@@ -575,8 +568,8 @@ export class CodeGraph {
     // Graph reads always go to Spanner (through the batching layer above) —
     // whole-graph RAM mirroring doesn't scale to the repos remote serving
     // exists for and is not used. The ONE in-memory structure is the
-    // search shim started above: search-family reads need FTS5 semantics for
-    // cross-backend parity, and its nodes-only index is size-gated.
+    // lazy search shim: search-family reads need FTS5 semantics for
+    // cross-backend parity, and its nodes-only index spills to disk on large graphs.
     return instance;
   }
 

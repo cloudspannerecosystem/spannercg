@@ -23,11 +23,12 @@
  * construction: openAttachedFromConfig wires only the query layers.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as os from 'os';
 import * as path from 'path';
 import type { CodeGraph } from '../index';
 import type { RegistryBackendConfig, SpannerBackendConfig } from '../db/spanner-config';
-import type { RegistryRepoRow } from '../registry/registry-store';
+import type { RegistryRepoRow, RegistryStore } from '../registry/registry-store';
 import {
   formatSpannerBackendLabel,
   fromConnectionProfile,
@@ -37,6 +38,7 @@ import {
 
 export interface RepoRouterDeps {
   listRepos?: () => Promise<RegistryRepoRow[]>;
+  getRepo?: (repoId: string) => Promise<RegistryRepoRow | null>;
   openGraph?: (cfg: SpannerBackendConfig, displayRoot: string) => Promise<CodeGraph>;
   /** Override the freshness TTL (ms) before `resolve()` re-queries the catalog
    *  for an already-open repo handle. Defaults to `SPANNERCG_REPO_RESOLVE_TTL_MS` (5,000ms). */
@@ -90,17 +92,30 @@ export function resolveRepoName(name: string, repos: RepoInfo[]): RepoResolution
   return { ok: false, reason: 'unknown', candidates: repos };
 }
 
+function repoInfo(row: RegistryRepoRow): RepoInfo {
+  return {
+    repoId: row.repo_id,
+    graphDatabase: row.graph_database,
+    headSha: row.head_sha ?? null,
+    languages: row.languages ?? null,
+    updatedAt: row.updated_at,
+  };
+}
+
 interface Handle {
-  cg: CodeGraph;
+  key: string;
+  repoId: string;
+  graph: Promise<CodeGraph>;
+  cg?: CodeGraph;
   lastUsed: number;
-  graphDatabase: string;
-  updatedAt: string;
+  leases: number;
 }
 
 const LIST_TTL_MS = Number(process.env.SPANNERCG_REPO_LIST_TTL_MS ?? 60_000);
 const RESOLVE_FRESHNESS_TTL_MS = Number(process.env.SPANNERCG_REPO_RESOLVE_TTL_MS ?? 5_000);
 const HANDLE_IDLE_MS = Number(process.env.SPANNERCG_REPO_IDLE_MS ?? 30 * 60_000);
-const HANDLE_CEILING = Number(process.env.SPANNERCG_REPO_HANDLE_CEILING ?? 64);
+const ceiling = Number(process.env.SPANNERCG_REPO_HANDLE_CEILING);
+const HANDLE_CEILING = Number.isInteger(ceiling) && ceiling > 0 ? ceiling : 64;
 // A registry read that never answers (unreachable endpoint) must NOT hang a
 // cross-repo tool call for the 120s Spanner RPC deadline — bound it so the
 // call fails fast into success-shaped outage guidance.
@@ -109,6 +124,7 @@ const LIST_TIMEOUT_MS = Number(process.env.SPANNERCG_REPO_LIST_TIMEOUT_MS ?? 8_0
 /** Registry read didn't answer in time / at all — surfaced success-shaped by
  *  the tool layer (an environmental condition, not a malfunction). */
 export class RegistryUnavailableError extends Error {}
+export class RepoBusyError extends Error {}
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   if (!(ms > 0)) return p;
@@ -122,7 +138,10 @@ export class RepoRouter {
   private listCache: { at: number; repos: RepoInfo[] } | null = null;
   private listInFlight: Promise<RepoInfo[]> | null = null;
   private handles = new Map<string, Handle>();
-  private opening = new Map<string, Promise<CodeGraph>>();
+  private readonly leases = new AsyncLocalStorage<Set<Handle>>();
+  private readonly exact = new Map<string, { at: number; repo: RepoInfo }>();
+  private readonly resolving = new Map<string, Promise<RepoResolution>>();
+  private store?: RegistryStore;
   private closed = false;
 
   /** @param reg registry coordinates (instance + optional project/db/endpoint).
@@ -170,93 +189,136 @@ export class RepoRouter {
     }
   }
 
-  private async fetchRepos(): Promise<RepoInfo[]> {
-    if (this.deps?.listRepos) {
-      try {
-        const rows = await withTimeout(this.deps.listRepos(), LIST_TIMEOUT_MS);
-        const repos: RepoInfo[] = rows.map((r) => ({
-          repoId: r.repo_id,
-          graphDatabase: r.graph_database,
-          headSha: r.head_sha ?? null,
-          languages: r.languages ?? null,
-          updatedAt: r.updated_at,
-        }));
-        this.listCache = { at: nowMs(), repos };
-        return repos;
-      } catch (err) {
-        if (this.listCache && !isOmniConfig(this.reg)) return this.listCache.repos;
-        throw new RegistryUnavailableError(
-          `The shared instance's registry (${this.instanceLabel}) is unreachable right now: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    }
-
+  /** Reuse a single client and its sessions for all directory and point reads. */
+  private async registry(): Promise<RegistryStore> {
     const { RegistryStore } = await import('../registry/registry-store');
-    const store = RegistryStore.open({
-      ...fromConnectionProfile(toConnectionProfile(this.reg)),
-      database: this.reg.database,
-    });
+    if (this.closed) throw new RegistryUnavailableError('Registry closed');
+    return this.store ??= RegistryStore.open(this.reg);
+  }
+
+  private unavailable(err: unknown): RegistryUnavailableError {
+    return new RegistryUnavailableError(
+      `The shared instance's registry (${this.instanceLabel}) is unreachable right now: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  private async fetchRepos(): Promise<RepoInfo[]> {
     try {
-      // Bound the read so an unreachable registry fails fast instead of hanging
-      // the whole tool call for the Spanner RPC deadline.
-      const rows = await withTimeout(store.listRepos(), LIST_TIMEOUT_MS);
-      const repos: RepoInfo[] = rows.map((r) => ({
-        repoId: r.repo_id,
-        graphDatabase: r.graph_database,
-        headSha: r.head_sha ?? null,
-        languages: r.languages ?? null,
-        updatedAt: r.updated_at,
-      }));
+      const request = this.deps?.listRepos?.() ?? (await this.registry()).listRepos();
+      const repos = (await withTimeout(request, LIST_TIMEOUT_MS)).map(repoInfo);
       this.listCache = { at: nowMs(), repos };
+      this.exact.clear();
       return repos;
     } catch (err) {
-      // Serve a stale cache if we have one on Cloud (a transient blip shouldn't
-      // drop cross-repo); on local Spanner Omni, a stopped local container must
-      // surface immediately rather than masking the outage behind a stale cache.
+      // Cloud can ride out transient outages. A stopped local Omni server
+      // must surface immediately rather than serve stale directory entries.
       if (this.listCache && !isOmniConfig(this.reg)) return this.listCache.repos;
-      throw new RegistryUnavailableError(
-        `The shared instance's registry (${this.instanceLabel}) is unreachable right now: ${err instanceof Error ? err.message : String(err)}`
-      );
-    } finally {
-      await store.close().catch(() => undefined);
+      throw this.unavailable(err);
     }
   }
 
-  /** Resolve a name to a repo, refreshing the list once on an initial miss or
-   *  when a handle is already cached for the resolved repo (so a live `sync`
-   *  that bumped `repos.updated_at` invalidates the cached handle after the
-   *  freshness TTL). */
   async resolve(name: string): Promise<RepoResolution> {
-    const freshnessTtlMs = this.deps?.resolveFreshnessTtlMs ?? RESOLVE_FRESHNESS_TTL_MS;
-    const hadCache = this.listCache !== null;
-    const cacheAge = this.listCache ? nowMs() - this.listCache.at : Infinity;
-    let res = resolveRepoName(name, await this.listRepos());
-    if (!res.ok && res.reason === 'unknown' && hadCache) {
-      res = resolveRepoName(name, await this.listRepos(true));
-    } else if (res.ok && hadCache && this.handles.has(res.repo.repoId) && cacheAge >= freshnessTtlMs) {
-      res = resolveRepoName(name, await this.listRepos(true));
-    }
-    return res;
+    const id = name.trim();
+    const pending = this.resolving.get(id);
+    if (pending) return pending;
+    const request = this.lookup(id);
+    this.resolving.set(id, request);
+    try { return await request; } finally { this.resolving.delete(id); }
   }
 
-  /** Open (or reuse) a read-only SpannerCG for a resolved repo. */
-  async open(repo: RepoInfo): Promise<CodeGraph> {
-    // Reuse a cached handle ONLY if it still points at the repo's CURRENT graph
-    // database AND commit timestamp (`updatedAt`) — a repo rebuilt under a new
-    // db name or updated via `spannercg sync` must not keep serving stale
-    // in-memory search/graph caches.
-    const hit = this.handles.get(repo.repoId);
-    if (hit && hit.graphDatabase === repo.graphDatabase && hit.updatedAt === repo.updatedAt) {
-      hit.lastUsed = nowMs();
-      return hit.cg;
+  private async lookup(id: string): Promise<RepoResolution> {
+    const ttl = this.deps?.resolveFreshnessTtlMs ?? RESOLVE_FRESHNESS_TTL_MS;
+    const cached = this.exact.get(id);
+    if (cached && nowMs() - cached.at < ttl) return { ok: true, repo: cached.repo };
+
+    // Production and point-aware adapters resolve canonical IDs without
+    // reading the directory. Keep list-only adapters for older clients.
+    if (id && (!this.deps?.listRepos || this.deps.getRepo)) {
+      let row: RegistryRepoRow | null;
+      try {
+        const request = this.deps?.getRepo?.(id) ?? (await this.registry()).getRepo(id);
+        row = await withTimeout(request, LIST_TIMEOUT_MS);
+      } catch (err) {
+        if (!isOmniConfig(this.reg)) {
+          if (cached) return { ok: true, repo: cached.repo };
+          if (this.listCache) return resolveRepoName(id, this.listCache.repos);
+        }
+        throw this.unavailable(err);
+      }
+      this.exact.delete(id);
+      if (row) {
+        const repo = repoInfo(row);
+        if (this.exact.size >= HANDLE_CEILING) this.exact.delete(this.exact.keys().next().value!);
+        this.exact.set(id, { at: nowMs(), repo });
+        return { ok: true, repo };
+      }
+      // A point miss is authoritative even if the old list still names a
+      // deleted repo. Don't resurrect it from the stale Cloud fallback.
+      if (this.listCache?.repos.some(r => r.repoId === id)) this.listCache = null;
     }
-    if (hit) this.dispose(repo.repoId, hit);
 
-    const openKey = `${repo.repoId}\0${repo.graphDatabase}\0${repo.updatedAt}`;
-    const inFlight = this.opening.get(openKey);
-    if (inFlight) return inFlight;
+    const prior = this.listCache;
+    const result = resolveRepoName(id, await this.listRepos());
+    if (prior && nowMs() - prior.at < LIST_TTL_MS && this.listCache === prior && (
+      (!result.ok && result.reason === 'unknown') ||
+      (result.ok && nowMs() - prior.at >= ttl && [...this.handles.values()].some(h => h.repoId === result.repo.repoId))
+    )) return resolveRepoName(id, await this.listRepos(true));
+    return result;
+  }
 
-    this.evictIdle();
+  /** Keep every graph opened by this MCP call alive through its last await. */
+  async withHandles<T>(fn: () => Promise<T>): Promise<T> {
+    const held = new Set<Handle>();
+    try {
+      return await this.leases.run(held, fn);
+    } finally {
+      for (const h of held) {
+        h.leases--;
+        if (this.closed && !h.leases && h.cg) this.dispose(h);
+      }
+      held.clear();
+    }
+  }
+
+  /** Reserve capacity before awaiting a cold open. Concurrent callers for
+   * the same generation share both a reservation and a single promise. */
+  async open(repo: RepoInfo): Promise<CodeGraph> {
+    if (this.closed) throw new Error('Repo router closed');
+    const key = JSON.stringify([repo.repoId, repo.graphDatabase, repo.updatedAt]);
+    let h = this.handles.get(key);
+    if (!h) {
+      const now = nowMs();
+      let oldest: Handle | undefined;
+      for (const candidate of this.handles.values()) {
+        if (candidate.leases || !candidate.cg) continue;
+        if (candidate.repoId === repo.repoId || now - candidate.lastUsed > HANDLE_IDLE_MS) {
+          this.dispose(candidate);
+        } else if (!oldest || candidate.lastUsed < oldest.lastUsed) {
+          oldest = candidate;
+        }
+      }
+      if (this.handles.size >= HANDLE_CEILING) {
+        if (!oldest) throw new RepoBusyError('All graph handles are in use. Retry shortly.');
+        this.dispose(oldest);
+      }
+      h = { key, repoId: repo.repoId, lastUsed: now, leases: 0, graph: this.openGraph(repo) };
+      this.handles.set(key, h);
+      const handle = h;
+      handle.graph.then(cg => {
+        handle.cg = cg;
+        if (this.closed && !handle.leases) this.dispose(handle);
+      }, () => this.handles.delete(key));
+    }
+    h.lastUsed = nowMs();
+    const held = this.leases.getStore();
+    if (held && !held.has(h)) {
+      held.add(h);
+      h.leases++;
+    }
+    return h.graph;
+  }
+
+  private async openGraph(repo: RepoInfo): Promise<CodeGraph> {
     const cfg: SpannerBackendConfig = {
       ...fromConnectionProfile(toConnectionProfile(this.reg)),
       database: repo.graphDatabase,
@@ -266,61 +328,23 @@ export class RepoRouter {
       'spannercg-remote',
       repo.repoId.replace(/[^a-zA-Z0-9_-]/g, '_') || '_'
     );
-
-    const p = (async () => {
-      const cg = this.deps?.openGraph
-        ? await this.deps.openGraph(cfg, displayRoot)
-        : await (await import('../index')).CodeGraph.openAttachedFromConfig(cfg, displayRoot);
-      if (this.closed) {
-        try { cg.destroy(); } catch { /* best effort */ }
-        return cg;
-      }
-      const prev = this.handles.get(repo.repoId);
-      if (prev && prev.cg !== cg) {
-        this.dispose(repo.repoId, prev);
-      }
-      this.handles.set(repo.repoId, {
-        cg,
-        lastUsed: nowMs(),
-        graphDatabase: repo.graphDatabase,
-        updatedAt: repo.updatedAt,
-      });
-      return cg;
-    })();
-
-    this.opening.set(openKey, p);
-    try {
-      return await p;
-    } finally {
-      if (this.opening.get(openKey) === p) {
-        this.opening.delete(openKey);
-      }
-    }
+    return this.deps?.openGraph
+      ? this.deps.openGraph(cfg, displayRoot)
+      : (await import('../index')).CodeGraph.openAttachedFromConfig(cfg, displayRoot);
   }
 
-  private evictIdle(): void {
-    const now = nowMs();
-    for (const [id, h] of this.handles) {
-      if (now - h.lastUsed > HANDLE_IDLE_MS) { this.dispose(id, h); }
-    }
-    // Ceiling backstop: drop the least-recently-used until under the cap.
-    if (this.handles.size >= HANDLE_CEILING) {
-      const byAge = [...this.handles.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
-      for (const [id, h] of byAge) {
-        if (this.handles.size < HANDLE_CEILING) break;
-        this.dispose(id, h);
-      }
-    }
-  }
-
-  private dispose(id: string, h: Handle): void {
-    this.handles.delete(id);
-    try { h.cg.destroy(); } catch { /* best effort */ }
+  private dispose(h: Handle): void {
+    if (this.handles.get(h.key) !== h) return;
+    this.handles.delete(h.key);
+    try { h.cg?.destroy(); } catch { /* best effort */ }
   }
 
   closeAll(): void {
     this.closed = true;
-    for (const [id, h] of this.handles) this.dispose(id, h);
+    this.leases.disable();
+    for (const h of this.handles.values()) if (!h.leases && h.cg) this.dispose(h);
+    this.store?.close().catch(() => undefined);
+    this.store = undefined;
   }
 }
 

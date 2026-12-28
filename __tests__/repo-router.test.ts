@@ -109,6 +109,91 @@ function fakeRegistryRow(over: Partial<RegistryRepoRow> = {}): RegistryRepoRow {
 }
 
 describe('RepoRouter handle freshness, single-flight deduplication, and Omni label', () => {
+  const cloud = { backend: 'cloud' as const, instance: 'cg-shared', gcpProjectId: 'project' };
+
+  it('coalesces cold and expired exact reads without loading the directory', async () => {
+    const id = 'acme/app';
+    let version = 'a';
+    const point = vi.fn(async (repo_id: string) => fakeRegistryRow({ repo_id, updated_at: version, graph_database: 'cg-app' }));
+    const list = vi.fn(async () => []);
+    const openGraph = vi.fn(async () => ({ destroy() {} } as CodeGraph));
+    const router = new RepoRouter(cloud, { getRepo: point, listRepos: list, openGraph });
+    vi.useFakeTimers();
+    try {
+      for (const value of ['a', 'b']) {
+        version = value;
+        const burst = await Promise.all(Array.from({ length: 32 }, () => router.resolve(' acme/app ')));
+        for (const result of burst) expect(result).toMatchObject({ ok: true, repo: { repoId: id, updatedAt: value } });
+        const hit = await router.resolve(id);
+        if (!hit.ok) throw new Error('lost exact hit');
+        await router.open(hit.repo);
+        vi.advanceTimersByTime(61_000);
+      }
+      expect(point).toHaveBeenCalledTimes(2);
+      expect(list).not.toHaveBeenCalled();
+      expect(openGraph).toHaveBeenCalledTimes(2);
+      expect(openGraph).toHaveBeenCalledWith(expect.objectContaining({ database: 'cg-app' }), expect.any(String));
+    } finally {
+      vi.useRealTimers();
+      router.closeAll();
+    }
+  });
+
+  it('preserves ambiguity and never resurrects a deleted exact ID from an older list', async () => {
+    const rows = ['a/app', 'b/app'].map(repo_id => fakeRegistryRow({ repo_id }));
+    const router = new RepoRouter(cloud, {
+      getRepo: async (id) => rows.find(r => r.repo_id === id) ?? null,
+      listRepos: async () => [...rows],
+    });
+    expect(await router.resolve('app')).toMatchObject({ ok: false, reason: 'ambiguous' });
+    rows.pop();
+    expect(await router.resolve('b/app')).toMatchObject({ ok: false, reason: 'unknown' });
+    expect(await router.resolve('app')).toMatchObject({ ok: true, repo: { repoId: 'a/app' } });
+  });
+
+  it('allows a stale Cloud point on outage and fails closed on Omni', async () => {
+    const row = fakeRegistryRow();
+    const getRepo = vi.fn(async () => row);
+    const deps = { getRepo, resolveFreshnessTtlMs: 0 };
+    const omni = new RepoRouter({ backend: 'omni', endpoint: 'localhost:15000', instance: 'default' }, deps);
+    const remote = new RepoRouter(cloud, deps);
+    const hit = await remote.resolve(row.repo_id);
+    await omni.resolve(row.repo_id);
+    getRepo.mockRejectedValue(new Error('offline'));
+    expect(await remote.resolve(row.repo_id)).toEqual(hit);
+    await expect(omni.resolve(row.repo_id)).rejects.toThrow(/offline/);
+  });
+
+  it('bounds cold opens and protects leased graphs during eviction and shutdown', async () => {
+    const destroy = vi.fn();
+    const openGraph = vi.fn(async () => ({ destroy } as unknown as CodeGraph));
+    const router = new RepoRouter(cloud, { openGraph });
+    await router.withHandles(async () => {
+      const burst = await Promise.allSettled(Array.from({ length: 256 }, (_, i) => router.open(repo(String(i)))));
+      expect(openGraph).toHaveBeenCalledTimes(64);
+      expect(burst.filter(r => r.status === 'fulfilled')).toHaveLength(64);
+      await expect(router.open(repo('extra'))).rejects.toThrow(/in use.*Retry/);
+      router.closeAll();
+      expect(destroy).not.toHaveBeenCalled();
+    });
+    expect(destroy).toHaveBeenCalledTimes(64);
+  });
+
+  it('releases failed reservations and keeps the old generation live for its reader', async () => {
+    const destroy = vi.fn();
+    const openGraph = vi.fn(async () => ({ destroy } as unknown as CodeGraph)).mockRejectedValueOnce(new Error('failed'));
+    const router = new RepoRouter(cloud, { openGraph });
+    const first = repo('a/app');
+    await expect(router.open(first)).rejects.toThrow(/failed/);
+    await router.withHandles(async () => {
+      const old = await router.open(first);
+      expect(await router.open({ ...first, updatedAt: 'later' })).not.toBe(old);
+      expect(destroy).not.toHaveBeenCalled();
+    });
+    router.closeAll();
+    expect(destroy).toHaveBeenCalledTimes(2);
+  });
+
   it('formats instanceLabel as "omni @ <endpoint>" on Omni and "<instance>" on Cloud', () => {
     const omniRouter = new RepoRouter({
       backend: 'omni',
@@ -339,6 +424,7 @@ describe('MCPEngine config.json mtimeMs hot-reload', () => {
 
       // 4. Next getToolHandler() detects the mtimeMs change, closes & clears the attached CodeGraph, and re-binds RepoRouter to Omni:
       const secondRouter = (engine.getToolHandler() as unknown as { repoRouter: RepoRouter | null }).repoRouter;
+      expect(warmSpy).not.toHaveBeenCalled();
       expect(secondRouter).not.toBeNull();
       expect(secondRouter).not.toBe(firstRouter);
       expect(secondRouter!.instanceLabel).toBe('omni @ 127.0.0.1:15000');
