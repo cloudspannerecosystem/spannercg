@@ -37,7 +37,8 @@ import * as path from 'path';
 import { createHash } from 'crypto';
 import { OverlayWorkerPool } from './scip-overlay-pool';
 import type { QueryBuilder } from '../db/queries';
-import type { Edge, EdgeKind, Node } from '../types';
+import type { Edge, EdgeKind, Node, UnresolvedReference } from '../types';
+import { validatePathWithinRoot } from '../utils';
 
 // ---------------------------------------------------------------------------
 // Minimal protobuf wire reader (proto3): varints + length-delimited fields.
@@ -356,7 +357,7 @@ export function validateScipInputs(scipPath: string | string[]): string[] {
 export function hashScipInputs(scipPath: string | string[]): string {
   // Rebuild legacy file-level aggregates once, even if the artifact bytes
   // haven't changed. Leave the per-document source digests untouched.
-  const h = createHash('sha256').update('scip-ext-refs-by-caller-v1\0');
+  const h = createHash('sha256').update('scip-bound-facts-v2\0');
   for (const f of collectScipFiles(scipPath)) {
     h.update(f).update('\0').update(fs.readFileSync(f)).update('\0');
   }
@@ -661,12 +662,19 @@ export function bindScipDoc(doc: ScipDocument, ctx: ScipBindCtx): ScipDocBindRes
   return out;
 }
 
+export class ScipPartialRefreshError extends Error {}
+
 /**
  * Apply a SCIP index as an edge overlay. MUST run after extraction and
  * BEFORE the resolution phase: covered files' unresolved refs are consumed
  * here, which is exactly what makes SCIP their sole cross-file resolver.
  */
-export async function applyScipOverlay(queries: QueryBuilder, scipPath: string | string[], _projectRoot?: string, onDoc?: (current: number, total: number) => void): Promise<ScipOverlayStats> {
+export async function applyScipOverlay(queries: QueryBuilder, scipPath: string | string[], projectRoot?: string, onDoc?: (current: number, total: number) => void): Promise<ScipOverlayStats> {
+  // A partial scratch cannot distinguish dropped compiler coverage from
+  // unloaded files. Only a proven no-op may reuse its remote corpus memo.
+  if (queries.partialGraph) {
+    throw new ScipPartialRefreshError('Incomplete graph for SCIP refresh. Run spannercg index --scip <artifact> to rebuild with all nodes.');
+  }
   // Per-file node cache — shared factory (createFileNodes): the SAME lookup
   // (and cache) backs the load-time keep predicate and the apply below.
   // In-memory suffix index for coverage MISSES: the SQL fallback
@@ -883,15 +891,22 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
     stats.byKind[kind] = (stats.byKind[kind] ?? 0) + 1;
   };
 
-  const coveredFiles: string[] = [];
+  const prior = queries.getScipStamps();
+  const ownerBySource = new Map<string, string>();
   const docHashByFile = new Map<string, string>();
   const mergeDoc = (r: ScipDocBindResult) => {
     if (!r.coveredFile) return; // outside our index (generated sources, excluded)
-    coveredFiles.push(r.coveredFile);
-    docHashByFile.set(r.coveredFile, r.docHash);
+    // The same caller document can bind to another target after a dependency
+    // changes. Include its bound facts in both graph and registry receipts.
+    const digest = createHash('sha256').update(docHashByFile.get(r.coveredFile) ?? '')
+      .update(r.docHash).update(JSON.stringify(r.edgeEvents)).update(JSON.stringify(r.extRefEvents));
+    docHashByFile.set(r.coveredFile, digest.digest('hex'));
     stats.coveredFiles++;
     stats.unmatchedTargets += r.unmatched;
-    for (const e of r.edgeEvents) addEdge(e.source, e.target, e.kind, e.line, e.refName);
+    for (const e of r.edgeEvents) {
+      if (prior.size) ownerBySource.set(e.source, r.coveredFile);
+      addEdge(e.source, e.target, e.kind, e.line, e.refName);
+    }
     for (const x of r.extRefEvents) addExtRef(x.filePath, x.symbolFull, x.nodeId, x.edgeKind, x.line);
   };
 
@@ -915,24 +930,6 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
     }
   }
 
-  const consumeTargets = [...new Set(coveredFiles)];
-
-  // Restore the partition invariant before inserting SCIP edges: if a covered
-  // file was previously synced without SCIP (plain sync, file watcher, or
-  // newly covered unchanged file), its pre-overlay `scip_doc_hash` is empty
-  // and it may carry stale resolver edges alongside our fresh SCIP edges
-  // (which `INSERT OR IGNORE` won't replace). Purge those in one batch for
-  // only the uncovered subset — deletes nothing on a fresh `index --scip` (no
-  // resolver edges exist yet) or healthy `sync --scip`, and never touches
-  // partially hydrated stamped files in `sync --ephemeral`.
-  const purgeTargets = queries.getUncoveredFiles(consumeTargets);
-  if (purgeTargets.length > 0) {
-    const rawDbPurge = (queries as unknown as { db: { transaction(fn: () => void): () => void } }).db;
-    rawDbPurge.transaction(() => {
-      queries.deleteResolverEdgesFromFiles(purgeTargets);
-    })();
-  }
-
   // Canonical order before insert: run-to-run byte stability of the graph.
   edges.sort((a, b) =>
     a.kind < b.kind ? -1 : a.kind > b.kind ? 1 :
@@ -940,44 +937,11 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
     a.target < b.target ? -1 : a.target > b.target ? 1 :
     (a.line ?? -1) - (b.line ?? -1)
   );
-  queries.insertEdges(edges);
   stats.edges = edges.length;
-
-  // Consume covered files' unresolved refs — this is the partition: the
-  // name-matcher never runs where the compiler already answered. Each covered
-  // file also records its document's hash — the derivation component of the
-  // push fingerprint (task #25): a regenerated artifact changes these hashes,
-  // so the push comparison detects overlay refreshes without any file-content
-  // change (the case that used to need a manual full push).
-  // One transaction for the whole consume+stamp sweep — the per-file
-  // autocommit version paid one implicit commit per covered file, a real
-  // cost at mega-corpus scale (48K covered files at IntelliJ). Progress
-  // prints every ~10% on large corpora: this loop is where a missing
-  // unresolved_refs index once ground for hours with zero output.
-  const tConsume = Date.now();
-  const consumeStep = Math.max(1, Math.floor(consumeTargets.length / 10));
-  const rawDbConsume = (queries as unknown as { db: { transaction(fn: () => void): () => void } }).db;
-  rawDbConsume.transaction(() => {
-    for (let i = 0; i < consumeTargets.length; i++) {
-      if (consumeTargets.length >= 2048 && i > 0 && i % consumeStep === 0) {
-        console.log(`SCIP overlay: consuming refs — ${i}/${consumeTargets.length} files`);
-      }
-      const filePath = consumeTargets[i]!;
-      stats.refsConsumed += queries.deleteUnresolvedByFile(filePath);
-      const h = docHashByFile.get(filePath);
-      if (h) {
-        try { queries.setFileScipDocHash(filePath, h); } catch { /* pre-migration schema */ }
-      }
-    }
-  })();
-  if (consumeTargets.length >= 2048) {
-    console.log(`SCIP overlay: consumed refs for ${consumeTargets.length} files in ${Date.now() - tConsume}ms`);
-  }
 
   // Persist the overlay's knowledge (registry phase 1, task #24): the defs
   // this corpus binds and the references whose targets live OUTSIDE it —
-  // per-file replace for every covered file (which also clears stale rows
-  // when a file's coverage shrinks), one transaction for the whole batch.
+  // compare the derived facts as well as the serialized document below.
   const defsByFile = new Map<string, Array<{ symbolFull: string; nodeId: string; kind: string | null }>>();
   for (const symbol of defs.keys()) {
     if (symbol.startsWith('local ')) continue;
@@ -1002,21 +966,61 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
     a.edgeKind < b.edgeKind ? -1 : a.edgeKind > b.edgeKind ? 1 :
     a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0
   );
-  const tPersist = Date.now();
-  const persistTargets = [...new Set(coveredFiles)];
-  const persistStep = Math.max(1, Math.floor(persistTargets.length / 10));
-  const rawDb = (queries as unknown as { db: { transaction(fn: () => void): () => void } }).db;
-  rawDb.transaction(() => {
-    for (let i = 0; i < persistTargets.length; i++) {
-      if (persistTargets.length >= 2048 && i > 0 && i % persistStep === 0) {
-        console.log(`SCIP overlay: persisting rows — ${i}/${persistTargets.length} files`);
-      }
-      const filePath = persistTargets[i]!;
-      queries.replaceScipRowsForFile(filePath, defsByFile.get(filePath) ?? [], extByFile.get(filePath) ?? []);
-    }
-  })();
-  if (persistTargets.length >= 2048) {
-    console.log(`SCIP overlay: persisted rows for ${persistTargets.length} files in ${Date.now() - tPersist}ms`);
+  const changed: string[] = [];
+  const newlyCovered: string[] = [];
+  const retract: string[] = [];
+  for (const [file, hash] of docHashByFile) {
+    const stamp = createHash('sha256').update(hash).update(JSON.stringify(defsByFile.get(file) ?? [])).digest('hex');
+    docHashByFile.set(file, stamp);
+    if (prior.get(file) === stamp) continue;
+    changed.push(file);
+    if (prior.has(file)) retract.push(file);
+    else newlyCovered.push(file);
   }
+  const dropped = [...prior.keys()].filter(file => !docHashByFile.has(file));
+
+  // Lost coverage returns a file to the normal resolver. Recreate only the
+  // references the old compiler overlay consumed, using the indexed bytes.
+  const fallback: UnresolvedReference[] = [];
+  if (dropped.length) {
+    const { extractFromSource, hashContent } = await import('./index');
+    for (const file of dropped) {
+      const rec = queries.getFileByPath(file);
+      const abs = projectRoot && validatePathWithinRoot(projectRoot, file);
+      const text = abs ? fs.readFileSync(abs, 'utf8') : null;
+      if (!rec || text === null || hashContent(text) !== rec.contentHash) {
+        throw new Error(`SCIP coverage changed for ${file} without verified source. Re-index this project.`);
+      }
+      const result = extractFromSource(file, text, rec.language);
+      if (result.errors.length) throw new Error(`Could not recover references after SCIP coverage changed for ${file}. Re-index this project.`);
+      for (const ref of result.unresolvedReferences) {
+        if (ref.referenceKind !== 'imports' && ref.referenceKind !== 'exports') {
+          fallback.push({ ...ref, filePath: file, language: rec.language });
+        }
+      }
+    }
+  }
+
+  queries.refreshScipFiles([...retract, ...dropped], () => {
+    queries.deleteResolverEdgesFromFiles(newlyCovered);
+    for (const file of dropped) {
+      queries.deleteScipRowsByFile(file);
+      queries.deleteUnresolvedByFile(file);
+      queries.setFileScipDocHash(file, null);
+    }
+    queries.insertUnresolvedRefsBatch(fallback);
+    // A target re-parse cascades incoming edges even if its node ID survives.
+    // Replay those inserts idempotently, while replacing only changed owners.
+    if (newlyCovered.length) queries.insertEdges(edges);
+    else if (changed.length) {
+      const owners = new Set(changed);
+      queries.insertEdges(edges.filter(e => owners.has(ownerBySource.get(e.source)!)));
+    }
+    for (const file of changed) {
+      stats.refsConsumed += queries.deleteUnresolvedByFile(file);
+      queries.replaceScipRowsForFile(file, defsByFile.get(file) ?? [], extByFile.get(file) ?? []);
+      queries.setFileScipDocHash(file, docHashByFile.get(file)!);
+    }
+  });
   return stats;
 }

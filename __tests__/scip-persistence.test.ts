@@ -19,6 +19,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src/index';
+import { loadScipDocuments } from '../src/extraction/scip-adapter';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 import type { QueryBuilder } from '../src/db/queries';
 
@@ -89,6 +90,7 @@ describe('SCIP overlay persistence (registry phase 1)', () => {
         { symbolFull: SYM.extLog, nodeId: second, edgeKind: 'calls', firstLine: 2, occCount: 3 },
         expected[2]!,
       ]);
+      q.setFileScipDocHash(file, loadScipDocuments(scip)[0]!.docHash);
       q.setMetadata('scip_corpus_hash', oldHash);
       const replace = vi.spyOn(q, 'replaceScipRowsForFile');
       await cg.sync({ scipIndexPath: scip });

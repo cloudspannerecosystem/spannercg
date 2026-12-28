@@ -1895,7 +1895,7 @@ export class QueryBuilder {
    * the push fingerprint (task #25). Written by applyScipOverlay for every
    * covered file; NULL for files no artifact covers.
    */
-  setFileScipDocHash(filePath: string, hash: string): void {
+  setFileScipDocHash(filePath: string, hash: string | null): void {
     if (!this.stmts.setFileScipDocHash) {
       this.stmts.setFileScipDocHash = this.db.prepare('UPDATE files SET scip_doc_hash = ? WHERE path = ?');
     }
@@ -2203,6 +2203,32 @@ export class QueryBuilder {
   // ===========================================================================
   // SCIP overlay persistence (registry phase 1, task #24)
   // ===========================================================================
+
+  /** Disposable hydration does not contain all source and target nodes. */
+  partialGraph = false;
+
+  getScipStamps(): Map<string, string> {
+    const stamps = new Map<string, string>();
+    for (const row of this.db.prepare("SELECT path, scip_doc_hash FROM files WHERE scip_doc_hash IS NOT NULL AND scip_doc_hash != ''").iterate()) {
+      stamps.set(row.path, row.scip_doc_hash);
+    }
+    return stamps;
+  }
+
+  /** Replace only compiler-owned edges, together with their durable receipts.
+   * Nested insertEdges/insertUnresolvedRefsBatch join this transaction. */
+  refreshScipFiles(retract: readonly string[], write: () => void): void {
+    this.db.transaction(() => {
+      if (retract.length) {
+        this.db.prepare(`
+          DELETE FROM edges INDEXED BY idx_edges_source_kind
+          WHERE source IN (SELECT id FROM nodes WHERE file_path IN (SELECT value FROM json_each(?)))
+            AND provenance = 'scip'
+        `).run(JSON.stringify(retract));
+      }
+      write();
+    })();
+  }
 
   /** Remove a file's persisted overlay rows (part of the file's delete
    *  cascade, and the first half of the overlay's per-file replace). Safe on
