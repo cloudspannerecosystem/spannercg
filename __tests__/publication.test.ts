@@ -68,3 +68,26 @@ it('fails closed on a broken marker or an expired snapshot, without a latest-rea
   writes('writing:broken:NaN');
   await expect(store().pinPublication()).rejects.toThrow(/timestamp/);
 });
+
+it('replays receipted files after an interruption and never repairs from partial bundles', async () => {
+  const { computePushDiff, extractorVersion, rememberHydratedInventory } = await import('../src/db/spanner-push');
+  const { hydrateScratchFromRemote } = await import('../src/db/spanner-hydrate');
+  const files = [{ path: 'a.ts', contentHash: 'unchanged', extractorVersion: extractorVersion() }];
+  const queries = {
+    getAllFiles: () => files, getMetadata: () => null,
+  } as unknown as import('../src/db/queries').QueryBuilder;
+  const raw = { prepare: () => ({ all: () => [] }) };
+  const { store, writes } = fixture();
+  const remote = store();
+  remote.getAllFiles = vi.fn(async () => files as ReturnType<typeof queries.getAllFiles>);
+  remote.getUnreceiptedPaths = vi.fn(async () => ['dropped.ts']);
+  const diff = () => computePushDiff(raw, queries, remote);
+  expect((await diff()).allChanged).toEqual([]);
+  writes('writing:interrupted:123');
+  expect(await diff()).toMatchObject({ allChanged: ['a.ts'], removed: ['dropped.ts'] });
+  const result = await hydrateScratchFromRemote({ queries, store: remote, projectRoot: '/unused' });
+  expect(result.rebuildReason).toContain('incomplete');
+  expect(remote.getAllFiles).toHaveBeenCalledTimes(2);
+  rememberHydratedInventory(queries, 'ready:initial', queries.getAllFiles());
+  await expect(diff()).rejects.toThrow('changed during stateless sync');
+});

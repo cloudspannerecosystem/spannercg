@@ -13,6 +13,7 @@ import { RepoRouter, RegistryUnavailableError, type RepoRouterDeps } from '../sr
 import { clearAttachCaches, resolveAttachBackend, resolveWriterTarget } from '../src/db/attach-resolver';
 import { RegistryStore, type RegistryRepoRow } from '../src/registry/registry-store';
 import { writeGlobalConfig } from '../src/setup/global-config';
+import { ToolHandler } from '../src/mcp/tools';
 import type { CodeGraph } from '../src/index';
 
 const home = { backend: 'cloud', instance: 'primary', gcpProjectId: 'home-prod', database: 'main-reg' } as const;
@@ -108,6 +109,64 @@ describe('machine allowlisted catalog reads', () => {
     expect(openGraph).toHaveBeenCalledTimes(1);
     expect(listRepos).not.toHaveBeenCalled();
     router.closeAll();
+  });
+
+  it('does not retry a rejected lookup during the same MCP call or inspect an unrelated checkout', async () => {
+    const getRepo = vi.fn(lookup).mockRejectedValueOnce(new Error('denied'));
+    const beginRequest = vi.fn();
+    const searchNodes = vi.fn(async () => []);
+    const graph = Object.assign(fakeGraph(), { getRemoteGraphOps: () => ({ beginRequest }), searchNodes });
+    const local = Object.assign(fakeGraph(), { getProjectRoot: vi.fn(() => root) });
+    const router = new RepoRouter(home, { getRepo, openGraph: async () => graph });
+    const handler = new ToolHandler(local);
+    handler.setRepoRouter(router);
+    const run = () => handler.execute('spannercg_search', { repo: 'team0::org/r1', query: 'charge' });
+    try {
+      expect((await run()).content[0]!.text).toContain('denied');
+      expect(getRepo).toHaveBeenCalledTimes(1);
+      expect(searchNodes).not.toHaveBeenCalled();
+      expect((await run()).content[0]!.text).toContain('No results found');
+      expect(searchNodes).toHaveBeenCalledTimes(1);
+      expect(beginRequest).toHaveBeenCalledTimes(1);
+      expect(getRepo).toHaveBeenCalledTimes(2);
+      expect(local.getProjectRoot).not.toHaveBeenCalled();
+    } finally { router.closeAll(); }
+  });
+
+  it('reports Spanner status without inheriting the local checkout or its SQLite journal', async () => {
+    const graph = Object.assign(fakeGraph(), {
+      isAttached: () => true, isWatcherDegraded: () => false, getPendingFiles: () => [],
+      getStats: async () => ({ fileCount: 3, nodeCount: 7, edgeCount: 2, dbSizeBytes: 0, nodesByKind: {}, filesByLanguage: {} }),
+      getPendingReferenceCount: async () => 0,
+    });
+    const local = Object.assign(fakeGraph(), { getProjectRoot: vi.fn(() => root) });
+    const handler = new ToolHandler(local);
+    handler.setRepoRouter(new RepoRouter(home, { getRepo: lookup, openGraph: async () => graph }));
+    try {
+      const result = await handler.execute('spannercg_status', { repo: 'team0::org/r1' });
+      expect(result.content[0]!.text).toContain('Spanner (read-only)');
+      expect(result.content[0]!.text).not.toMatch(/sqlite|WAL/i);
+      expect(local.getProjectRoot).not.toHaveBeenCalled();
+    } finally { handler.setRepoRouter(null); }
+  });
+
+  it('keeps an in-flight search on the original catalog while the machine config reloads', async () => {
+    const handler = new ToolHandler(null);
+    const reload = new RepoRouter(home, { getRepo: vi.fn(lookup), openGraph: async () => fakeGraph() });
+    const graph = Object.assign(fakeGraph(), {
+      getRemoteGraphOps: () => ({ beginRequest: () => handler.setRepoRouter(reload) }),
+      searchNodes: vi.fn(async () => {
+        expect(graph.destroy).not.toHaveBeenCalled();
+        return [];
+      }),
+    });
+    handler.setRepoRouter(new RepoRouter(home, { getRepo: lookup, openGraph: async () => graph }));
+    try {
+      const result = await handler.execute('spannercg_search', { repo: 'team0::org/r1', query: 'charge' });
+      expect(result.content[0]!.text).toContain('No results found');
+      expect(graph.searchNodes).toHaveBeenCalledTimes(1);
+      expect(graph.destroy).toHaveBeenCalledTimes(1);
+    } finally { handler.setRepoRouter(null); }
   });
 
   it('bare exact matches do not scan, and an ambiguous suffix is confined to the default catalog', async () => {

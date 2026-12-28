@@ -1787,6 +1787,17 @@ export class SpannerStore implements GraphStore {
     return rows.map(rowToFileRecord);
   }
 
+  /** Recovery only. An interrupted BatchWrite can leave either stage-one
+   * table populated before a receipt exists, even for paths since removed. */
+  async getUnreceiptedPaths(): Promise<string[]> {
+    const rows = await this.q<{ file_path: string }>(
+      `SELECT DISTINCT file_path FROM (
+         SELECT file_path FROM nodes UNION ALL SELECT file_path FROM unresolved_refs
+       ) WHERE file_path NOT IN (SELECT path FROM files)`
+    );
+    return rows.map(r => r.file_path);
+  }
+
   /**
    * Stateless-writer hydration reads (task #25). Each is one batched query
    * scoped to the sync's changed-file set — never the whole graph.

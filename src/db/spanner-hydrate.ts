@@ -63,9 +63,11 @@ import { createHash } from 'crypto';
 import type { QueryBuilder } from './queries';
 import type { SpannerStore } from './spanner-store';
 import type { Node, Edge, UnresolvedReference } from '../types';
+import { extractorVersion, rememberHydratedInventory } from './spanner-push';
 
 export interface HydrateResult {
   inventory: number;
+  rebuildReason?: string;
   changed: string[];
   removed: string[];
   pulledNodes: number;
@@ -218,10 +220,25 @@ export async function hydrateScratchFromRemote(opts: {
 
   // ── 1. inventory (gates change detection; the one repo-sized read) ────────
   const tInv = Date.now();
+  // A takeover may have to re-upload the interrupted writer's files. A
+  // partial graph cannot furnish complete bundles for those arbitrary paths.
+  const rebuild = (rebuildReason: string): HydrateResult => ({
+    rebuildReason, inventory: 0, changed: [], removed: [], pulledNodes: 0,
+    pulledEdges: 0, pulledRefs: 0, hydrateMs: Date.now() - tInv,
+  });
+  if ((await store.getMetadata('publication_id'))?.startsWith('writing:')) {
+    return rebuild('An earlier publication is incomplete');
+  }
+  await store.pinPublication();
   const inventory = await sem.run(() => store.getAllFiles());
   queries.partialGraph = inventory.length > 0;
   timings.push({ name: 'files', ms: Date.now() - tInv, keys: 0, chunks: 1, rows: inventory.length, queueMs: 0, procMs: 0 });
   sampleRss();
+  // Version mismatches also force complete bundle uploads in computePushDiff.
+  if (inventory.some(f => f.extractorVersion !== extractorVersion())) {
+    queries.partialGraph = false;
+    return rebuild('The extractor version changed');
+  }
   for (const f of inventory) {
     queries.upsertFile({
       path: f.path,
@@ -429,6 +446,7 @@ export async function hydrateScratchFromRemote(opts: {
     );
   }
 
+  rememberHydratedInventory(queries, store.publicationId, inventory);
   return { inventory: inventory.length, changed, removed, pulledNodes, pulledEdges, pulledRefs, hydrateMs };
 }
 

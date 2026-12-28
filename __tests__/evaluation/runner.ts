@@ -38,7 +38,7 @@ const codegraphSha = revision(__dirname) ?? 'unknown';
 const codebaseSha = revision(resolvedPath);
 
 async function pinnedSources(cg: CodeGraph, graph: Subgraph): Promise<PinnedSources | undefined> {
-  if (!codebaseSha || graph.truncated) return;
+  if (!codebaseSha) return;
   const files = new Map<string, { text: string; indexedHash: string }>();
   for (const filePath of new Set([...graph.nodes.values()].map(node => node.filePath))) {
     const record = await cg.getFile(filePath);
