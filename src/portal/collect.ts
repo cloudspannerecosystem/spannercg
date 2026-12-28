@@ -262,10 +262,35 @@ async function buildRepo(row: RegistryRepoRow, src: PortalSources): Promise<Repo
   };
 }
 
+/** How many repos are sampled at once. Each sample opens that repo's graph
+ *  database and runs ~8 queries; fanning out over every repo at once (one
+ *  instance can hold 1000+ graph databases) floods the backend and pins a
+ *  single-server Omni's memory and CPU, so the snapshot never completes. */
+export const PORTAL_SAMPLE_CONCURRENCY = 8;
+
+/** `Promise.all(items.map(fn))` with at most `limit` calls in flight; results
+ *  keep input order. */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+  return out;
+}
+
 /** Assemble the whole snapshot from injected reads. Pure of any Spanner client. */
 export async function buildPortalData(src: PortalSources): Promise<PortalData> {
   const rows = await src.listRepos();
-  const repos = await Promise.all(rows.map((r) => buildRepo(r, src)));
+  const repos = await mapWithConcurrency(rows, PORTAL_SAMPLE_CONCURRENCY, (r) => buildRepo(r, src));
 
   const reposByStatus = {
     indexing: 0, healthy: 0, stale: 0, failed: 0, never: 0, wedged: 0,

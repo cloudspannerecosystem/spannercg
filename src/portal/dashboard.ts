@@ -68,6 +68,10 @@ export interface DashboardHandle {
   close: () => Promise<void>;
 }
 
+/** The snapshot cache window is at least this many times the last collection's
+ *  duration (a 30s fleet sample → refreshed at most every 5 minutes). */
+export const COLLECT_TTL_FACTOR = 10;
+
 /** Start the dashboard. Resolves once it is listening. */
 export function startDashboard(opts: DashboardOptions): Promise<DashboardHandle> {
   const host = opts.host ?? '127.0.0.1';
@@ -76,14 +80,32 @@ export function startDashboard(opts: DashboardOptions): Promise<DashboardHandle>
 
   let cached: { at: number; data: PortalData } | null = null;
   let inflight: Promise<PortalData> | null = null;
+  // A big fleet takes far longer to sample than the cache window, so a fixed
+  // window would keep a collection running back-to-back for as long as a tab
+  // polls. Scale the window with the last collection's duration so sampling
+  // stays a small share of wall time.
+  let ttlMs = cacheMs;
 
-  async function snapshot(): Promise<PortalData> {
-    if (cached && now() - cached.at < cacheMs) return cached.data;
+  function collect(): Promise<PortalData> {
     if (inflight) return inflight;
+    const started = now();
     inflight = opts.collect()
-      .then((data) => { cached = { at: now(), data }; return data; })
+      .then((data) => {
+        cached = { at: now(), data };
+        ttlMs = Math.max(cacheMs, (cached.at - started) * COLLECT_TTL_FACTOR);
+        return data;
+      })
       .finally(() => { inflight = null; });
     return inflight;
+  }
+
+  /** Fresh snapshot from cache; a stale one is served as-is while a single
+   *  background refresh runs (stale-while-revalidate), so no request waits on
+   *  a full-fleet sample once one has completed. */
+  async function snapshot(): Promise<PortalData> {
+    if (!cached) return collect();
+    if (now() - cached.at >= ttlMs) collect().catch(() => { /* keep serving the last good snapshot */ });
+    return cached.data;
   }
 
   // A few searches at once is plenty — each is a set of real graph queries; a
