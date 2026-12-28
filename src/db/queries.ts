@@ -197,6 +197,9 @@ function rowToFileRecord(row: FileRow): FileRecord {
  * Query builder for the knowledge graph database
  */
 export class QueryBuilder {
+  /** Disposable hydration does not contain all source and target nodes. */
+  partialGraph = false;
+
   private db: SqliteDatabase;
 
   // Project-name tokens (go.mod / package.json / repo dir), normalized. A query
