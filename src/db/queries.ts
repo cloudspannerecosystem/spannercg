@@ -1895,7 +1895,7 @@ export class QueryBuilder {
    * the push fingerprint (task #25). Written by applyScipOverlay for every
    * covered file; NULL for files no artifact covers.
    */
-  setFileScipDocHash(filePath: string, hash: string): void {
+  setFileScipDocHash(filePath: string, hash: string | null): void {
     if (!this.stmts.setFileScipDocHash) {
       this.stmts.setFileScipDocHash = this.db.prepare('UPDATE files SET scip_doc_hash = ? WHERE path = ?');
     }
@@ -2204,6 +2204,52 @@ export class QueryBuilder {
   // SCIP overlay persistence (registry phase 1, task #24)
   // ===========================================================================
 
+  /** Disposable hydration does not contain all source and target nodes. */
+  partialGraph = false;
+
+  /** The overlay consumes unresolved refs. Keep only the coordinates of
+   * functions used as values for artifact-only refreshes. The node FK clears
+   * them on source replacement, and older workbenches create the cache lazily. */
+  scipValueSites(): Set<string> {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS scip_value_sites (
+        node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        line INTEGER NOT NULL, col INTEGER NOT NULL,
+        PRIMARY KEY(node_id, line, col)
+      ) WITHOUT ROWID;
+      INSERT OR IGNORE INTO scip_value_sites
+        SELECT from_node_id, line, col FROM unresolved_refs WHERE reference_kind = 'function_ref';
+    `);
+    const sites = new Set<string>();
+    for (const row of this.db.prepare('SELECT node_id, line, col FROM scip_value_sites').iterate()) {
+      sites.add(`${row.node_id}:${row.line}:${row.col}`);
+    }
+    return sites;
+  }
+
+  getScipStamps(): Map<string, string> {
+    const stamps = new Map<string, string>();
+    for (const row of this.db.prepare("SELECT path, scip_doc_hash FROM files WHERE scip_doc_hash IS NOT NULL AND scip_doc_hash != ''").iterate()) {
+      stamps.set(row.path, row.scip_doc_hash);
+    }
+    return stamps;
+  }
+
+  /** Replace only compiler-owned edges, together with their durable receipts.
+   * Nested insertEdges/insertUnresolvedRefsBatch join this transaction. */
+  refreshScipFiles(retract: readonly string[], write: () => void): void {
+    this.db.transaction(() => {
+      if (retract.length) {
+        this.db.prepare(`
+          DELETE FROM edges INDEXED BY idx_edges_source_kind
+          WHERE source IN (SELECT id FROM nodes WHERE file_path IN (SELECT value FROM json_each(?)))
+            AND provenance = 'scip'
+        `).run(JSON.stringify(retract));
+      }
+      write();
+    })();
+  }
+
   /** Remove a file's persisted overlay rows (part of the file's delete
    *  cascade, and the first half of the overlay's per-file replace). Safe on
    *  pre-migration databases: the tables may not exist. */
@@ -2241,7 +2287,7 @@ export class QueryBuilder {
 
   getScipExtRefsByFile(filePath: string): Array<{ symbolFull: string; nodeId: string; edgeKind: string; firstLine: number | null; occCount: number }> {
     try {
-      return (this.db.prepare('SELECT symbol_full, node_id, edge_kind, first_line, occ_count FROM scip_ext_refs WHERE file_path = ? ORDER BY symbol_full, edge_kind').all(filePath) as Array<Record<string, unknown>>)
+      return (this.db.prepare('SELECT symbol_full, node_id, edge_kind, first_line, occ_count FROM scip_ext_refs WHERE file_path = ? ORDER BY symbol_full, edge_kind, node_id').all(filePath) as Array<Record<string, unknown>>)
         .map((r) => ({
           symbolFull: r.symbol_full as string,
           nodeId: r.node_id as string,

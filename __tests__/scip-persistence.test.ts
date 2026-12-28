@@ -10,14 +10,16 @@
  * Registry phase 1 (task #24): the overlay persists what it used to discard.
  * Local SQLite only — no Spanner involved. Pins: bound defs land in
  * scip_defs; references to symbols with NO in-corpus definition land in
- * scip_ext_refs (aggregated per file+symbol+kind); internal refs do NOT;
+ * scip_ext_refs (aggregated per file+symbol+kind+caller); internal refs do NOT;
  * re-apply is byte-stable; a deleted file's rows cascade away.
  */
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src/index';
+import { loadScipDocuments } from '../src/extraction/scip-adapter';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 import type { QueryBuilder } from '../src/db/queries';
 
@@ -48,6 +50,66 @@ const SYM = {
 };
 
 describe('SCIP overlay persistence (registry phase 1)', () => {
+  it('keeps separate callers and versions through a legacy cache refresh and dependency removal', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-scipcallers-'));
+    const file = 'callers.ts';
+    const scip = path.join(dir, 'index.scip');
+    const secondVersion = SYM.extLog.replace(' 2.0 ', ' 3.0 ');
+    fs.writeFileSync(path.join(dir, file), [
+      'export function first() {',
+      '  log();',
+      '  log();',
+      '  logNext();',
+      '}',
+      'export function second() {',
+      '  log();',
+      '}',
+    ].join('\n'));
+    // Out-of-order occurrences force the minimum line to be computed per caller.
+    const artifact = Buffer.from(doc(file, [
+      occ(6, SYM.extLog), occ(2, SYM.extLog), occ(3, secondVersion), occ(1, SYM.extLog),
+    ]));
+    fs.writeFileSync(scip, artifact);
+    const cg = await CodeGraph.init(dir, { index: false });
+    try {
+      await cg.indexAll({ scipIndexPath: scip });
+      const q = (cg as unknown as { queries: QueryBuilder }).queries;
+      const nodes = q.getNodesByFile(file);
+      const first = nodes.find(n => n.name === 'first')!.id;
+      const second = nodes.find(n => n.name === 'second')!.id;
+      const expected = [
+        { symbolFull: SYM.extLog, nodeId: first, edgeKind: 'calls', firstLine: 2, occCount: 2 },
+        { symbolFull: SYM.extLog, nodeId: second, edgeKind: 'calls', firstLine: 7, occCount: 1 },
+      ].sort((a, b) => a.nodeId < b.nodeId ? -1 : 1);
+      expected.push({ symbolFull: secondVersion, nodeId: first, edgeKind: 'calls', firstLine: 4, occCount: 1 });
+      expect(q.getScipExtRefsByFile(file)).toEqual(expected);
+
+      // Emulate the old file aggregate and its valid, unversioned cache stamp.
+      const oldHash = createHash('sha256').update(scip).update('\0').update(artifact).update('\0').digest('hex');
+      q.replaceScipRowsForFile(file, [], [
+        { symbolFull: SYM.extLog, nodeId: second, edgeKind: 'calls', firstLine: 2, occCount: 3 },
+        expected[2]!,
+      ]);
+      q.setFileScipDocHash(file, loadScipDocuments(scip)[0]!.docHash);
+      q.setMetadata('scip_corpus_hash', oldHash);
+      const replace = vi.spyOn(q, 'replaceScipRowsForFile');
+      await cg.sync({ scipIndexPath: scip });
+      expect(q.getScipExtRefsByFile(file)).toEqual(expected);
+      expect(q.getMetadata('scip_corpus_hash')).not.toBe(oldHash);
+      await cg.sync({ scipIndexPath: scip });
+      expect(replace).toHaveBeenCalledTimes(1); // one upgrade, then a cache hit
+
+      // A refreshed artifact can drop a caller and a dependency version even
+      // when no source changed. Only the surviving caller's occurrences remain.
+      fs.writeFileSync(scip, Buffer.from(doc(file, [occ(1, SYM.extLog), occ(2, SYM.extLog)])));
+      await cg.sync({ scipIndexPath: scip });
+      expect(q.getScipExtRefsByFile(file)).toEqual(expected.filter(r => r.nodeId === first && r.symbolFull === SYM.extLog));
+    } finally {
+      cg.destroy();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it('persists bound defs + aggregated external refs; cascades on delete', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-scippersist-'));
     fs.writeFileSync(path.join(dir, 'a.ts'), "export function greet(): string {\n  return 'hi';\n}\n");

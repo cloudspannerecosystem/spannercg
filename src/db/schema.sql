@@ -204,7 +204,7 @@ CREATE TABLE IF NOT EXISTS project_metadata (
 -- ALREADY holds at apply time and previously discarded. scip_defs = global
 -- symbols this repo defines, bound to their nodes; scip_ext_refs = references
 -- whose target is NOT in this repo (stdlib/deps/other repos), aggregated per
--- (file, symbol, kind). Both are per-file replaced by the overlay and ride
+-- (file, full symbol, edge kind, caller node). Both are per-file replaced by the overlay and ride
 -- the same lifecycle as unresolved_refs; the registry push derives
 -- symbol_defs/symbol_refs rows from them (norm/hash computed at push time).
 CREATE TABLE IF NOT EXISTS scip_defs (

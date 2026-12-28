@@ -1178,6 +1178,7 @@ export class ContextBuilder {
         entryTraverser = null; // fall back to the remote level-batched traversal
       }
     }
+    const traversalLimit = Math.ceil(opts.maxNodes / Math.max(1, filteredResults.length));
     const traversalResults = await Promise.all(
       filteredResults.map((result) =>
         (entryTraverser ?? this.traverser).traverseBFS(result.node.id, {
@@ -1185,10 +1186,13 @@ export class ContextBuilder {
           edgeKinds: opts.edgeKinds && opts.edgeKinds.length > 0 ? opts.edgeKinds : undefined,
           nodeKinds: opts.nodeKinds && opts.nodeKinds.length > 0 ? opts.nodeKinds : undefined,
           direction: 'both',
-          limit: Math.ceil(opts.maxNodes / Math.max(1, filteredResults.length)),
+          limit: traversalLimit,
         })
       )
     );
+    // A full per-root budget can hide unvisited neighbors, even when
+    // deduplication leaves the merged result below the overall limit.
+    const reachedLimit = traversalResults.some(r => r.nodes.size >= traversalLimit);
     for (const [resultIdx] of filteredResults.entries()) {
       const traversalResult = traversalResults[resultIdx]!;
 
@@ -1210,6 +1214,8 @@ export class ContextBuilder {
       }
     }
 
+    // finalNodes may alias nodes and be pruned in place.
+    const candidateCount = nodes.size;
     // Trim to max nodes if needed
     let finalNodes = nodes;
     let finalEdges = edges;
@@ -1326,7 +1332,8 @@ export class ContextBuilder {
       }
     }
 
-    return { nodes: finalNodes, edges: finalEdges, roots, confidence };
+    const truncated = reachedLimit || finalNodes.size < candidateCount;
+    return { nodes: finalNodes, edges: finalEdges, roots, confidence, ...(truncated && { truncated }) };
   }
 
   /**

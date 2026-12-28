@@ -401,6 +401,9 @@ export interface Subgraph {
   /** Root node IDs (entry points) */
   roots: string[];
 
+  /** A retrieval limit was reached or candidate nodes were pruned. */
+  truncated?: boolean;
+
   /**
    * Retrieval confidence for context-style queries. `'low'` means the query
    * resolved only to isolated common-word matches (no entry point corroborated

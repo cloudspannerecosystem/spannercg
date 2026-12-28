@@ -219,6 +219,7 @@ export async function hydrateScratchFromRemote(opts: {
   // ── 1. inventory (gates change detection; the one repo-sized read) ────────
   const tInv = Date.now();
   const inventory = await sem.run(() => store.getAllFiles());
+  queries.partialGraph = inventory.length > 0;
   timings.push({ name: 'files', ms: Date.now() - tInv, keys: 0, chunks: 1, rows: inventory.length, queueMs: 0, procMs: 0 });
   sampleRss();
   for (const f of inventory) {

@@ -74,6 +74,10 @@ export interface SpannerRwTransaction {
   end(): void;
 }
 
+export interface ReadBounds {
+  readTimestamp: { seconds: number; nanos: number };
+}
+
 export interface SpannerDatabase {
   run(query: {
     sql: string;
@@ -81,14 +85,14 @@ export interface SpannerDatabase {
     types?: Record<string, unknown>;
     json?: boolean;
     gaxOptions?: { timeout?: number };
-  }): Promise<[Array<Record<string, unknown>>]>;
+  }, options?: ReadBounds): Promise<[Array<Record<string, unknown>>]>;
   runStream(query: {
     sql: string;
     params?: Record<string, unknown>;
     types?: Record<string, unknown>;
     json?: boolean;
     gaxOptions?: { timeout?: number };
-  }): NodeJS.ReadableStream & { destroy(error?: Error): void };
+  }, options?: ReadBounds): NodeJS.ReadableStream & { destroy(error?: Error): void };
   table(name: string): {
     upsert(rows: Record<string, unknown> | Array<Record<string, unknown>>): Promise<unknown>;
     insert(rows: Record<string, unknown> | Array<Record<string, unknown>>): Promise<unknown>;

@@ -14,7 +14,7 @@
  * ~55MB × workers).
  *
  * Layout (all little-endian u32s, one buffer):
- *   [n][offsets: n+1][relPathIdx: n][line: n][utf8 symbol blob]
+ *   [n][offsets: n+1][relPathIdx: n][line: n][column+1: n][utf8 symbol blob]
  * Entries are sorted by RAW UTF-8 BYTE order (not JS string order — the
  * sort only serves the binary search and must match the byte-wise compare
  * used at lookup). relPathIdx points into the caller's document-relPath
@@ -30,6 +30,7 @@ export interface PhonebookEntry {
   relPathIdx: number;
   /** 0-based SCIP line of the first-in-list Definition occurrence. */
   line: number;
+  column?: number;
 }
 
 export function encodePhonebook(entries: PhonebookEntry[]): SharedArrayBuffer {
@@ -37,12 +38,13 @@ export function encodePhonebook(entries: PhonebookEntry[]): SharedArrayBuffer {
     bytes: Buffer.from(e.symbol, 'utf8'),
     relPathIdx: e.relPathIdx,
     line: e.line,
+    column: e.column,
   }));
   enc.sort((a, b) => Buffer.compare(a.bytes, b.bytes));
   const n = enc.length;
   let blobLen = 0;
   for (const e of enc) blobLen += e.bytes.length;
-  const headerWords = 1 + (n + 1) + n + n;
+  const headerWords = 1 + (n + 1) + n + n + n;
   const sab = new SharedArrayBuffer(headerWords * 4 + blobLen);
   const u32 = new Uint32Array(sab, 0, headerWords);
   const blob = new Uint8Array(sab, headerWords * 4);
@@ -54,6 +56,7 @@ export function encodePhonebook(entries: PhonebookEntry[]): SharedArrayBuffer {
     off += enc[i]!.bytes.length;
     u32[1 + (n + 1) + i] = enc[i]!.relPathIdx;
     u32[1 + (n + 1) + n + i] = enc[i]!.line;
+    u32[1 + (n + 1) + n + n + i] = (enc[i]!.column ?? -1) + 1;
   }
   u32[1 + n] = off;
   return sab;
@@ -67,13 +70,13 @@ export class PhonebookReader {
   constructor(sab: SharedArrayBuffer) {
     const n = new Uint32Array(sab, 0, 1)[0]!;
     this.n = n;
-    const headerWords = 1 + (n + 1) + n + n;
+    const headerWords = 1 + (n + 1) + n + n + n;
     this.u32 = new Uint32Array(sab, 0, headerWords);
     this.blob = Buffer.from(sab, headerWords * 4);
   }
 
   /** Binary search by raw UTF-8 bytes; O(log n) per lookup. */
-  lookup(symbol: string): { relPathIdx: number; line: number } | null {
+  lookup(symbol: string): Omit<PhonebookEntry, 'symbol'> | null {
     const q = Buffer.from(symbol, 'utf8');
     const { n, u32, blob } = this;
     let lo = 0;
@@ -84,7 +87,8 @@ export class PhonebookReader {
       const end = u32[1 + mid + 1]!;
       const cmp = Buffer.compare(q, blob.subarray(start, end));
       if (cmp === 0) {
-        return { relPathIdx: u32[1 + (n + 1) + mid]!, line: u32[1 + (n + 1) + n + mid]! };
+        const encoded = u32[1 + (n + 1) + n + n + mid]!;
+        return { relPathIdx: u32[1 + (n + 1) + mid]!, line: u32[1 + (n + 1) + n + mid]!, column: encoded ? encoded - 1 : undefined };
       }
       if (cmp < 0) hi = mid - 1;
       else lo = mid + 1;

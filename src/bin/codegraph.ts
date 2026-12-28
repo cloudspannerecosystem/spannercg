@@ -1670,7 +1670,7 @@ program
         const cfg = target.cfg;
         const { SpannerStore } = await import('../db/spanner-store');
         const { hydrateScratchFromRemote } = await import('../db/spanner-hydrate');
-        const eCg = await CodeGraph.init(projectPath, { index: false });
+        let eCg = await CodeGraph.init(projectPath, { index: false });
         try {
           const store = SpannerStore.open(cfg);
           const { assertScipRunPolicy, isScipGuardError } = await import('../db/scip-guard');
@@ -1711,13 +1711,31 @@ program
           if (!options.quiet) {
             info(`Hydrated from Spanner: ${h.inventory} files inventoried, ${h.changed.length} changed, ${h.removed.length} removed — ${h.pulledNodes} nodes, ${h.pulledEdges} edges, ${h.pulledRefs} retry rows pulled`);
           }
-          await eCg.sync({ scipIndexPath });
-          // Re-binding may have dirtied UNCHANGED files whose scratch rows
-          // are partial — complete them from the remote before the push
-          // replaces their bundles (minus the invalidated edge identities).
-          const { hydrateDirtyFilesForPush } = await import('../db/spanner-hydrate');
-          await hydrateDirtyFilesForPush({ queries, store });
-          await store.close().catch(() => undefined);
+          try {
+            if (scipIndexPath && h.inventory > 0) {
+              // The sync gate clears this memo on any source change.
+              const memo = await store.getMetadata('scip_corpus_hash');
+              if (memo) queries.setMetadata('scip_corpus_hash', memo);
+            }
+            await eCg.sync({ scipIndexPath });
+            // Complete any rebound, partially hydrated owners before publishing.
+            const { hydrateDirtyFilesForPush } = await import('../db/spanner-hydrate');
+            await hydrateDirtyFilesForPush({ queries, store });
+          } catch (err) {
+            const { ScipPartialRefreshError } = await import('../extraction/scip-adapter');
+            if (!(err instanceof ScipPartialRefreshError) || !scipIndexPath) throw err;
+            // Only this command's disposable scratch may be replaced.
+            if (!hasCodeGraphDirOverride(projectPath) || unsafeIndexRootReason(projectPath)) throw err;
+            if (!options.quiet) info('SCIP bindings changed. Rebuilding the disposable index before publishing.');
+            eCg.close();
+            eCg = await CodeGraph.recreate(projectPath);
+            const result = await eCg.indexAll({ scipIndexPath });
+            if (!result.success || await eCg.getIndexState() !== 'complete') {
+              throw new Error('SCIP rebuild incomplete. No changes published.');
+            }
+          } finally {
+            await store.close().catch(() => undefined);
+          }
           try {
             await eCg.pushToSpanner({ noScip: options.scipGuard === false, storeSource: options.storeSource });
           } catch (err) {

@@ -7,7 +7,7 @@
  */
 
 /**
- * Request-scoped batching + coalescing layer over a remote GraphStore
+ * Attach-scoped batching + coalescing layer over a remote GraphStore
  * (spanner-backend.md §10.1).
  *
  * The problem it solves, measured on a real attach-mode explore: 350 RPCs,
@@ -24,10 +24,9 @@
  *    key set; each caller gets exactly the rows it asked for. Sequential
  *    `await`s in a loop don't coalesce by themselves — but any `Promise.all`
  *    fan-out, and every independent branch of explore, does.
- * 2. **Request-scoped memo.** A node/edge fetched once is not fetched again
- *    for the life of the request. The graph is immutable between pushes, so
- *    this is safe by the same invariant the mirror relies on — but bounded
- *    to one tool call instead of the whole process.
+ * 2. **Bounded row memo.** An attached graph shares immutable rows across
+ *    requests. Search results and bodies are request-local optimizations.
+ *    Active callers hold their own results even if a later read evicts them.
  * 3. **Adjacency promotion.** A per-node `getOutgoingEdges(id)` is served
  *    from a batched `getEdgesForNodes` result when one is already in flight
  *    or memoized, so the 43-call render loop collapses into one query.
@@ -38,6 +37,7 @@
 import { Node, Edge, EdgeKind, FileRecord } from '../types';
 import type { GraphStore } from './driver';
 import { compareEdgesCanonical } from './driver';
+import { LRUCache } from '../resolution/lru-cache';
 
 /**
  * How long to hold a batch open before flushing (ms).
@@ -60,34 +60,123 @@ interface PendingNodeBatch {
   timer: NodeJS.Timeout | null;
 }
 
-interface PendingEdgeBatch {
-  ids: Set<string>;
-  waiters: Array<{
-    ids: readonly string[];
-    direction: 'outgoing' | 'incoming';
-    kinds?: EdgeKind[];
-    resolve: (e: Edge[]) => void;
-    reject: (e: unknown) => void;
-  }>;
-  timer: NodeJS.Timeout | null;
+type Direction = 'outgoing' | 'incoming';
+type EdgeGroups = Map<string, Edge[]>;
+
+// Bound retained, completed payloads per attached snapshot: 2 × 16 MiB
+// adjacency, 8 nodes, 4 file records, 4 names, 8 bodies and 8 searches.
+// These are UTF-8 payload budgets, not claims about V8 heap or live requests.
+// Charge only on insertion; a bypassed row still reaches every waiter.
+function fits(key: string, value: unknown, bytes: number): boolean {
+  try {
+    return Buffer.byteLength(key) + Buffer.byteLength(typeof value === 'string' ? value : JSON.stringify(value)) <= bytes;
+  } catch { return false; }
+}
+
+class RowCache<T> extends LRUCache<string, T> {
+  constructor(entries: number, private readonly entryBytes: number) { super(entries); }
+  override set(key: string, value: T): void {
+    if (fits(key, value, this.entryBytes)) super.set(key, value);
+  }
+}
+
+/**
+ * One owner per (direction, id), from enqueue through RPC settlement. A
+ * completed adjacency is published in one step, never appended to. Callers
+ * retain their own group references so eviction cannot truncate a response.
+ */
+class Adjacency {
+  private readonly rows = new RowCache<Edge[]>(4096, 4096);
+  private readonly pending = new Map<string, Promise<EdgeGroups>>();
+  private batch: { ids: Set<string>; result: Promise<EdgeGroups> } | null = null;
+
+  constructor(private readonly direction: Direction, private readonly inner: GraphStore) {}
+
+  has(id: string): boolean { return this.rows.has(id) || this.pending.has(id); }
+
+  private fill(ids: Set<string>, fetch: () => Promise<Edge[]>): Promise<EdgeGroups> {
+    const result = fetch().then((edges) => {
+      const grouped: EdgeGroups = new Map();
+      for (const id of ids) grouped.set(id, []);
+      const outgoing = this.direction === 'outgoing';
+      for (const e of edges) grouped.get(outgoing ? e.source : e.target)?.push(e);
+      for (const [id, list] of grouped) {
+        list.sort((a, b) => compareEdgesCanonical(a, b, outgoing ? 'target' : 'source'));
+        // A single large hub must not turn a key limit into unbounded storage.
+        if (list.length <= 256) this.rows.set(id, list);
+      }
+      return grouped;
+    }).finally(() => {
+      for (const id of ids) this.pending.delete(id);
+    });
+    return result;
+  }
+
+  /** A cold fused read supplies the same complete rows as an ordinary fill. */
+  seed(ids: readonly string[], edges: Promise<Edge[]>): Promise<EdgeGroups> {
+    const result = this.fill(new Set(ids), () => edges);
+    for (const id of ids) this.pending.set(id, result);
+    return result;
+  }
+
+  private enqueue(id: string): Promise<EdgeGroups> {
+    if (!this.batch) {
+      const ids = new Set<string>();
+      const result = this.fill(ids, async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, BATCH_WINDOW_MS));
+        this.batch = null;
+        return this.inner.getEdgesForNodes([...ids], this.direction);
+      });
+      this.batch = { ids, result };
+    }
+    this.batch.ids.add(id);
+    this.pending.set(id, this.batch.result);
+    return this.batch.result;
+  }
+
+  async read(ids: readonly string[], kinds?: EdgeKind[]): Promise<Edge[]> {
+    const held: EdgeGroups = new Map();
+    const waits = new Map<Promise<EdgeGroups>, string[]>();
+    const keys = new Set(ids);
+    for (const id of keys) {
+      const hit = this.rows.get(id);
+      if (hit) held.set(id, hit);
+      else {
+        const result = this.pending.get(id) ?? this.enqueue(id);
+        const needed = waits.get(result);
+        if (needed) needed.push(id);
+        else waits.set(result, [id]);
+      }
+    }
+    if (waits.size) {
+      await Promise.all([...waits].map(async ([result, needed]) => {
+        const batch = await result;
+        for (const id of needed) held.set(id, batch.get(id)!);
+      }));
+    }
+    const out: Edge[] = [];
+    for (const id of keys) {
+      for (const e of held.get(id)!) if (!kinds?.length || kinds.includes(e.kind)) out.push(e);
+    }
+    return out;
+  }
 }
 
 export class BatchingStore implements GraphStore {
-  private nodeMemo = new Map<string, Node>();
-  private outMemo = new Map<string, Edge[]>();
-  private incMemo = new Map<string, Edge[]>();
-  /** path -> record (null = known-absent), request-scoped. */
-  private fileMemo = new Map<string, FileRecord | null>();
-  private contentMemo = new Map<string, string | null>();
+  private readonly nodeMemo = new RowCache<Node>(4096, 2048);
+  private readonly adjacency: Record<Direction, Adjacency>;
+  private readonly fileMemo = new RowCache<FileRecord | null>(4096, 1024);
+  private readonly contentMemo = new RowCache<string>(128, 65536);
   private nodeBatch: PendingNodeBatch | null = null;
-  private edgeBatch: { outgoing: PendingEdgeBatch | null; incoming: PendingEdgeBatch | null } = {
-    outgoing: null,
-    incoming: null,
-  };
 
-  constructor(private readonly inner: GraphStore) {}
+  constructor(private readonly inner: GraphStore) {
+    this.adjacency = {
+      outgoing: new Adjacency('outgoing', inner),
+      incoming: new Adjacency('incoming', inner),
+    };
+  }
 
-  /** Wrap a store for one request; the memo dies with the wrapper. */
+  /** One wrapper per attached graph, with a fresh search memo per request. */
   static forRequest(inner: GraphStore): BatchingStore {
     return new BatchingStore(inner);
   }
@@ -107,6 +196,7 @@ export class BatchingStore implements GraphStore {
    */
   beginRequest(): void {
     this.searchMemo.clear();
+    this.contentMemo.clear();
   }
 
   /**
@@ -158,7 +248,7 @@ export class BatchingStore implements GraphStore {
         }
       }
     } catch { /* stats unavailable — fall through to the probe */ }
-    const fresh = anchorIds.filter((id) => !this.nodeMemo.has(id) || !this.outMemo.has(id));
+    const fresh = anchorIds.filter((id) => !this.nodeMemo.has(id) || !this.adjacency.outgoing.has(id) || !this.adjacency.incoming.has(id));
     if (fresh.length === 0) return 0;
     let ids: string[];
     try {
@@ -176,23 +266,12 @@ export class BatchingStore implements GraphStore {
       return 0;
     }
     if (ids.length === 0) return 0;
-    const [nodes, outEdges, incEdges] = await Promise.all([
-      this.inner.getNodesByIds(ids),
-      this.inner.getEdgesForNodes(ids, 'outgoing'),
-      this.inner.getEdgesForNodes(ids, 'incoming'),
+    // Reuse the demand path, including already queued and in-flight ids.
+    await Promise.all([
+      this.getNodesByIds(ids),
+      this.adjacency.outgoing.read(ids),
+      this.adjacency.incoming.read(ids),
     ]);
-    for (const [id, n] of nodes) this.nodeMemo.set(id, n);
-    // Mark every prefetched id as fully known in BOTH directions, so a later
-    // adjacency read is a hit even when the node has no edges.
-    for (const id of ids) {
-      if (!this.outMemo.has(id)) this.outMemo.set(id, []);
-      if (!this.incMemo.has(id)) this.incMemo.set(id, []);
-    }
-    for (const e of outEdges) this.outMemo.get(e.source)?.push(e);
-    for (const e of incEdges) this.incMemo.get(e.target)?.push(e);
-    // Preserve the CANONICAL adjacency order the traverser depends on.
-    for (const list of this.outMemo.values()) list.sort((a, b) => compareEdgesCanonical(a, b, 'target'));
-    for (const list of this.incMemo.values()) list.sort((a, b) => compareEdgesCanonical(a, b, 'source'));
     return ids.length;
   }
 
@@ -270,87 +349,13 @@ export class BatchingStore implements GraphStore {
 
   // --- edge batching -------------------------------------------------------
 
-  private memoFor(direction: 'outgoing' | 'incoming'): Map<string, Edge[]> {
-    return direction === 'outgoing' ? this.outMemo : this.incMemo;
-  }
-
-  private keyOf(e: Edge, direction: 'outgoing' | 'incoming'): string {
-    return direction === 'outgoing' ? e.source : e.target;
-  }
-
-  private flushEdges(direction: 'outgoing' | 'incoming'): void {
-    const batch = this.edgeBatch[direction];
-    if (!batch) return;
-    this.edgeBatch[direction] = null;
-    if (batch.timer) clearTimeout(batch.timer);
-    const ids = [...batch.ids];
-    const memo = this.memoFor(direction);
-    const settle = (err: unknown) => {
-      for (const w of batch.waiters) {
-        if (err) {
-          w.reject(err);
-          continue;
-        }
-        const out: Edge[] = [];
-        for (const id of w.ids) {
-          const list = memo.get(id) ?? [];
-          for (const e of list) {
-            if (!w.kinds || w.kinds.length === 0 || w.kinds.includes(e.kind)) out.push(e);
-          }
-        }
-        w.resolve(out);
-      }
-    };
-    // Fetch UNFILTERED so one batch serves every kind-filter variant.
-    this.inner
-      .getEdgesForNodes(ids, direction)
-      .then((edges) => {
-        for (const id of ids) if (!memo.has(id)) memo.set(id, []);
-        for (const e of edges) {
-          const k = this.keyOf(e, direction);
-          const list = memo.get(k);
-          if (list) list.push(e);
-        }
-        settle(null);
-      })
-      .catch((e) => settle(e));
-  }
-
-  private async edgesFor(
-    ids: readonly string[],
-    direction: 'outgoing' | 'incoming',
-    kinds?: EdgeKind[]
-  ): Promise<Edge[]> {
-    const memo = this.memoFor(direction);
-    const misses = [...new Set(ids)].filter((id) => !memo.has(id));
-    if (misses.length === 0) {
-      const out: Edge[] = [];
-      for (const id of ids) {
-        for (const e of memo.get(id) ?? []) {
-          if (!kinds || kinds.length === 0 || kinds.includes(e.kind)) out.push(e);
-        }
-      }
-      return out;
-    }
-    return new Promise<Edge[]>((resolve, reject) => {
-      let batch = this.edgeBatch[direction];
-      if (!batch) {
-        batch = { ids: new Set(), waiters: [], timer: null };
-        this.edgeBatch[direction] = batch;
-        batch.timer = setTimeout(() => this.flushEdges(direction), BATCH_WINDOW_MS);
-      }
-      for (const id of misses) batch.ids.add(id);
-      batch.waiters.push({ ids: [...ids], direction, kinds, resolve, reject });
-    });
-  }
-
   async getOutgoingEdges(sourceId: string, kinds?: EdgeKind[], provenance?: string): Promise<Edge[]> {
-    const edges = await this.edgesFor([sourceId], 'outgoing', kinds);
+    const edges = await this.adjacency.outgoing.read([sourceId], kinds);
     return provenance ? edges.filter((e) => e.provenance === provenance) : edges;
   }
 
   async getIncomingEdges(targetId: string, kinds?: EdgeKind[]): Promise<Edge[]> {
-    return this.edgesFor([targetId], 'incoming', kinds);
+    return this.adjacency.incoming.read([targetId], kinds);
   }
 
   async getEdgesForNodes(
@@ -360,12 +365,12 @@ export class BatchingStore implements GraphStore {
   ): Promise<Edge[]> {
     if (direction === 'both') {
       const [o, i] = await Promise.all([
-        this.edgesFor(nodeIds, 'outgoing', kinds),
-        this.edgesFor(nodeIds, 'incoming', kinds),
+        this.adjacency.outgoing.read(nodeIds, kinds),
+        this.adjacency.incoming.read(nodeIds, kinds),
       ]);
       return [...o, ...i];
     }
-    return this.edgesFor(nodeIds, direction, kinds);
+    return this.adjacency[direction].read(nodeIds, kinds);
   }
 
   // --- GQL ops: delegated so callers that feature-detect them (and the
@@ -439,14 +444,17 @@ export class BatchingStore implements GraphStore {
     // memoized as a single blob: an edge whose source AND target are both in
     // the frontier is returned once per leg, and folding the merged list into
     // each memo would record it twice on the same node's list.
-    const runLeg = async (d: 'outgoing' | 'incoming') => {
-      const r = await inner.getEdgesAndNeighbors!.call(this.inner, ids, d, kinds);
-      for (const [id, n] of r.nodes) if (!this.nodeMemo.has(id)) this.nodeMemo.set(id, n);
-      if (unfiltered) {
-        const memo = this.memoFor(d);
-        for (const id of ids) if (!memo.has(id)) memo.set(id, []);
-        for (const e of r.edges) memo.get(d === 'outgoing' ? e.source : e.target)?.push(e);
+    const runLeg = async (d: Direction) => {
+      const adjacency = this.adjacency[d];
+      if (ids.some((id) => adjacency.has(id))) {
+        const edges = await adjacency.read(ids, kinds);
+        const nodes = await this.getNodesByIds(edges.map((e) => d === 'outgoing' ? e.target : e.source));
+        return { edges, nodes };
       }
+      const result = inner.getEdgesAndNeighbors!.call(this.inner, ids, d, kinds);
+      if (unfiltered) await adjacency.seed(ids, result.then((r) => r.edges));
+      const r = await result;
+      for (const [id, n] of r.nodes) this.nodeMemo.set(id, n);
       return r;
     };
 
@@ -468,32 +476,18 @@ export class BatchingStore implements GraphStore {
       searchNodesMulti?: (q: string[], o?: unknown) => Promise<Map<string, Awaited<ReturnType<GraphStore['searchNodes']>>>>;
     };
     if (typeof inner.searchNodesMulti === 'function') {
-      // Serve already-memoized terms locally; only ask for the rest.
+      // Keep our own references: a concurrent beginRequest() can clear the memo
+      // while the RPC runs. Every derived promise is observed by Promise.all.
       const optKey = JSON.stringify(options ?? {});
-      const missing = queries.filter((q) => !this.searchMemo.has(`s:${q}:${optKey}`));
-      if (missing.length === 0) {
-        return Promise.all(
-          queries.map((q) => this.searchMemo.get(`s:${q}:${optKey}`) as Promise<Awaited<ReturnType<GraphStore['searchNodes']>>>)
-        ).then((lists) => new Map(queries.map((q, i) => [q, lists[i]!])));
-      }
-      const p = inner.searchNodesMulti.call(this.inner, missing, options);
-      for (const q of missing) {
-        this.searchMemo.set(
-          `s:${q}:${optKey}`,
-          p.then((grouped) => grouped.get(q) ?? [])
-        );
-      }
-      return p.then(async (grouped) => {
-        const out = new Map(grouped);
-        for (const q of queries) {
-          if (!out.has(q)) {
-            out.set(q, (await this.searchMemo.get(`s:${q}:${optKey}`)) as Awaited<ReturnType<GraphStore['searchNodes']>>);
-          }
-        }
-        return out;
-      });
+      const terms = [...new Set(queries)];
+      const missing = terms.filter((q) => !this.searchMemo.has(`s:${q}:${optKey}`));
+      const fetch = missing.length ? inner.searchNodesMulti.call(this.inner, missing, options) : null;
+      return Promise.all(terms.map(async (q) => {
+        const rows = await this.memoized(`s:${q}:${optKey}`, async () => (await fetch)?.get(q) ?? []);
+        return [q, rows] as const;
+      })).then((entries) => new Map(entries));
     }
-    return Promise.all(queries.map((q) => this.inner.searchNodes(q, options))).then(
+    return Promise.all(queries.map((q) => this.searchNodes(q, options))).then(
       (lists) => new Map(queries.map((q, i) => [q, lists[i]!]))
     );
   }
@@ -540,7 +534,7 @@ export class BatchingStore implements GraphStore {
     waiters: Array<{ name: string; resolve: (n: Node[]) => void; reject: (e: unknown) => void }>;
     timer: NodeJS.Timeout | null;
   } | null = null;
-  private nameMemo = new Map<string, Node[]>();
+  private readonly nameMemo = new RowCache<Node[]>(512, 8192);
 
   private flushNames(): void {
     const batch = this.nameBatch;
@@ -558,8 +552,8 @@ export class BatchingStore implements GraphStore {
         );
     fetch
       .then((grouped) => {
-        for (const [n, list] of grouped) this.nameMemo.set(n, list);
-        for (const w of batch.waiters) w.resolve(this.nameMemo.get(w.name) ?? []);
+        for (const [n, list] of grouped) if (list.length <= 64) this.nameMemo.set(n, list);
+        for (const w of batch.waiters) w.resolve([...(grouped.get(w.name) ?? [])]);
       })
       .catch((e) => {
         for (const w of batch.waiters) w.reject(e);
@@ -591,8 +585,12 @@ export class BatchingStore implements GraphStore {
   private memoized<T>(key: string, run: () => Promise<T>): Promise<T> {
     const hit = this.searchMemo.get(key) as Promise<T> | undefined;
     if (hit) return hit;
-    const p = run().catch((e) => {
-      this.searchMemo.delete(key); // never memoize a failure
+    if (this.searchMemo.size >= 256 || Buffer.byteLength(key) > 32768) return run();
+    const p = run().then((rows) => {
+      if (this.searchMemo.get(key) === p && !fits(key, rows, 32768)) this.searchMemo.delete(key);
+      return rows;
+    }, (e) => {
+      if (this.searchMemo.get(key) === p) this.searchMemo.delete(key);
       throw e;
     });
     this.searchMemo.set(key, p);
@@ -654,20 +652,29 @@ export class BatchingStore implements GraphStore {
       getFileContents?: (p: readonly string[]) => Promise<Map<string, string>>;
     };
     if (typeof inner.getFileContents !== 'function') return new Map();
-    const wanted = [...new Set(paths)].filter((p) => !this.contentMemo.has(p));
-    if (wanted.length > 0) {
+    const wanted: string[] = [];
+    const bodies = new Map<string, string>();
+    const keys = new Set(paths);
+    for (const p of keys) {
+      const hit = this.contentMemo.get(p);
+      if (hit === undefined) wanted.push(p);
+      else bodies.set(p, hit);
+    }
+    if (wanted.length) {
       try {
         const found = await inner.getFileContents.call(this.inner, wanted);
-        for (const p of wanted) this.contentMemo.set(p, found.get(p) ?? null);
+        for (const p of wanted) {
+          const body = found.get(p);
+          if (body === undefined) continue;
+          bodies.set(p, body);
+          if (body.length <= 65536) this.contentMemo.set(p, body);
+        }
       } catch {
-        for (const p of wanted) this.contentMemo.set(p, null); // old DB / transient → treat as no stored body
+        // Temporary source outages are not proof of absence. Retry next read.
       }
     }
     const out = new Map<string, string>();
-    for (const p of new Set(paths)) {
-      const v = this.contentMemo.get(p);
-      if (typeof v === 'string') out.set(p, v);
-    }
+    for (const p of keys) if (bodies.has(p)) out.set(p, bodies.get(p)!);
     return out;
   }
   getAllFiles(...a: Parameters<GraphStore['getAllFiles']>) { return this.inner.getAllFiles(...a); }
