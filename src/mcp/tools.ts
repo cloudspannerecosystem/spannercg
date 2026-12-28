@@ -16,8 +16,6 @@ import type CodeGraph from '../index';
 import { SpannerBackendError } from '../errors';
 import type { QueryPool } from './query-pool';
 import { findNearestCodeGraphRoot } from '../directory';
-import { GraphTraverser } from '../graph/traversal';
-import { StaticSubgraphStore } from '../db/static-subgraph';
 // Lazy-load the heavy SpannerCG chain off the MCP startup path — see the same
 // helper in engine.ts. ToolHandler must load to answer tools/list (static
 // schemas), but it must NOT drag in sqlite/query layers before the daemon binds;
@@ -42,7 +40,7 @@ import {
 } from '../sync/worktree';
 import type { PendingFile } from '../sync';
 import type { Node, Edge, SearchResult, Subgraph, NodeKind } from '../types';
-import { isTestFile, normalizeNameToken } from '../search/query-utils';
+import { isTestSource, normalizeNameToken } from '../search/query-utils';
 import { existsSync } from 'fs';
 import { clamp, validateProjectPath, isConfigLeafNode, CONFIG_LEAF_LANGUAGES } from '../utils';
 import { isGeneratedFile } from '../extraction/generated-detection';
@@ -2833,148 +2831,97 @@ export class ToolHandler {
     return `candidates for key \`${key}\`: ${list.join(', ')}`;
   }
 
-  /**
-   * Compact "blast radius" for the entry symbols of an explore result: who
-   * depends on each (callers) and which test files cover it — LOCATIONS ONLY,
-   * no source, so the agent knows what to update / re-verify before editing
-   * without reaching for a separate impact call. Always-on, but skips symbols
-   * that have no dependents (nothing to warn about), and returns '' when none
-   * qualify so a leaf-only exploration stays clean.
-   */
-  private async buildBlastRadiusSection(cg: CodeGraph, subgraph: Subgraph): Promise<string> {
-    const ROOT_CAP = 5; // only the symbols the query actually targeted
-    const FILE_CAP = 4; // caller files listed per symbol before "+N more"
-    const MEANINGFUL = new Set<string>([
+  /** Only ranked entry definitions qualify. Never expand a consumer lookup to neighboring symbols. */
+  private exploreRoots(subgraph: Subgraph): Node[] {
+    const MEANINGFUL = new Set<NodeKind>([
       'function', 'method', 'class', 'interface', 'struct', 'trait', 'protocol',
       'enum', 'type_alias', 'component', 'constant', 'variable', 'property', 'field',
     ]);
-    const rel = (p: string) => p.replace(/\\/g, '/');
-
-    const roots = subgraph.roots
+    return [...new Set(subgraph.roots)]
       .map((id) => subgraph.nodes.get(id))
       .filter((n): n is Node => !!n && MEANINGFUL.has(n.kind))
-      .slice(0, ROOT_CAP);
-    if (roots.length === 0) return '';
+      .slice(0, 5);
+  }
 
-    // Remote serving: one 3-hop caller closure per root (parallel), then
-    // REPLAY the direct-caller lookups and the budget-capped test-discovery
-    // walk locally — exact semantics (including the 64-lookup budget), a
-    // handful of queries instead of dozens.
-    let callersOf = async (id: string) => (await cg.getCallers(id)) as Array<{ node: Node }>;
-    const blastOps = cg.getRemoteGraphOps?.() ?? null;
-    if (blastOps) {
+  /**
+   * Get one level at a time through the normal traverser. The batching store
+   * coalesces lookups in each wave across all roots and reuses warmed rows.
+   * A direct test witness ends the walk without loading the next two levels.
+   */
+  private async buildBlastRadiusSection(cg: CodeGraph, subgraph: Subgraph): Promise<string> {
+    const FILE_CAP = 4;
+    const roots = this.exploreRoots(subgraph);
+    const entries = await Promise.all(roots.map(async (root) => {
+      const label = `- \`${root.name}\` (${root.filePath.replace(/\\/g, '/')}:${root.startLine})`;
+      let direct: Node[];
       try {
-        const KINDS: Edge['kind'][] = ['calls', 'references', 'imports', 'instantiates'];
-        // 3-hop incoming closure of ALL roots via level-batched edge scans —
-        // one RPC per hop for the whole root set. Replaces the per-root
-        // quantified graph query, whose trail enumeration through mega-hub
-        // interfaces measured 8s/root on a 1.6M-edge graph (and, pre-deadline,
-        // could run away entirely). Plain BFS reachability — identical id set.
-        const closure = new Set<string>(roots.map((r) => r.id));
-        let frontier = [...closure];
-        for (let hop = 0; hop < 3 && frontier.length > 0; hop++) {
-          const level = await blastOps.getEdgesForNodes(frontier, 'incoming', KINDS);
-          const next: string[] = [];
-          for (const e of level) {
-            if (!closure.has(e.source)) {
-              closure.add(e.source);
-              next.push(e.source);
-            }
-          }
-          frontier = next;
-        }
-        const ids = [...closure];
-        const [nodes, edges] = await Promise.all([
-          blastOps.getNodesByIds(ids),
-          blastOps.findEdgesBetweenNodes(ids, KINDS),
-        ]);
-        const local = new GraphTraverser(new StaticSubgraphStore(nodes.values(), edges).asGraphStore());
-        callersOf = (id) => local.getCallers(id, 1) as Promise<Array<{ node: Node }>>;
+        // GraphTraverser.getCallers already deduplicates by caller identity.
+        direct = (await cg.getCallers(root.id)).map(({ node }) => node);
       } catch {
-        /* keep the remote per-call path */
+        return label + ' — caller lookup unavailable. Test reachability unknown.';
       }
-    }
+      if (!direct.length) return '';
 
-    const entries: string[] = [];
-    for (const root of roots) {
-      let callers: Array<{ node: Node }> = [];
-      try { callers = await callersOf(root.id); } catch { /* skip this root */ }
-
-      const seen = new Set<string>();
-      const uniq: Node[] = [];
-      for (const c of callers) {
-        if (c?.node && !seen.has(c.node.id)) { seen.add(c.node.id); uniq.push(c.node); }
-      }
-      if (uniq.length === 0) continue; // no blast radius → nothing to flag
-
-      const callerFiles = [...new Set(uniq.map((n) => rel(n.filePath)))];
-      const testFiles = callerFiles.filter((f) => isTestFile(f));
-      const nonTest = callerFiles.filter((f) => !isTestFile(f));
-
-      const shown = nonTest.slice(0, FILE_CAP).map((f) => `\`${f}\``).join(', ');
-      const more = nonTest.length > FILE_CAP ? ` +${nonTest.length - FILE_CAP} more` : '';
-      const where = nonTest.length > 0 ? ` in ${shown}${more}` : '';
-      const tests = testFiles.length > 0
-        ? `; tests: ${testFiles.slice(0, FILE_CAP).map((f) => `\`${f}\``).join(', ')}${testFiles.length > FILE_CAP ? ` +${testFiles.length - FILE_CAP}` : ''}`
-        : await this.indirectTestNote(callersOf, uniq, rel);
-
-      entries.push(
-        `- \`${root.name}\` (${rel(root.filePath)}:${root.startLine}) — ${uniq.length} caller${uniq.length === 1 ? '' : 's'}${where}${tests}`,
-      );
-    }
-    if (entries.length === 0) return '';
-
+      const files = [...new Set(direct.map(n => n.filePath.replace(/\\/g, '/')))];
+      const tests: string[] = [], others: string[] = [];
+      for (const file of files) (isTestSource(file) ? tests : others).push(file);
+      const where = others.length ? ' in ' + this.formatCallerFiles(others, FILE_CAP) : '';
+      const note = tests.length
+        ? '; tests: ' + this.formatCallerFiles(tests, FILE_CAP)
+        : await this.indirectTestNote(cg, root.id, direct);
+      return `${label} — ${direct.length} caller${direct.length === 1 ? '' : 's'}${where}${note}`;
+    }));
+    const visible = entries.filter(Boolean);
+    if (!visible.length) return '';
     return [
       '**Blast radius — what depends on these (update/verify before editing)**',
       '',
-      ...entries,
+      ...visible,
       '',
     ].join('\n');
   }
 
-  /**
-   * Test-coverage note for a blast-radius entry whose DIRECT callers include no
-   * test file. A helper called only by production code can still be exercised
-   * by tests further up the caller chain (#1475: 40% of directly-unflagged
-   * symbols had a test within 2-3 hops), so walk up to 2 more hops before
-   * claiming anything — and even then claim only what was measured.
-   */
-  private async indirectTestNote(callersOf: (id: string) => Promise<Array<{ node: Node }>>, directCallers: Node[], rel: (p: string) => string): Promise<string> {
-    const MAX_HOPS = 3; // direct callers are hop 1
-    const BUDGET = 64;  // getCallers lookups per entry — bounds god-fan-in symbols
-    const FILE_CAP = 2;
-    let budget = BUDGET;
-    const visited = new Set(directCallers.map((n) => n.id));
-    let frontier = directCallers;
-    for (let hop = 2; hop <= MAX_HOPS && frontier.length > 0 && budget > 0; hop++) {
+  private formatCallerFiles(files: string[], cap: number): string {
+    const shown = files.slice(0, cap).map(f => `\`${f}\``).join(', ');
+    return files.length > cap ? `${shown} +${files.length - cap} more` : shown;
+  }
+
+  /** Probe at most 64 caller identities across hops 2 and 3, per root. */
+  private async indirectTestNote(cg: CodeGraph, rootId: string, direct: Node[]): Promise<string> {
+    const MAX_HOPS = 3;
+    let remaining = 64;
+    let failed = false;
+    let truncated = false;
+    const visited = new Set([rootId, ...direct.map(n => n.id)]);
+    let frontier = direct;
+    for (let hop = 2; hop <= MAX_HOPS && frontier.length; hop++) {
+      // Enforce the lookup budget BEFORE issuing any requests. Promise order
+      // preserves canonical caller order regardless of remote completion order.
+      const wave = frontier.slice(0, remaining);
+      if (wave.length < frontier.length) truncated = true;
+      remaining -= wave.length;
+      const batches = await Promise.allSettled(wave.map(n => cg.getCallers(n.id)));
       const next: Node[] = [];
       const found = new Set<string>();
-      for (const node of frontier) {
-        if (budget-- <= 0) break;
-        let callers: Array<{ node: Node }> = [];
-        try { callers = await callersOf(node.id); } catch { continue; }
-        for (const c of callers) {
-          const n = c?.node;
-          if (!n || visited.has(n.id)) continue;
-          visited.add(n.id);
-          const f = rel(n.filePath);
-          if (isTestFile(f)) found.add(f);
-          else next.push(n);
+      for (const batch of batches) {
+        if (batch.status === 'rejected') { failed = true; continue; }
+        for (const { node } of batch.value) {
+          if (visited.has(node.id)) continue;
+          visited.add(node.id);
+          const file = node.filePath.replace(/\\/g, '/');
+          if (isTestSource(file)) found.add(file);
+          else next.push(node);
         }
       }
-      if (found.size > 0) {
-        const files = [...found];
-        const shown = files.slice(0, FILE_CAP).map((f) => `\`${f}\``).join(', ');
-        const more = files.length > FILE_CAP ? ` +${files.length - FILE_CAP}` : '';
-        return `; tested via callers: ${shown}${more}`;
+      if (found.size) {
+        const partial = failed || truncated ? ' (partial search)' : '';
+        return '; tested via callers: ' + this.formatCallerFiles([...found], 2) + partial;
       }
       frontier = next;
     }
-    // Budget exhaustion means hops 2-3 weren't fully searched — fall back to
-    // the weaker claim that IS established by the direct-caller check.
-    return budget > 0
-      ? `; no tests found within ${MAX_HOPS} caller hops`
-      : '; no test calls this directly';
+    if (failed) return '; test search incomplete (caller lookup failed)';
+    if (truncated) return '; test search incomplete (64-lookup limit)';
+    return `; no tests found within ${MAX_HOPS} caller hops`;
   }
 
   /**

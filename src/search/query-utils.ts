@@ -282,10 +282,17 @@ export function scorePathRelevance(
   return score;
 }
 
-/**
- * Check if a file path looks like a test file
- */
+/** Ranking also deprioritizes examples, fixtures and other non-production code. */
 export function isTestFile(filePath: string): boolean {
+  return matchesTestPath(filePath, true);
+}
+
+/** A test-shaped path is a candidate, never proof that a test ran. */
+export function isTestSource(filePath: string): boolean {
+  return matchesTestPath(filePath, false);
+}
+
+function matchesTestPath(filePath: string, includeNonProduction: boolean): boolean {
   const lower = filePath.toLowerCase();
   const fileName = path.basename(filePath);   // original case — needed for camelCase boundaries
   const lowerName = fileName.toLowerCase();
@@ -304,6 +311,11 @@ export function isTestFile(filePath: string): boolean {
     return true;
   }
 
+  // Directory-only matches are too weak inside a sample or fixture tree.
+  // Keep explicit test filenames above, e.g. Java's com/example/FooTest.java.
+  if (matchesNonProductionDir(lower)) return includeNonProduction;
+  if (!includeNonProduction && /(^|\/)__fixtures__\//.test(lower)) return false;
+
   // --- Directory patterns ---
   if (
     lower.includes('/tests/') || lower.includes('/test/') ||
@@ -320,10 +332,7 @@ export function isTestFile(filePath: string): boolean {
     return true;
   }
 
-  // Non-production directories: examples, samples, benchmarks, fixtures, demos.
-  // Check both mid-path (/integration/) and start-of-path (integration/) since
-  // file paths may be stored as relative paths without a leading slash.
-  return matchesNonProductionDir(lower);
+  return false;
 }
 
 /**
