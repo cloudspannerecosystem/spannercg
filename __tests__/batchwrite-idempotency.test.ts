@@ -13,7 +13,7 @@
  * `node_id` `STRING(64)` column safety (`T1`, `T2`, `F4(b)`, `F5`).
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { EventEmitter } from 'events';
 import { SpannerStore } from '../src/db/spanner-store';
 import {
@@ -201,6 +201,25 @@ class FakePkSpannerDb {
     return ee as unknown as NodeJS.ReadableStream;
   }
 
+  table(name: string) {
+    return {
+      read: async (query: {
+        index: string; columns: string[]; ranges: { startClosed: string[]; endClosed: string[] }[];
+      }) => {
+        const { index, columns, ranges } = query;
+        expect(index).toBe(({ nodes: 'idx_nodes_file_line', edges: 'idx_edges_target_kind',
+          unresolved_refs: 'idx_unresolved_file_path' } as Record<string, string>)[name]);
+        const keys = new Set(ranges.map(({ startClosed, endClosed }) => {
+          expect(startClosed).toEqual(endClosed);
+          return startClosed[0];
+        }));
+        const field = name === 'edges' ? 'target' : 'file_path';
+        const rows = [...this.tableMap(name).values()].filter(row => keys.has(String(row[field])));
+        return [rows.map(row => Object.fromEntries(columns.map(c => [c, row[c]])))];
+      },
+    };
+  }
+
   private purgeDrained = new Set<string>();
 
   async run(opts: { sql: string; params?: Record<string, unknown> }): Promise<[unknown[]]> {
@@ -213,25 +232,6 @@ class FakePkSpannerDb {
         if (paths.has(fp)) distinct.add(fp);
       }
       return [[...distinct].map((file_path) => ({ file_path }))];
-    }
-    if (sql.includes('FROM nodes WHERE file_path IN UNNEST')) {
-      const paths = new Set((opts.params?.paths as string[]) ?? []);
-      const rows = [...this.tableMap('nodes').values()]
-        .filter((r) => paths.has(String(r.file_path)))
-        .map((r) => ({ id: r.id }));
-      return [rows];
-    }
-    if (sql.includes('FROM edges WHERE target IN UNNEST')) {
-      const ids = new Set((opts.params?.ids as string[]) ?? []);
-      const rows = [...this.tableMap('edges').values()].filter((r) => ids.has(String(r.target)));
-      return [rows];
-    }
-    if (sql.includes('FROM unresolved_refs WHERE file_path IN UNNEST')) {
-      const paths = new Set((opts.params?.paths as string[]) ?? []);
-      const rows = [...this.tableMap('unresolved_refs').values()]
-        .filter((r) => paths.has(String(r.file_path)))
-        .map((r) => ({ ref_id: r.ref_id }));
-      return [rows];
     }
     for (const tbl of ['symbol_refs', 'symbol_defs', 'registry_files', 'index_jobs']) {
       if (sql.includes(`FROM ${tbl} WHERE repo_id = @repo LIMIT`)) {
@@ -367,6 +367,56 @@ afterEach(() => {
   delete process.env.SPANNERCG_BATCHWRITE_GROUPS;
 });
 
+it.each([5, 12])('uses SQL when indexed cleanup is unavailable (gRPC %i)', async (code) => {
+  const { fakeDb, graphStore } = makeFakeStores();
+  const bundle = sampleGraphBundle();
+  await graphStore.storeFileBundles([bundle]);
+  const missing = vi.fn().mockRejectedValue(Object.assign(new Error('unsupported index'), { code }));
+  vi.spyOn(fakeDb, 'table').mockReturnValue({ read: missing });
+  const run = vi.spyOn(fakeDb, 'run')
+    .mockResolvedValueOnce([bundle.nodes.map(({ id }) => ({ id }))])
+    .mockResolvedValueOnce([[]])
+    .mockResolvedValueOnce([[...fakeDb.tables.get('unresolved_refs')!.values()]]);
+  await graphStore.deleteFiles([bundle.file.path]);
+  expect(run.mock.calls.map(([q]) => q.sql)).toEqual([
+    'SELECT id FROM nodes WHERE file_path IN UNNEST(@keys)',
+    'SELECT id, target, kind, line_key, col_key FROM edges WHERE target IN UNNEST(@keys)',
+    'SELECT ref_id FROM unresolved_refs WHERE file_path IN UNNEST(@keys)',
+  ]);
+  expect(run.mock.calls.map(([q]) => q.params?.keys)).toEqual([
+    [bundle.file.path], bundle.nodes.map(n => n.id), [bundle.file.path],
+  ]);
+  expect(fakeDb.tables.get('nodes')!.size).toBe(0);
+  expect(fakeDb.tables.get('unresolved_refs')!.size).toBe(0);
+});
+
+it('retries an unavailable index read without switching to SQL', async () => {
+  const { fakeDb, graphStore } = makeFakeStores();
+  const bundle = sampleGraphBundle();
+  await graphStore.storeFileBundles([bundle]);
+  const unavailable = Object.assign(new Error('unavailable'), { code: 14 });
+  const table = vi.spyOn(fakeDb, 'table').mockReturnValueOnce({
+    read: vi.fn().mockRejectedValue(unavailable),
+  });
+  const run = vi.spyOn(fakeDb, 'run');
+  await graphStore.deleteFiles([bundle.file.path]);
+  expect(table.mock.calls.flat()).toEqual(['nodes', 'nodes', 'edges', 'unresolved_refs']);
+  expect(run).not.toHaveBeenCalled();
+  expect(fakeDb.tables.get('files')!.size).toBe(0);
+});
+
+it('keeps the file marker when a cleanup read fails permanently', async () => {
+  const { fakeDb, graphStore } = makeFakeStores();
+  const bundle = sampleGraphBundle();
+  await graphStore.storeFileBundles([bundle]);
+  const denied = vi.fn().mockRejectedValue(Object.assign(new Error('denied'), { code: 7 }));
+  vi.spyOn(fakeDb, 'table').mockReturnValue({ read: denied });
+  await expect(graphStore.deleteFiles([bundle.file.path])).rejects.toThrow('denied');
+  expect(denied).toHaveBeenCalledOnce();
+  expect(fakeDb.tables.get('files')!.size).toBe(1);
+  expect(fakeDb.tables.get('nodes')!.size).toBe(2);
+});
+
 describe('T1: every BatchWrite path emits ONLY idempotent upsert/deleteRows mutations', () => {
   it('storeFileBundles, insertEdges, deleteFiles, putFileContents, pushFileBundles, and purgeRepo emit zero insert mutations', async () => {
     const { fakeDb, graphStore, regStore } = makeFakeStores();
@@ -387,6 +437,8 @@ describe('T1: every BatchWrite path emits ONLY idempotent upsert/deleteRows muta
       { path: 'pkg/handler.go', content: 'package pkg\n', contentHash: 'abc123' },
     ]);
     await graphStore.deleteFiles(['pkg/handler.go']);
+    expect(fakeDb.tables.get('nodes')!.size).toBe(0);
+    expect(fakeDb.tables.get('unresolved_refs')!.size).toBe(0);
 
     const symA = symbolHash('go:mod:pkg/Alpha#');
     const symB = symbolHash('go:mod:pkg/Beta#');

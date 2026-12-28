@@ -2651,12 +2651,37 @@ export class SpannerStore implements GraphStore {
     // a memory-capped local endpoint (Omni), and a single dropped read would
     // otherwise abort the whole delete phase. Reads are side-effect-free, so
     // retrying is strictly safe.
-    const qRetry = async <T>(sql: string, params: Record<string, unknown>): Promise<T[]> => {
+    const indexRows = async <T>(
+      table: 'nodes' | 'edges' | 'unresolved_refs', index: string, columns: string,
+      field: 'file_path' | 'target', keys: string[]
+    ): Promise<T[]> => {
+      // Both ends of a closed prefix include every suffix of the index key.
+      // Only read the primary-key columns needed for the delete mutations.
+      const ranges = keys.map(key => ({ startClosed: [key], endClosed: [key] }));
+      let useSql = false;
       for (let attempt = 1; ; attempt++) {
         try {
-          return await this.q<T>(sql, params);
-        } catch (e) {
-          if (attempt >= 4 || !SpannerStore.isTransient(e)) throw e;
+          if (useSql) {
+            return await this.q<T>(
+              `SELECT ${columns} FROM ${table} WHERE ${field} IN UNNEST(@keys)`, { keys }
+            );
+          }
+          await this.ensureReady();
+          const [rows] = await withOmniHealthWatch(this.profile, () => this.db.table(table).read({
+            index, columns: columns.split(', '), ranges, json: true,
+            gaxOptions: { timeout: SpannerStore.RPC_TIMEOUT_MS },
+          }));
+          return rows as T[];
+        } catch (err) {
+          if (!useSql) this.onRpcError(err);
+          const failure = SpannerStore.asBackendError(err);
+          // A missing index (NOT_FOUND) or unsupported read (UNIMPLEMENTED)
+          // can use the original SQL. Keep transient failures on the same path.
+          if (!useSql && (failure.grpcCode === 5 || failure.grpcCode === 12)) {
+            useSql = true;
+            continue;
+          }
+          if (attempt >= 4 || !SpannerStore.isTransient(failure)) throw failure;
           await new Promise((r) => setTimeout(r, jitteredBackoffMs(attempt)));
         }
       }
@@ -2668,9 +2693,8 @@ export class SpannerStore implements GraphStore {
     }
 
     const deleteChunk = async (paths: string[]): Promise<void> => {
-      const nodeRows = await qRetry<{ id: string }>(
-        'SELECT id FROM nodes WHERE file_path IN UNNEST(@paths)',
-        { paths }
+      const nodeRows = await indexRows<{ id: string }>(
+        'nodes', 'idx_nodes_file_line', 'id', 'file_path', paths
       );
       const nodeIds = nodeRows.map((r) => r.id);
       const deleted = new Set(nodeIds);
@@ -2683,15 +2707,14 @@ export class SpannerStore implements GraphStore {
         // no-op in Spanner, so either interleaving converges.
         for (let j = 0; j < nodeIds.length; j += ID_CHUNK) {
           const ids = nodeIds.slice(j, j + ID_CHUNK);
-          const incoming = await qRetry<{
+          const incoming = await indexRows<{
             id: string;
             target: string;
             kind: string;
             line_key: number;
             col_key: number;
           }>(
-            'SELECT id, target, kind, line_key, col_key FROM edges WHERE target IN UNNEST(@ids)',
-            { ids }
+            'edges', 'idx_edges_target_kind', 'id, target, kind, line_key, col_key', 'target', ids
           );
           const crossFile = incoming.filter((e) => !deleted.has(e.id));
           if (crossFile.length > 0) {
@@ -2709,9 +2732,8 @@ export class SpannerStore implements GraphStore {
       // Served directly by `idx_unresolved_file_path` in schema.spanner.sql
       // without scanning all `unresolved_refs` rows or filtering client-side.
       const refIds = (
-        await qRetry<{ ref_id: string }>(
-          'SELECT ref_id FROM unresolved_refs WHERE file_path IN UNNEST(@paths)',
-          { paths }
+        await indexRows<{ ref_id: string }>(
+          'unresolved_refs', 'idx_unresolved_file_path', 'ref_id', 'file_path', paths
         )
       ).map((r) => r.ref_id);
 
