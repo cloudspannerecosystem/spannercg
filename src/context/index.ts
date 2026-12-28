@@ -673,7 +673,8 @@ export class ContextBuilder {
               existing.termHits++;
               existing.result.score = Math.max(existing.result.score, r.score);
             } else {
-              termResultsMap.set(r.node.id, { result: r, termHits: 1 });
+              // Ranking adjusts scores in place. Keep shared search rows immutable.
+              termResultsMap.set(r.node.id, { result: { ...r }, termHits: 1 });
             }
           }
         }
@@ -698,7 +699,8 @@ export class ContextBuilder {
     let searchResults: SearchResult[] = [];
 
     // Add exact matches first
-    for (const result of exactMatches) {
+    for (const hit of exactMatches) {
+      const result = { ...hit };
       const existing = resultById.get(result.node.id);
       if (existing) {
         existing.score = Math.max(existing.score, result.score);
@@ -1033,6 +1035,21 @@ export class ContextBuilder {
     // they want the TerminalPanel class, not the import statement
     filteredResults = await this.resolveImportsToDefinitions(filteredResults);
 
+    // A common method can occupy every slot in a prose query. Keep its
+    // strongest match, then give definitions for the other terms a chance.
+    // Leave explicit identifiers and single-word overload searches alone.
+    if (opts.searchLimit > 1 && filteredResults.length > opts.searchLimit &&
+        !symbolsFromQuery.some(isDistinctiveIdentifier)) {
+      const name = filteredResults[0]!.node.name.toLowerCase();
+      const terms = extractSearchTerms(query, { stems: false });
+      if (terms.length > 1 && filteredResults.slice(0, opts.searchLimit).every(r => r.node.name.toLowerCase() === name)) {
+        const otherTerms = terms.filter(t => t.length >= 3 && !name.includes(t));
+        const others = filteredResults.slice(opts.searchLimit).filter(r =>
+          otherTerms.some(t => r.node.name.toLowerCase().includes(t)));
+        filteredResults.splice(1, 0, ...others.slice(0, opts.searchLimit - 1));
+      }
+    }
+
     // Cap entry points so traversal budget isn't spread too thin.
     // With 36 entry points and maxNodes=120, each gets only 3 nodes — useless.
     // Cap to searchLimit so each entry point gets a meaningful traversal budget.
@@ -1178,6 +1195,7 @@ export class ContextBuilder {
         entryTraverser = null; // fall back to the remote level-batched traversal
       }
     }
+    const traversalLimit = Math.ceil(opts.maxNodes / Math.max(1, filteredResults.length));
     const traversalResults = await Promise.all(
       filteredResults.map((result) =>
         (entryTraverser ?? this.traverser).traverseBFS(result.node.id, {
@@ -1185,10 +1203,13 @@ export class ContextBuilder {
           edgeKinds: opts.edgeKinds && opts.edgeKinds.length > 0 ? opts.edgeKinds : undefined,
           nodeKinds: opts.nodeKinds && opts.nodeKinds.length > 0 ? opts.nodeKinds : undefined,
           direction: 'both',
-          limit: Math.ceil(opts.maxNodes / Math.max(1, filteredResults.length)),
+          limit: traversalLimit,
         })
       )
     );
+    // A full per-root budget can hide unvisited neighbors, even when
+    // deduplication leaves the merged result below the overall limit.
+    const reachedLimit = traversalResults.some(r => r.nodes.size >= traversalLimit);
     for (const [resultIdx] of filteredResults.entries()) {
       const traversalResult = traversalResults[resultIdx]!;
 
@@ -1210,6 +1231,8 @@ export class ContextBuilder {
       }
     }
 
+    // finalNodes may alias nodes and be pruned in place.
+    const candidateCount = nodes.size;
     // Trim to max nodes if needed
     let finalNodes = nodes;
     let finalEdges = edges;
@@ -1326,7 +1349,8 @@ export class ContextBuilder {
       }
     }
 
-    return { nodes: finalNodes, edges: finalEdges, roots, confidence };
+    const truncated = reachedLimit || finalNodes.size < candidateCount;
+    return { nodes: finalNodes, edges: finalEdges, roots, confidence, ...(truncated && { truncated }) };
   }
 
   /**
