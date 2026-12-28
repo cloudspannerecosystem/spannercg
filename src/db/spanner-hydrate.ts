@@ -63,9 +63,12 @@ import { createHash } from 'crypto';
 import type { QueryBuilder } from './queries';
 import type { SpannerStore } from './spanner-store';
 import type { Node, Edge, UnresolvedReference } from '../types';
+import { changedSinceCleanBase } from './git-snapshot';
+import { extractorVersion, rememberHydratedInventory } from './spanner-push';
 
 export interface HydrateResult {
   inventory: number;
+  rebuildReason?: string;
   changed: string[];
   removed: string[];
   pulledNodes: number;
@@ -218,41 +221,49 @@ export async function hydrateScratchFromRemote(opts: {
 
   // ── 1. inventory (gates change detection; the one repo-sized read) ────────
   const tInv = Date.now();
+  // A takeover may have to re-upload the interrupted writer's files. A
+  // partial graph cannot furnish complete bundles for those arbitrary paths.
+  const rebuild = (rebuildReason: string): HydrateResult => ({
+    rebuildReason, inventory: 0, changed: [], removed: [], pulledNodes: 0,
+    pulledEdges: 0, pulledRefs: 0, hydrateMs: Date.now() - tInv,
+  });
+  if ((await store.getMetadata('publication_id'))?.startsWith('writing:')) {
+    return rebuild('An earlier publication is incomplete');
+  }
+  await store.pinPublication();
   const inventory = await sem.run(() => store.getAllFiles());
+  // Version mismatches also force complete bundle uploads in computePushDiff.
+  if (inventory.some(f => f.extractorVersion !== extractorVersion())) {
+    return rebuild('The extractor version changed');
+  }
+  const delta = store.publicationId
+    ? changedSinceCleanBase(projectRoot, await store.getMetadata('clean_git_base'))
+    : null;
+  queries.partialGraph = inventory.length > 0;
   timings.push({ name: 'files', ms: Date.now() - tInv, keys: 0, chunks: 1, rows: inventory.length, queueMs: 0, procMs: 0 });
   sampleRss();
-  for (const f of inventory) {
-    queries.upsertFile({
-      path: f.path,
-      contentHash: f.contentHash,
-      language: f.language,
-      size: f.size,
-      modifiedAt: f.modifiedAt,
-      indexedAt: f.indexedAt,
-      nodeCount: f.nodeCount,
-      errors: f.errors,
-    });
-    if (f.scipDocHash) {
-      try { queries.setFileScipDocHash(f.path, f.scipDocHash); } catch { /* pre-migration */ }
-    }
-  }
-
-  // ── change detection against the working tree ─────────────────────────────
-  // (The sync's own reconcile will re-derive this; we need the set NOW to
-  // scope the pulls. Raw-bytes hash against the pulled inventory.)
+  // File membership still comes from the real scanner. The Git delta only
+  // avoids reading bytes when both published and current trees are clean.
   const changed: string[] = [];
   const removed: string[] = [];
   for (const f of inventory) {
     const abs = path.join(projectRoot, f.path);
-    let bytes: Buffer;
+    let modifiedAt = f.modifiedAt;
     try {
-      bytes = fs.readFileSync(abs);
+      const stat = fs.statSync(abs);
+      if (!delta || delta.has(f.path) || stat.size !== f.size) {
+        const hash = createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
+        if (hash !== f.contentHash) {
+          changed.push(f.path);
+          // Force sync's stat prefilter to honor verified content differences.
+          modifiedAt = -1;
+        } else modifiedAt = stat.mtimeMs;
+      } else modifiedAt = stat.mtimeMs;
     } catch {
       removed.push(f.path);
-      continue;
     }
-    const hash = createHash('sha256').update(bytes).digest('hex');
-    if (hash !== f.contentHash) changed.push(f.path);
+    queries.upsertFile({ ...f, modifiedAt });
+    if (f.scipDocHash) queries.setFileScipDocHash(f.path, f.scipDocHash);
   }
   const affected = [...changed, ...removed];
   const affectedSet = new Set(affected);
@@ -428,6 +439,7 @@ export async function hydrateScratchFromRemote(opts: {
     );
   }
 
+  rememberHydratedInventory(queries, store.publicationId, inventory);
   return { inventory: inventory.length, changed, removed, pulledNodes, pulledEdges, pulledRefs, hydrateMs };
 }
 
