@@ -46,6 +46,12 @@ runs the authorized query again and checks the rendered content, repository
 and path. If the block is absent or changed, rerun without `evidence`.
 There is no separate source store or lookup by arbitrary path.
 
+Clients may send `retained` with up to 64 IDs for blocks they still have in
+the active conversation. Only exact matches large enough to save space turn
+into `[retained ID]`. Keep the query that produced each label. Drop IDs on
+context eviction, edits or checkout changes. Omit `retained` to see the full
+answer again. The server keeps no conversation history.
+
 You don't call these tools yourself. The agent picks them up automatically after you configure it.
 
 ## Configure your agents

@@ -95,4 +95,36 @@ describe('spannercg_explore focused lookups', () => {
     fs.appendFileSync(path.join(root, 'flow.ts'), '\n// shifted checkout');
     expect((await request('build', id!, focus)).isError).toBe(true);
   });
+
+  it.each([false, true])('only omits source explicitly retained by this caller (focus=%s)', async focus => {
+    const listed = (await request('build', 'list', focus)).content[0].text;
+    const id = listed.match(/\[source ([\w-]{22})\]/)![1]!;
+    const args = { query: 'build', retained: [id], focus };
+    const result = (await handler.execute('spannercg_explore', args)).content[0].text;
+    expect(result).toContain('[retained ' + id + ']');
+    expect(result).not.toContain('export function build()');
+    expect((await request('build', id, focus)).content[0].text).toContain('export function build()');
+    expect(await explore('build', focus)).toContain('export function build()');
+    fs.writeFileSync(path.join(root, 'flow.ts'), 'export function build() { return 23; }');
+    await cg.indexAll();
+    const changed = (await handler.execute('spannercg_explore', args)).content[0].text;
+    expect(changed).toContain('return 23');
+    expect(changed).not.toContain('[retained ');
+  });
+
+  it('rejects malformed and excessive retained ID lists', async () => {
+    for (const retained of ['not a list', ['bogus'], Array(65).fill('A'.repeat(22))]) {
+      expect((await handler.execute('spannercg_explore', { query: 'build', retained })).isError).toBe(true);
+    }
+  });
+
+  it('never labels a partial block cut by the response limit', async () => {
+    fs.writeFileSync(path.join(root, 'huge.ts'),
+      'export function enormous() {\n' + '  console.log(1234567890);\n'.repeat(1200) + '}');
+    await cg.indexAll();
+    const text = (await request('enormous', 'list')).content[0].text;
+    expect(text).toContain('truncated to budget');
+    expect(text.length).toBeLessThanOrEqual(25000);
+    expect(text).not.toContain('[source ');
+  });
 });

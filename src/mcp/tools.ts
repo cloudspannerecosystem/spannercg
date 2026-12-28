@@ -540,6 +540,8 @@ interface PropertySchema {
   type: string;
   description: string;
   enum?: string[];
+  items?: { type: string };
+  maxItems?: number;
   default?: unknown;
 }
 
@@ -764,6 +766,12 @@ export const tools: ToolDefinition[] = [
         evidence: {
           type: 'string',
           description: 'Use "list" to label complete local source blocks, or repeat the same query with a returned ID to retrieve that block if unchanged.',
+        },
+        retained: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 64,
+          description: 'Source IDs still in your context. Replace matching blocks with references. Clear after edits or context loss.',
         },
         maxFiles: {
           type: 'number',
@@ -3065,7 +3073,7 @@ export class ToolHandler {
    * The index is into the renderer's lines, never parsed from user source. */
   private projectEvidence(
     text: string, lines: string[], offset: number, files: Map<number, string>,
-    scope: string, request: string,
+    scope: string, request: string, retained: Set<string>,
   ): string | null {
     let result = '';
     let cursor = 0;
@@ -3080,9 +3088,12 @@ export class ToolHandler {
         const id = createHash('sha256').update(JSON.stringify([scope, file, part])).digest('base64url').slice(0, 22);
         if (request === id) return file + '\n' + part;
         const label = '\n[source ' + id + ']';
+        const reference = '[retained ' + id + ']';
         if (size + label.length <= 24960) {
           size += label.length;
-          result += text.slice(cursor, end) + label;
+          result += retained.has(id) && part.length > reference.length + 64
+            ? text.slice(cursor, offset) + reference
+            : text.slice(cursor, end) + label;
           cursor = end;
         }
       }
@@ -3145,12 +3156,17 @@ export class ToolHandler {
     // as-built content otherwise, with per-call memoisation.
     const src = createSourceProvider(cg);
 
-    const evidence = typeof args.evidence === 'string' ? args.evidence : undefined;
+    const retained = args.retained ?? [];
+    if (!Array.isArray(retained) || retained.length > 64 ||
+        retained.some(id => typeof id !== 'string' || !/^[\w-]{22}$/.test(id))) {
+      return this.errorResult('retained must contain at most 64 source IDs');
+    }
+    const evidence = typeof args.evidence === 'string' ? args.evidence : retained.length ? 'list' : undefined;
     const blocks = evidence !== undefined ? new Map<number, string>() : undefined;
     const project = (text: string, lines: string[], offset = 0) => {
       if (!blocks || evidence === undefined) return text;
       const scope = JSON.stringify([cg.getProjectRoot(), args.repo]);
-      return this.projectEvidence(text, lines, offset, blocks, scope, evidence);
+      return this.projectEvidence(text, lines, offset, blocks, scope, evidence, new Set(retained));
     };
     const missing = () => this.errorResult('Source block unavailable or changed. Repeat the query without evidence.');
 
@@ -4493,6 +4509,9 @@ export class ToolHandler {
       verbatimFilesIncluded++;
     }
 
+    if (blocks) {
+      lines[verbatimHeaderIdx] = '> Source IDs label complete blocks. Repeat the query with a retained ID in evidence to retrieve that block.';
+    }
     if (verbatimFilesIncluded === 0 && symbolOnlyFilesIncluded > 0) {
       lines[sourceHeadingIdx] = '**Symbols & Signatures**';
       lines[verbatimHeaderIdx] =
@@ -4550,7 +4569,7 @@ export class ToolHandler {
     // On small projects the budget gates this off — but if we actually had to
     // trim or drop clusters, surface a brief note so the agent knows it can
     // still Read for more detail.
-    if (budget.includeCompletenessSignal && verbatimFilesIncluded > 0) {
+    if (!blocks && budget.includeCompletenessSignal && verbatimFilesIncluded > 0) {
       lines.push('');
       lines.push('---');
       lines.push(`> **Complete source for ${verbatimFilesIncluded} files is included above — do NOT re-read them.** If your question also needs files/symbols listed under "Not shown above" (or any area this call didn't cover), make ANOTHER spannercg_explore targeting those names — it returns the same source with line numbers and is cheaper and more complete than reading. Reserve Read for a single specific line range explore can't surface.`);
