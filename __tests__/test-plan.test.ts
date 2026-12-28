@@ -104,7 +104,8 @@ it('runs the built command from failed upgrade through repair, including an unch
     const args = [path.resolve(__dirname, '../dist/bin/codegraph.js'), 'verify-change', 'candidate',
       ...projects, '--json', '--evidence', 'ci.json'];
     const proc = spawnSync(process.execPath, args, { cwd: root, encoding: 'utf8' });
-    return { exit: proc.status, checks: JSON.parse(proc.stdout).consumers };
+    const report = JSON.parse(proc.stdout);
+    return { exit: proc.status, checks: report.consumers ?? report };
   }
   expect(verify('unavailable', 'app')).toMatchObject({
     exit: 1,
@@ -113,6 +114,13 @@ it('runs the built command from failed upgrade through repair, including an unch
       plan: { fullCI: true, graph: 'available', tests: [{ file: 'cart.test.ts', reasons:
         ['covers-diagnostic', 'depends-on-diagnostic', 'covers-import', 'depends-on-import'] }] },
     }],
+  });
+  expect(verify('unavailable', 'app', '--also', installed)).toMatchObject({
+    exit: 1,
+    checks: [
+      { consumers: [{ status: 'unknown' }, { status: 'regression', plan: { fullCI: true } }] },
+      { consumers: [{ status: 'unknown' }, { status: 'clean', plan: { fullCI: true } }] },
+    ],
   });
   fs.writeFileSync(caller, before.replace("'id'", "'id', 1"));
   expect(verify('app')).toMatchObject({ exit: 0, checks: [{ status: 'clean', plan: { graph: 'stale' } }] });

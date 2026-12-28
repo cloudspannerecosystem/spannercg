@@ -3528,24 +3528,27 @@ program
   .description('Type-check local TypeScript consumers before and after a proposed npm package upgrade')
   .option('-j, --json', 'Output as JSON')
   .option('--evidence <file>', 'JSON mapping consumer project arguments to test coverage and failures')
-  .action(async (candidate: string, projects: string[], options: { json?: boolean; evidence?: string }) => {
+  .option('--also <candidates...>', 'Check additional candidates against the same installed baselines')
+  .action(async (candidate: string, projects: string[], options: { json?: boolean; evidence?: string; also?: string[] }) => {
     try {
       // Keep the compiler optional for indexing, MCP and all other commands.
       try { require.resolve('typescript'); } catch {
         throw new Error('Install TypeScript 5.9 alongside SpannerCG to use verify-change');
       }
-      const { verifyChange } = await import('../verification/typescript');
+      const { verifyChanges } = await import('../verification/typescript');
       const { planTests, readEvidence } = await import('../verification/test-plan');
       const evidence = options.evidence ? readEvidence(options.evidence) : undefined;
-      const checks = verifyChange(candidate, projects);
-      const consumers = [];
-      for (const check of checks.consumers) {
-        const plan = await planTests(check.project, check, evidence?.get(check.project));
-        consumers.push({ ...check, plan });
+      const reports = [];
+      for (const checks of verifyChanges([candidate, ...(options.also ?? [])], projects)) {
+        const consumers = [];
+        for (const check of checks.consumers) {
+          const plan = await planTests(check.project, check, evidence?.get(check.project));
+          consumers.push({ ...check, plan });
+        }
+        reports.push({ ...checks, consumers });
       }
-      const report = { ...checks, consumers };
-      if (options.json) console.log(JSON.stringify(report, null, 2));
-      else {
+      if (options.json) console.log(JSON.stringify(options.also ? reports : reports[0], null, 2));
+      else for (const report of reports) {
         console.log(`Checking ${report.candidate.name}@${report.candidate.version} with TypeScript ${report.typescript}`);
         for (const c of report.consumers) {
           console.log(`${c.project} (${c.installed ?? '?'}) ${c.status} ${c.reason ?? ''}`.trimEnd());
@@ -3557,8 +3560,8 @@ program
           for (const test of c.plan.tests) console.log(`  ${test.file} (${test.reasons.join(', ')})`);
         }
       }
-      process.exitCode = report.consumers.some(c => c.status === 'regression') ? 1
-        : report.consumers.some(c => c.status === 'unknown') ? 2 : 0;
+      const all = reports.flatMap(report => report.consumers);
+      process.exitCode = all.some(c => c.status === 'regression') ? 1 : all.some(c => c.status === 'unknown') ? 2 : 0;
     } catch (err) {
       error(err instanceof Error ? err.message : String(err));
       process.exitCode = 2;

@@ -96,6 +96,17 @@ function check(root: string, config: ts.ParsedCommandLine, name: string, install
 }
 
 export function verifyChange(candidateDir: string, projects: string[]) {
+  return verifyChanges([candidateDir], projects)[0]!;
+}
+
+/** Compare proposals on fixed checkouts. Reuse only the installed check within
+ * this batch. Each candidate gets a fresh program and module resolution cache. */
+export function verifyChanges(candidateDirs: string[], projects: string[]) {
+  const baselines = new Map<string, ReturnType<typeof check>>();
+  return candidateDirs.map(dir => verifyCandidate(dir, projects, baselines));
+}
+
+function verifyCandidate(candidateDir: string, projects: string[], baselines: Map<string, ReturnType<typeof check>>) {
   const candidate = fs.realpathSync(candidateDir);
   const pkg = manifest(candidate);
   const consumers = projects.map((project): ConsumerCheck => {
@@ -128,10 +139,12 @@ export function verifyChange(candidateDir: string, projects: string[]) {
         throw new Error('Specify a single project with type checking enabled');
       }
 
-      const before = check(root, config, pkg.name, installed);
-      result.imports = before.imports;
+      // The absolute install path identifies both the real consumer root and package.
+      const before = baselines.get(installed) ?? check(root, config, pkg.name, installed);
+      baselines.set(installed, before);
+      result.imports = [...before.imports];
       if (before.diagnostics.length) {
-        result.diagnostics = before.diagnostics;
+        result.diagnostics = before.diagnostics.map(d => ({ ...d }));
         throw new Error('Baseline failed');
       }
       if (!before.imports.length) throw new Error('No direct consumer import resolved to the installed package');

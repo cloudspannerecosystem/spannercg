@@ -272,6 +272,17 @@ references. An alias or an untyped dependency can leave the result unknown.
 This models an explicit upgrade of the supplied projects. It cannot discover all consumers,
 resolve a new dependency tree or establish runtime compatibility. Keep full CI enabled.
 
+#### Compare several releases
+
+```sh
+spannercg verify-change ./sdk-v2 ./checkout --also ./sdk-v3 ./sdk-next --json
+```
+
+Put consumer directories before `--also`. This returns an array of reports in candidate
+order. Each project and installed package shares its baseline within this invocation.
+Each candidate gets an independent compiler and module resolution cache. Keep the
+checkouts fixed during the batch and rerun after edits. Exit codes cover the entire batch.
+
 #### Which tests should I run first?
 
 If a local SpannerCG index exists in the consumer, `verify-change` follows dependents up

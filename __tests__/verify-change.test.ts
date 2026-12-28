@@ -6,11 +6,12 @@
  * https://opensource.org/licenses/MIT.
  */
 
-import { afterEach, beforeEach, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { verifyChange } from '../src/verification/typescript';
+import { sys } from 'typescript';
+import { verifyChange, verifyChanges } from '../src/verification/typescript';
 
 let root: string;
 let app: string;
@@ -108,4 +109,41 @@ it('uses package exports and the correct resolution mode for a scoped subpath', 
   expect(check().status).toBe('clean');
   put(candidate, 'api.d.cts', 'export {};');
   expect(check()).toMatchObject({ status: 'regression', diagnostics: [{ code: 2305 }] });
+});
+
+it('shares one installed check without sharing resolution across same-version candidates', () => {
+  const broken = join(root, 'broken');
+  put(broken, 'package.json', { name: pkg, version: '2.0.0' });
+  put(broken, 'index.d.ts', api.replace('string', 'number'));
+  const dirs = [candidate, broken, candidate];
+  const separate = dirs.map(dir => verifyChange(dir, [app]));
+  const declaration = join(realpathSync(installed), 'index.d.ts');
+  const reads = vi.spyOn(sys, 'readFile');
+  try {
+    const batch = verifyChanges(dirs, [app]);
+    expect(batch).toEqual(separate);
+    expect(batch.map(r => r.consumers[0]?.status)).toEqual(['clean', 'regression', 'clean']);
+    expect(reads.mock.calls.filter(([file]) => join(file) === declaration)).toHaveLength(1);
+  } finally {
+    reads.mockRestore();
+  }
+  put(installed, 'index.d.ts', 'export {};');
+  expect(verifyChanges(dirs, [app]).map(r => r.consumers[0]?.reason)).toEqual(Array(3).fill('Baseline failed'));
+});
+
+it('separates baselines by both project and package', () => {
+  const other = join(root, 'other');
+  const alt = join(root, 'alt');
+  put(alt, 'package.json', { name: 'alt', version: '1' });
+  put(alt, 'index.d.ts', api);
+  put(other, 'tsconfig.json', { compilerOptions: { types: [], lib: ['es5'] } });
+  put(other, 'use.ts', usage);
+  for (const project of [app, other]) {
+    put(project, 'node_modules/alt/package.json', { name: 'alt', version: '1' });
+    put(project, 'node_modules/alt/index.d.ts', api);
+  }
+  put(other, 'node_modules/' + pkg + '/package.json', { name: pkg, version: '1' });
+  put(other, 'node_modules/' + pkg + '/index.d.ts', 'export {};');
+  const dirs = [candidate, alt, candidate];
+  expect(verifyChanges(dirs, [app, other])).toEqual(dirs.map(d => verifyChange(d, [app, other])));
 });
