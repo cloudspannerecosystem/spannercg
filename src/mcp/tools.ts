@@ -3099,7 +3099,7 @@ export class ToolHandler {
     const src = createSourceProvider(cg);
 
     if (args.focus === true) {
-      const focused = await this.focusedDefinition(cg, src, query.trim());
+      const focused = await this.focusedDefinition(cg, src, rawQuery.trim());
       if (focused) return this.textResult(focused);
     }
 

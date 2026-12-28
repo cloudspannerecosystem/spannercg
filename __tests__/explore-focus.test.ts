@@ -59,7 +59,7 @@ describe('spannercg_explore focused lookups', () => {
     expect(await explore('#delay')).toContain('**#delay** (method)');
   });
 
-  it.each(['send', 'publish build', 'Retry', 'unknownName', 'largeBody'])('keeps normal exploration for %s', async query => {
+  it.each(['send', 'publish build', 'Retry', 'unknownName', 'largeBody', 'build/2'])('keeps normal exploration for %s', async query => {
     expect(await explore(query)).toEqual(await explore(query, false));
   });
 
