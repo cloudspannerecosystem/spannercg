@@ -103,3 +103,98 @@ jobs:
             omni-container.log
             omni-results.json
           if-no-files-found: ignore
+
+  pg-integration:
+    name: PostgreSQL Integration (pg ${{ matrix.pg }}, ${{ matrix.pooler }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ['15', '17']
+        pooler: ['direct', 'pgbouncer']
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies & build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Start PostgreSQL ${{ matrix.pg }} (${{ matrix.pooler }})
+        id: pg
+        run: |
+          out="$(bash scripts/ci/pg-start.sh "${{ matrix.pg }}" "${{ matrix.pooler }}")"
+          url="$(printf '%s\n' "$out" | tail -1)"
+          direct="$(printf '%s\n' "$out" | tail -2 | head -1)"
+          echo "::add-mask::${url}"
+          echo "::add-mask::${direct}"
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+          echo "direct=${direct}" >> "$GITHUB_OUTPUT"
+
+      - name: Run PostgreSQL integration suites sequentially
+        env:
+          SPANNERCG_PG_TEST_URL: ${{ steps.pg.outputs.url }}
+          SPANNERCG_PG_TEST_DIRECT_URL: ${{ steps.pg.outputs.direct }}
+          SPANNERCG_PG_REQUIRED: '1'
+        run: |
+          npx vitest run __tests__/*-pg.test.ts \
+            --exclude __tests__/registry-chaos-pg.test.ts \
+            --exclude __tests__/registry-chaos-graph-pg.test.ts \
+            --fileParallelism=false \
+            --maxWorkers=1 \
+            --testTimeout=120000 \
+            --hookTimeout=120000 \
+            --reporter=default \
+            --reporter=json \
+            --outputFile=pg-results.json
+
+      - name: Verify pg-results.json top-level & per-file gates
+        run: node scripts/ci/pg-gate.cjs pg-results.json deterministic
+
+      - name: Parity suite again with the search shim off (native full-text path)
+        env:
+          SPANNERCG_PG_TEST_URL: ${{ steps.pg.outputs.url }}
+          SPANNERCG_PG_TEST_DIRECT_URL: ${{ steps.pg.outputs.direct }}
+          SPANNERCG_PG_REQUIRED: '1'
+          SPANNERCG_NO_SEARCH_SHIM: '1'
+        run: npx vitest run __tests__/postgres-store-parity-pg.test.ts --fileParallelism=false --testTimeout=120000
+
+      - name: Seeded ledger chaos soak (25 seeds)
+        env:
+          SPANNERCG_PG_TEST_URL: ${{ steps.pg.outputs.url }}
+          SPANNERCG_PG_TEST_DIRECT_URL: ${{ steps.pg.outputs.direct }}
+          SPANNERCG_PG_REQUIRED: '1'
+          SPANNERCG_PG_CHAOS_SEEDS: '25'
+        run: |
+          SPANNERCG_PG_GRAPH_CHAOS_RUNS=8 npx vitest run __tests__/registry-chaos-pg.test.ts __tests__/registry-chaos-graph-pg.test.ts \
+            --fileParallelism=false \
+            --testTimeout=600000 \
+            --reporter=json \
+            --outputFile=pg-chaos-results.json
+          node scripts/ci/pg-gate.cjs pg-chaos-results.json chaos
+
+      - name: Collect container logs on failure
+        if: failure()
+        run: |
+          docker logs cgci-pg > pg-container.log 2>&1 || true
+          docker logs cgci-bouncer > pgbouncer-container.log 2>&1 || true
+
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-diagnostics-${{ matrix.pg }}-${{ matrix.pooler }}
+          path: |
+            pg-container.log
+            pgbouncer-container.log
+            pg-results.json
+            pg-chaos-results.json
+          if-no-files-found: ignore

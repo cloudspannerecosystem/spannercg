@@ -33,7 +33,10 @@ import * as os from 'os';
 import * as path from 'path';
 import { createDatabase } from './sqlite-adapter';
 import { QueryBuilder } from './queries';
-import { SpannerStore, SpannerStoreOptions } from './spanner-store';
+import type { RemoteBackendConfig } from '../storage/remote-graph';
+import { isPostgresBackendConfig, pgPoolMaxPerWorker, serializePgWorkerProfile } from './pg-config';
+import { openGraphStore } from '../storage/factory';
+import type { SpannerStoreOptions } from './spanner-store';
 import { serializePushWorkerProfile, toConnectionProfile } from './connection-profile';
 import {
   computePushDiff,
@@ -141,13 +144,14 @@ function resolveWorkerEntry(): string {
 export async function pushGraphToSpannerAuto(opts: {
   dbPath: string;
   projectRoot: string;
-  spanner: SpannerStoreOptions;
+  /** The remote graph to push to (Spanner or PostgreSQL; the option keeps its historical name). */
+  spanner: RemoteBackendConfig;
   storeSource?: boolean;
 }): Promise<AutoPushResult> {
   const { dbPath, projectRoot, spanner, storeSource } = opts;
   const { db: raw } = createDatabase(dbPath);
   const queries = new QueryBuilder(raw);
-  const store = SpannerStore.open(spanner);
+  const store = openGraphStore(spanner);
   try {
     const diff = await computePushDiff(
       raw as unknown as Parameters<typeof computePushDiff>[0],
@@ -195,7 +199,7 @@ export async function pushGraphToSpannerAuto(opts: {
             'SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn, COUNT(*) OVER () AS total FROM nodes) WHERE rn % ? = 0 AND rn < total'
           )
           .all(splitEvery) as Array<{ id: string }>;
-        splitPointsAdded = await store.addSplitPoints('nodes', sampled.map((r) => [r.id]));
+        splitPointsAdded = (await store.addSplitPoints?.('nodes', sampled.map((r) => [r.id]))) ?? 0;
       } catch { /* advisory: proceed unsplit */ }
     }
 
@@ -256,7 +260,7 @@ export async function pushGraphToSpannerAuto(opts: {
  *  fingerprint markers. Resolves with the number of replacements spawned. */
 async function runBucketedWorkers(
   dbPath: string,
-  spanner: SpannerStoreOptions,
+  spanner: RemoteBackendConfig,
   allChanged: string[],
   plan: PushPlan
 ): Promise<number> {
@@ -287,15 +291,28 @@ async function runBucketedWorkers(
       err ? reject(err) : resolve();
     };
 
-    const profileJson = serializePushWorkerProfile(toConnectionProfile(spanner));
+    // Engine selection travels in the worker env. PostgreSQL: the profile carries no password (the
+    // child inherits it), the graph name is the schema, and each worker's pool is capped so
+    // workers x connections stay inside the server's budget.
+    const pg = isPostgresBackendConfig(spanner) ? spanner : null;
+    const workerTarget: Record<string, string> = pg
+      ? {
+          SPANNERCG_PUSHW_ENGINE: 'postgres',
+          SPANNERCG_PUSHW_PROFILE: serializePgWorkerProfile(pg.conn),
+          SPANNERCG_PUSHW_DATABASE: pg.schema,
+          SPANNERCG_PG_POOL_MAX: String(pgPoolMaxPerWorker(plan.workers)),
+        }
+      : {
+          SPANNERCG_PUSHW_PROFILE: serializePushWorkerProfile(toConnectionProfile(spanner as SpannerStoreOptions)),
+          SPANNERCG_PUSHW_DATABASE: (spanner as SpannerStoreOptions).database,
+        };
     const spawnWorker = () => {
       const i = nextIndex++;
       const child = fork(entry, [], {
         env: {
           ...process.env,
           SPANNERCG_PUSHW_DB: dbPath,
-          SPANNERCG_PUSHW_PROFILE: profileJson,
-          SPANNERCG_PUSHW_DATABASE: spanner.database,
+          ...workerTarget,
           SPANNERCG_PUSHW_INDEX: String(i),
           SPANNERCG_BATCHWRITE_CONCURRENCY: String(plan.concurrencyPerWorker),
           SPANNERCG_SPLIT_EVERY: '0', // the parent already pre-split

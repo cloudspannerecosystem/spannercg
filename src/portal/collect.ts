@@ -21,7 +21,8 @@
  * degrade to "—". Nothing here touches the hot push path.
  */
 
-import type { GraphStats } from '../types';
+import type { EdgeKind, GraphStats } from '../types';
+import { formatPgLabel, type PgConnectionProfile } from '../db/pg-config';
 import {
   RegistryStore,
   type RegistryConfig,
@@ -77,7 +78,7 @@ export interface GraphSample {
 /** Injected reads. The real adapter backs these with Spanner; tests fake them. */
 export interface PortalSources {
   instance: {
-    backend?: SpannerBackendKind;
+    backend?: SpannerBackendKind | 'postgres';
     endpoint?: string | null;
     project: string | null;
     instance: string;
@@ -279,14 +280,15 @@ export async function buildPortalData(src: PortalSources): Promise<PortalData> {
     totalBytes += repo.scale.indexedBytes;
   }
 
-  const isOmni = isOmniConfig(src.instance);
+  const isPg = src.instance.backend === 'postgres';
+  const isOmni = !isPg && src.instance.backend === 'omni';
   const instance: InstanceSummary = {
-    backend: isOmni ? 'omni' : 'cloud',
+    backend: isPg ? 'postgres' : isOmni ? 'omni' : 'cloud',
     ...(isOmni ? { endpoint: src.instance.endpoint ?? DEFAULT_OMNI_ENDPOINT } : {}),
-    project: isOmni ? null : (src.instance.project ?? '—'),
+    project: isOmni || isPg ? null : (src.instance.project ?? '—'),
     instance: src.instance.instance,
     registryDatabase: src.instance.registryDatabase,
-    edition: src.instance.edition ?? (isOmni ? 'OMNI' : null),
+    edition: src.instance.edition ?? (isOmni ? 'OMNI' : isPg ? 'PostgreSQL' : null),
     processingUnits: isOmni ? null : (src.instance.processingUnits ?? null),
     repoCount: repos.length,
     totalNodes,
@@ -330,6 +332,42 @@ export async function collectPortalData(
   }
 }
 
+/** The graph reads every portal sample needs (SpannerStore and PostgresStore both provide them). */
+interface SampleableStore {
+  getStats(): Promise<GraphStats>;
+  getUnresolvedReferencesCount(): Promise<number>;
+  getUnresolvedDistinctCount(): Promise<number>;
+  getTopUnresolvedRefNames(limit: number): Promise<Array<{ name: string; count: number }>>;
+  getEdgeProvenanceCounts(kinds?: EdgeKind[]): Promise<Array<{ provenance: string; count: number }>>;
+  getDominantFile(): Promise<{ filePath: string; edgeCount: number } | null>;
+  getLastIndexedAt(): Promise<number | null>;
+  getMetadata(key: string): Promise<string | null>;
+  close(): Promise<void>;
+}
+
+async function sampleFromStore(store: SampleableStore): Promise<GraphSample> {
+  const [stats, unresolvedRefs, unresolvedDistinct, topUnresolvedRefs, prov, dominant, indexedAtMs, schemaRaw] = await Promise.all([
+    store.getStats(),
+    store.getUnresolvedReferencesCount().catch(() => null),
+    store.getUnresolvedDistinctCount().catch(() => null),
+    store.getTopUnresolvedRefNames(10).catch(() => [] as Array<{ name: string; count: number }>),
+    store.getEdgeProvenanceCounts(['calls', 'references']).catch(() => [] as Array<{ provenance: string; count: number }>),
+    store.getDominantFile().catch(() => null),
+    store.getLastIndexedAt().catch(() => null),
+    store.getMetadata('schema_version').catch(() => null),
+  ]);
+  return {
+    stats,
+    unresolvedRefs,
+    unresolvedDistinct,
+    topUnresolvedRefs,
+    edgesByProvenance: prov,
+    dominantFile: dominant ? { path: dominant.filePath, edgeCount: dominant.edgeCount } : null,
+    indexedAtMs,
+    schemaVersion: schemaRaw != null ? Number(schemaRaw) || null : null,
+  };
+}
+
 /** Open one repo's graph DB (same instance, its own database) and pull
  *  the scale/quality/shape sample. Returns null — never throws — so one wedged
  *  repo can't sink the whole portal. */
@@ -343,29 +381,53 @@ async function sampleGraphDb(
       ...fromConnectionProfile(toConnectionProfile(reg)),
       database: repo.graph_database,
     });
-    const [stats, unresolvedRefs, unresolvedDistinct, topUnresolvedRefs, prov, dominant, indexedAtMs, schemaRaw] = await Promise.all([
-      store.getStats(),
-      store.getUnresolvedReferencesCount().catch(() => null),
-      store.getUnresolvedDistinctCount().catch(() => null),
-      store.getTopUnresolvedRefNames(10).catch(() => [] as Array<{ name: string; count: number }>),
-      store.getEdgeProvenanceCounts(['calls', 'references']).catch(() => [] as Array<{ provenance: string; count: number }>),
-      store.getDominantFile().catch(() => null),
-      store.getLastIndexedAt().catch(() => null),
-      store.getMetadata('schema_version').catch(() => null),
-    ]);
-    return {
-      stats,
-      unresolvedRefs,
-      unresolvedDistinct,
-      topUnresolvedRefs,
-      edgesByProvenance: prov,
-      dominantFile: dominant ? { path: dominant.filePath, edgeCount: dominant.edgeCount } : null,
-      indexedAtMs,
-      schemaVersion: schemaRaw != null ? Number(schemaRaw) || null : null,
-    };
+    return await sampleFromStore(store);
   } catch {
     return null;
   } finally {
     if (store) await store.close().catch(() => {});
+  }
+}
+
+/** PostgreSQL adapter: the registry schema plus one graph schema per repo, same snapshot shape. */
+export async function collectPortalDataPg(
+  cfg: { profile: PgConnectionProfile; password?: string; nowMs: number },
+): Promise<PortalData> {
+  const { PostgresRegistryStore } = await import('../registry/postgres-registry-store');
+  const { PostgresStore } = await import('../db/postgres-store');
+  const registry = PostgresRegistryStore.open(cfg.profile, { password: cfg.password, max: 2 });
+  const sources: PortalSources = {
+    instance: {
+      backend: 'postgres',
+      endpoint: null,
+      project: null,
+      instance: formatPgLabel(cfg.profile),
+      registryDatabase: cfg.profile.registrySchema,
+      edition: 'PostgreSQL',
+      processingUnits: null,
+    },
+    nowMs: cfg.nowMs,
+    listRepos: () => registry.listRepos(),
+    listRecentJobs: (repoId) => registry.listRecentJobs(repoId),
+    getJobEvents: (repoId, jobId) => registry.getJobEvents(repoId, jobId),
+    sampleGraph: async (repo) => {
+      let store: InstanceType<typeof PostgresStore> | null = null;
+      try {
+        store = PostgresStore.open(
+          { engine: 'postgres', conn: cfg.profile, schema: repo.graph_database },
+          { password: cfg.password, max: 1 },
+        );
+        return await sampleFromStore(store);
+      } catch {
+        return null;
+      } finally {
+        if (store) await store.close().catch(() => {});
+      }
+    },
+  };
+  try {
+    return await buildPortalData(sources);
+  } finally {
+    await registry.close().catch(() => {});
   }
 }

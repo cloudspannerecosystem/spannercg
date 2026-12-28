@@ -30,7 +30,7 @@ import {
 } from '../types';
 import { GraphStore } from '../db/driver';
 import { StaticSubgraphStore } from '../db/static-subgraph';
-import type { SpannerStore } from '../db/spanner-store';
+import type { RemoteGraphStore } from '../storage/remote-graph';
 import { GraphTraverser } from '../graph';
 import { formatContextAsMarkdown, formatContextAsJson } from './formatter';
 import { logDebug } from '../errors';
@@ -468,7 +468,7 @@ export class ContextBuilder {
     // algorithms locally (StaticSubgraphStore) — exact semantics, minimal
     // round trips. SQLite/mirror paths take none of these branches.
     const gqlOps = (this.queries as unknown as { gqlNeighborhoodIds?: unknown }).gqlNeighborhoodIds
-      ? (this.queries as unknown as SpannerStore)
+      ? (this.queries as unknown as RemoteGraphStore)
       : null;
 
     // Remote serving: launch EVERY independent search channel's round trips

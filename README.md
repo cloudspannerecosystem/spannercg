@@ -439,6 +439,7 @@ To run SpannerCG entirely on your own machine without a Google Cloud project, `g
 The quick start above covers the main path. The guides cover the rest:
 
 - [Manage repos on the shared instance](repo-management.md): onboarding many repos, syncing from CI, dropping and re-adding a repo, the live dashboard, and troubleshooting. For the platform team.
+- [Run SpannerCG on PostgreSQL](postgres.md): host it on RDS, Aurora, Cloud SQL or any PostgreSQL 15+ instead of Spanner (experimental): setup, roles, credentials, troubleshooting.
 - [Use SpannerCG with your AI agent](using-spannercg.md): agent configuration, questions across repos, code search in the dashboard, and troubleshooting. For every engineer.
 - [SCIP build recipes](docs/examples/scip-build-recipes/README.md): how to build compiler-exact index artifacts in CI for each language.
 - [Deploy SpannerCG with Terraform](terraform/README.md): Infrastructure as Code for the shared Enterprise instance, catalog database, optional pre-created repo databases, IAM, keyless CI (Workload Identity Federation), and an optional Cloud Run + Cloud Scheduler sync job. For the platform team.

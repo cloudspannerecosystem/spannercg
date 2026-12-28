@@ -38,6 +38,8 @@ import * as path from 'path';
 import { Node, Edge, FileRecord } from '../types';
 import type { QueryBuilder } from './queries';
 import { SpannerStore } from './spanner-store';
+import type { RemoteGraphStore, WriteSink } from '../storage/remote-graph';
+import { isNotFound, isAlreadyExists } from '../storage/errors';
 import { shouldStoreSource, type SpannerBackendConfig } from './spanner-config';
 import { tlog } from '../ui/timing-log';
 import { validatePathWithinRoot } from '../utils';
@@ -71,9 +73,7 @@ export const SPANNER_GRAPH_SCHEMA_VERSION = 1;
  * exist yet — the writer-mode entry point. Existence is probed with one
  * metadata read; a gRPC NOT_FOUND (code 5) means "no database".
  */
-export async function openOrCreateSpannerStore(cfg: SpannerBackendConfig): Promise<SpannerStore> {
-  const grpcCode = (err: unknown): number | undefined =>
-    (err as { grpcCode?: number }).grpcCode ?? (err as { code?: number }).code;
+export async function openOrCreateSpannerStore(cfg: SpannerBackendConfig): Promise<RemoteGraphStore> {
   const store = SpannerStore.open(cfg);
   try {
     await store.getMetadata('schema_version');
@@ -81,7 +81,7 @@ export async function openOrCreateSpannerStore(cfg: SpannerBackendConfig): Promi
   } catch (err) {
     // The store wraps client failures in SpannerBackendError (grpcCode);
     // accept the raw client shape too for robustness.
-    if (grpcCode(err) !== 5) throw err; // not NOT_FOUND — auth/network/etc., surface it
+    if (!isNotFound(err)) throw err; // not NOT_FOUND — auth/network/etc., surface it
     await store.close().catch(() => undefined);
   }
   // Right after `drop-repo` of the same name (the rebuild ritual), the
@@ -94,7 +94,7 @@ export async function openOrCreateSpannerStore(cfg: SpannerBackendConfig): Promi
     try {
       created = await SpannerStore.create(cfg);
     } catch (err) {
-      if (grpcCode(err) !== 6) throw err; // 6 = ALREADY_EXISTS: an earlier create half-landed
+      if (!isAlreadyExists(err)) throw err; // ALREADY_EXISTS: an earlier create half-landed
       created = SpannerStore.open(cfg);
     }
     try {
@@ -102,7 +102,7 @@ export async function openOrCreateSpannerStore(cfg: SpannerBackendConfig): Promi
       return created;
     } catch (err) {
       await created.close().catch(() => undefined);
-      if (grpcCode(err) !== 5 || attempt >= 2) throw err;
+      if (!isNotFound(err) || attempt >= 2) throw err;
       await new Promise((r) => setTimeout(r, 750 * (attempt + 1)));
     }
   }
@@ -221,7 +221,7 @@ export function shardOfPath(path: string, count: number): number {
 export async function pushGraphToSpanner(opts: {
   raw: RawSqlite;
   queries: QueryBuilder;
-  store: SpannerStore;
+  store: WriteSink;
   projectRoot: string;
   /** Run as one worker of a multi-process push: only files with
    *  shardOfPath(path, count) === index are pushed/deleted by this process.
@@ -334,7 +334,7 @@ export async function pushGraphToSpanner(opts: {
           'SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn, COUNT(*) OVER () AS total FROM nodes) WHERE rn % ? = 0 AND rn < total'
         )
         .all(splitEvery) as Array<{ id: string }>;
-      splitPointsAdded = await store.addSplitPoints('nodes', sampled.map((r) => [r.id]));
+      splitPointsAdded = (await store.addSplitPoints?.('nodes', sampled.map((r) => [r.id]))) ?? 0;
     } catch {
       // Advisory: proceed unsplit rather than fail the push.
     }
@@ -444,7 +444,7 @@ export function localSlabContext(
 export async function computePushDiff(
   raw: RawSqlite,
   queries: QueryBuilder,
-  store: SpannerStore
+  store: WriteSink
 ): Promise<PushDiff> {
   const { localFiles, localByPath, scipHashByPath, version } = localSlabContext(raw, queries);
   const localFingerprint = (f: FileRecord): string =>
@@ -492,7 +492,7 @@ export async function computePushDiff(
  */
 export async function pushFileSlabs(
   raw: RawSqlite,
-  store: SpannerStore,
+  store: WriteSink,
   paths: string[],
   ctx: Pick<PushDiff, 'localByPath' | 'scipHashByPath' | 'version'>,
   collectNodeIds?: Set<string>,
@@ -551,7 +551,7 @@ const MAX_STORED_CONTENT_BYTES = Math.max(
  * `--store-source`, or `SPANNERCG_STORE_SOURCE=1`).
  */
 export async function pushFileContents(
-  store: SpannerStore,
+  store: WriteSink,
   projectRoot: string,
   paths: string[],
   localByPath: Map<string, FileRecord>,
@@ -590,7 +590,7 @@ export async function pushFileContents(
  *  concurrently re-pushed file is never an "unchanged" edge owner. */
 export async function restoreIncomingEdges(
   raw: RawSqlite,
-  store: SpannerStore,
+  store: WriteSink,
   changedNodeIds: Set<string>,
   changedSet: Set<string>
 ): Promise<number> {
@@ -642,7 +642,7 @@ export async function restoreIncomingEdges(
 }
 
 export async function stampMetadata(
-  store: SpannerStore,
+  store: WriteSink,
   queries: QueryBuilder,
   projectRoot: string,
   changedFiles?: string[],

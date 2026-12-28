@@ -26,7 +26,25 @@ import * as path from 'path';
 import * as os from 'os';
 import type { SpannerBackendKind, SpannerConnectionProfile } from '../db/connection-profile';
 
+/** PostgreSQL coordinates saved on this machine. COORDINATES ONLY: there is deliberately no
+ *  password field (it comes from SPANNERCG_PG_PASSWORD / PGPASSWORD at connection time). */
+export interface GlobalPostgresConfig {
+  host: string;
+  port?: number;
+  database: string;
+  user?: string;
+  sslmode?: 'disable' | 'require' | 'verify-full';
+  sslRootCert?: string;
+  registrySchema?: string;
+  /** `iam` = RDS/Aurora IAM database authentication (no password at all). */
+  auth?: 'password' | 'iam';
+  awsRegion?: string;
+}
+
 export interface GlobalSpannerConfig {
+  /** `postgres` selects the native PostgreSQL engine; absent means the Spanner family. */
+  engine?: 'postgres';
+  postgres?: GlobalPostgresConfig;
   backend?: SpannerBackendKind;
   project?: string;
   instance?: string;
@@ -67,6 +85,7 @@ export function readGlobalConfig(env: NodeJS.ProcessEnv = process.env): GlobalSp
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const c = parsed as Record<string, unknown>;
       return {
+        ...parsePostgresFields(c),
         backend: c.backend === 'cloud' || c.backend === 'omni' ? c.backend : undefined,
         project: typeof c.project === 'string' ? c.project : undefined,
         instance: typeof c.instance === 'string' ? c.instance : undefined,
@@ -79,6 +98,32 @@ export function readGlobalConfig(env: NodeJS.ProcessEnv = process.env): GlobalSp
     process.stderr.write(`[spannercg] Warning: ignoring corrupt JSON in ${cfgPath}.\n`);
   }
   return {};
+}
+
+/** `engine: "postgres"` plus a validated `postgres` block; anything else (including a stray
+ *  `password` key someone typed into the file) is ignored, never used and never echoed. */
+function parsePostgresFields(c: Record<string, unknown>): Pick<GlobalSpannerConfig, 'engine' | 'postgres'> {
+  if (c.engine !== 'postgres') return {};
+  const p = c.postgres;
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return { engine: 'postgres' };
+  const o = p as Record<string, unknown>;
+  const str = (k: string): string | undefined => (typeof o[k] === 'string' && (o[k] as string).trim() ? (o[k] as string).trim() : undefined);
+  const host = str('host');
+  const database = str('database');
+  if (!host || !database) return { engine: 'postgres' };
+  const port = typeof o.port === 'number' && Number.isInteger(o.port) ? o.port : undefined;
+  const ssl = str('sslmode');
+  return {
+    engine: 'postgres',
+    postgres: {
+      host, database, ...(port !== undefined ? { port } : {}), ...(str('user') ? { user: str('user') } : {}),
+      ...(ssl === 'disable' || ssl === 'require' || ssl === 'verify-full' ? { sslmode: ssl } : {}),
+      ...(str('sslRootCert') ? { sslRootCert: str('sslRootCert') } : {}),
+      ...(str('registrySchema') ? { registrySchema: str('registrySchema') } : {}),
+      ...(str('auth') === 'iam' ? { auth: 'iam' as const } : {}),
+      ...(str('awsRegion') ? { awsRegion: str('awsRegion') } : {}),
+    },
+  };
 }
 
 /** Persist the default, creating the config dir. Merges over any existing
@@ -94,6 +139,15 @@ export function writeGlobalConfig(next: GlobalSpannerConfig, env: NodeJS.Process
     const parsed = JSON.parse(fs.readFileSync(globalConfigPath(env), 'utf8')) as unknown;
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) rawExisting = parsed as Record<string, unknown>;
   } catch { /* absent or corrupt — start fresh */ }
+
+  // Engine switch: PostgreSQL coordinates and Spanner coordinates never coexist, so a machine
+  // cannot half-resolve to one engine and half to the other.
+  if (next.engine === 'postgres') {
+    for (const k of ['backend', 'project', 'instance', 'endpoint', 'registryDatabase']) delete rawExisting[k];
+  } else if (next.backend !== undefined || next.instance !== undefined || next.endpoint !== undefined) {
+    delete rawExisting.engine;
+    delete rawExisting.postgres;
+  }
 
   // Switch-safe cleanup: switching to omni drops cloud project/instance;
   // switching to cloud (or writing a cloud instance without endpoint) drops
@@ -152,6 +206,21 @@ export function writeConnectionProfile(
     },
     env
   );
+}
+
+/** Persist PostgreSQL coordinates (never a password) and switch this machine to the PostgreSQL engine. */
+export function writePostgresProfile(pg: GlobalPostgresConfig, env: NodeJS.ProcessEnv = process.env): string {
+  const clean: GlobalPostgresConfig = {
+    host: pg.host, database: pg.database,
+    ...(pg.port !== undefined ? { port: pg.port } : {}),
+    ...(pg.user ? { user: pg.user } : {}),
+    ...(pg.sslmode ? { sslmode: pg.sslmode } : {}),
+    ...(pg.sslRootCert ? { sslRootCert: pg.sslRootCert } : {}),
+    ...(pg.registrySchema ? { registrySchema: pg.registrySchema } : {}),
+    ...(pg.auth === 'iam' ? { auth: 'iam' as const } : {}),
+    ...(pg.auth === 'iam' && pg.awsRegion ? { awsRegion: pg.awsRegion } : {}),
+  };
+  return writeGlobalConfig({ engine: 'postgres', postgres: clean }, env);
 }
 
 /** The effective default the wizard pre-fills from: env overrides the file,

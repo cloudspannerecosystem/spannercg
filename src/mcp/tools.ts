@@ -12,6 +12,7 @@
  * Defines the tools exposed by the SpannerCG MCP server.
  */
 
+import { isPgBackendError, isPgOutage } from '../storage/errors';
 import type CodeGraph from '../index';
 import { SpannerBackendError } from '../errors';
 import type { QueryPool } from './query-pool';
@@ -893,6 +894,17 @@ const DEFAULT_MCP_TOOLS = new Set(['explore']);
  * abandonment of the whole toolset (the same doctrine as NotIndexedError).
  */
 function spannerOutageGuidance(err: { message: string; grpcCode?: number }): string {
+  if (isPgBackendError(err)) {
+    // PostgreSQL wording (the Spanner text below stays byte-identical).
+    return err.grpcCode === 5
+      ? `The remote codebase knowledge (PostgreSQL) for this project is not available: its graph schema or table no longer exists ` +
+        `(${err.message}). The repository may have been dropped or is being rebuilt. Retry shortly, or use your built-in tools ` +
+        '(Read/Grep/Glob) for this task; spannercg_list_repos shows what is ready.'
+      : `The remote codebase knowledge (PostgreSQL) for this project is unreachable right now: ${err.message}\n` +
+        'This is a network/backend condition, not a problem with your query. Retry this call once; ' +
+        'if it still fails, use your built-in tools (Read/Grep/Glob) for this task and try spannercg ' +
+        'again later in the session.';
+  }
   return (
     `The remote codebase knowledge (Spanner) for this project is unreachable right now` +
     `${err.grpcCode !== undefined ? ` (gRPC ${err.grpcCode})` : ''}: ${err.message}\n` +
@@ -1717,7 +1729,7 @@ export class ToolHandler {
       // Shared-backend outage (attach mode): an environmental condition, not
       // a malfunction — success-shaped so the agent retries later instead of
       // abandoning the toolset.
-      if (err instanceof SpannerBackendError) {
+      if (err instanceof SpannerBackendError || isPgOutage(err)) {
         return this.textResult(spannerOutageGuidance(err));
       }
       // Security refusal: a clean error, no retry encouragement.
@@ -1761,7 +1773,7 @@ export class ToolHandler {
           `The local project still works; retry the cross-repo query shortly.`
         );
       }
-      if (err instanceof SpannerBackendError) {
+      if (err instanceof SpannerBackendError || isPgOutage(err)) {
         return this.textResult(spannerOutageGuidance(err));
       }
       if (err instanceof PathRefusalError) {
@@ -3790,7 +3802,7 @@ export class ToolHandler {
     // read entirely from the request memo. Their logic is untouched; only the
     // edges' arrival time changes. Skipped on local, where per-node reads are
     // prepared statements and the wide IN-lists would cost more than they save.
-    if (cg.getRemoteGraphOps?.()) {
+    if (cg.isRemoteServing?.()) {
       // Same shape for the per-file drift check: one query for every candidate
       // file record instead of one per rendered file.
       await cg.prefetchFiles(sortedFiles.map(([p]) => p));

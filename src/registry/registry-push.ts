@@ -17,7 +17,8 @@
 import type { QueryBuilder } from '../db/queries';
 import { computeFingerprint, localSlabContext } from '../db/spanner-push';
 import { parseScipSymbol, symbolHash } from './symbol-parser';
-import { RegistryStore, RegistryFileBundle } from './registry-store';
+import type { RegistryFileBundle } from './registry-store';
+import type { IRegistryStore } from '../storage/registry';
 
 /** Rows the push reads straight off the local SQLite handle. */
 interface RawSqlite {
@@ -37,7 +38,7 @@ export interface RegistryPushResult {
 export async function pushRegistry(opts: {
   raw: RawSqlite;
   queries: QueryBuilder;
-  store: RegistryStore;
+  store: IRegistryStore;
   repoId: string;
   graphDatabase: string;
   /** Fence/liveness hook, called before each BatchWrite request (§4.3). */

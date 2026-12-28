@@ -17,7 +17,8 @@
  */
 import { createDatabase } from './sqlite-adapter';
 import { QueryBuilder } from './queries';
-import { SpannerStore } from './spanner-store';
+import { openGraphStore } from '../storage/factory';
+import { parsePgWorkerProfile } from './pg-config';
 import { localSlabContext, pushFileSlabs } from './spanner-push';
 import { fromConnectionProfile, parsePushWorkerProfile } from './connection-profile';
 
@@ -33,9 +34,15 @@ function main(): void {
     console.error('spanner-push-worker: missing SPANNERCG_PUSHW_* env');
     process.exit(2);
   }
-  let profile;
+  // PostgreSQL workers say so explicitly; the default (unset) is the Spanner protocol, unchanged.
+  const engine = process.env.SPANNERCG_PUSHW_ENGINE;
+  let target: Parameters<typeof openGraphStore>[0];
   try {
-    profile = parsePushWorkerProfile(rawProfile);
+    if (engine === 'postgres') {
+      target = { engine: 'postgres', conn: parsePgWorkerProfile(rawProfile), schema: database };
+    } else {
+      target = { ...fromConnectionProfile(parsePushWorkerProfile(rawProfile)), database };
+    }
   } catch (err) {
     console.error(`spanner-push-worker: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(2);
@@ -45,10 +52,7 @@ function main(): void {
   const queries = new QueryBuilder(db);
   const raw = db as unknown as Parameters<typeof pushFileSlabs>[0];
   const ctx = localSlabContext(raw, queries);
-  const store = SpannerStore.open({
-    ...fromConnectionProfile(profile),
-    database,
-  });
+  const store = openGraphStore(target);
 
   let busy = Promise.resolve();
   process.on('message', (m: { t: string; paths?: string[] }) => {

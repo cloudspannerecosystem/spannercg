@@ -26,7 +26,7 @@ import { watchDisabledReason } from '../sync';
 import { ToolHandler } from './tools';
 import { QueryPool, resolvePoolSize } from './query-pool';
 import { RepoRouter } from './repo-router';
-import { clearAttachCaches, resolveRegistryCoords } from '../db/attach-resolver';
+import { clearAttachCaches, resolveRouterRegistry } from '../db/attach-resolver';
 import { globalConfigPath } from '../setup/global-config';
 
 // Lazy-load the heavy SpannerCG chain (sqlite + query/graph/context layers) OFF
@@ -243,7 +243,7 @@ export class MCPEngine {
     this.configChecked = true;
     this.configMtimeMs = this.readConfigMtimeMs();
     try {
-      const coords = resolveRegistryCoords();
+      const coords = resolveRouterRegistry();
       const router = coords ? new RepoRouter(coords) : null;
       this.toolHandler.setRepoRouter(router);
       router?.warm(); // background list fetch so initialize's note is warm

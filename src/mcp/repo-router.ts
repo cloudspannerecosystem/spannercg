@@ -26,8 +26,10 @@
 import * as os from 'os';
 import * as path from 'path';
 import type { CodeGraph } from '../index';
-import type { RegistryBackendConfig, SpannerBackendConfig } from '../db/spanner-config';
+import type { RegistryBackendConfig } from '../db/spanner-config';
+import type { RemoteBackendConfig } from '../storage/remote-graph';
 import type { RegistryRepoRow } from '../registry/registry-store';
+import { formatPgLabel, type PgConnectionProfile } from '../db/pg-config';
 import {
   formatSpannerBackendLabel,
   fromConnectionProfile,
@@ -35,9 +37,29 @@ import {
   toConnectionProfile,
 } from '../db/connection-profile';
 
+/** A PostgreSQL registry to route over (the PostgreSQL engine's analogue of the Spanner coordinates). */
+export interface PgRouterTarget {
+  engine: 'postgres';
+  conn: PgConnectionProfile;
+  password?: string;
+}
+
+function isPgRouterTarget(t: unknown): t is PgRouterTarget {
+  return typeof t === 'object' && t !== null && (t as { engine?: unknown }).engine === 'postgres';
+}
+
+function isLoopbackHost(h: string): boolean {
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+}
+
+async function openPgRegistryReader(t: PgRouterTarget): Promise<{ listRepos(): Promise<RegistryRepoRow[]>; close(): Promise<void> }> {
+  const { PostgresRegistryStore } = await import('../registry/postgres-registry-store');
+  return PostgresRegistryStore.open(t.conn, t.password === undefined ? {} : { password: t.password });
+}
+
 export interface RepoRouterDeps {
   listRepos?: () => Promise<RegistryRepoRow[]>;
-  openGraph?: (cfg: SpannerBackendConfig, displayRoot: string) => Promise<CodeGraph>;
+  openGraph?: (cfg: RemoteBackendConfig, displayRoot: string) => Promise<CodeGraph>;
   /** Override the freshness TTL (ms) before `resolve()` re-queries the catalog
    *  for an already-open repo handle. Defaults to `SPANNERCG_REPO_RESOLVE_TTL_MS` (5,000ms). */
   resolveFreshnessTtlMs?: number;
@@ -130,13 +152,28 @@ export class RepoRouter {
    *  harmlessly, and the machine-config path (engineer-attach, CUJ J3) has no
    *  repoId at all: the router serves the whole instance, not one repo. */
   constructor(
-    private readonly reg: Omit<RegistryBackendConfig, 'repoId'> & { repoId?: string },
+    regTarget: (Omit<RegistryBackendConfig, 'repoId'> & { repoId?: string }) | PgRouterTarget,
     private readonly deps?: RepoRouterDeps
-  ) {}
+  ) {
+    this.pg = isPgRouterTarget(regTarget) ? regTarget : null;
+    // Spanner-only code below reads `reg`; for PostgreSQL it is never touched.
+    this.reg = (this.pg ? {} : regTarget) as Omit<RegistryBackendConfig, 'repoId'> & { repoId?: string };
+  }
+
+  private readonly pg: PgRouterTarget | null;
+  private readonly reg: Omit<RegistryBackendConfig, 'repoId'> & { repoId?: string };
 
   /** The instance the router serves, for display (`omni @ <endpoint>` on Omni). */
   get instanceLabel(): string {
+    if (this.pg) return `postgres @ ${formatPgLabel(this.pg.conn)}`;
     return isOmniConfig(this.reg) ? formatSpannerBackendLabel(this.reg) : this.reg.instance;
+  }
+
+  /** A stale list is served through a transient blip on a cloud-hosted registry; a
+   *  local Omni container or a loopback PostgreSQL that stopped must surface at once. */
+  private get staleListOk(): boolean {
+    if (this.pg) return !isLoopbackHost(this.pg.conn.host);
+    return !isOmniConfig(this.reg);
   }
 
   /** Kick off a background list fetch so the served-repo list is warm by the
@@ -184,18 +221,22 @@ export class RepoRouter {
         this.listCache = { at: nowMs(), repos };
         return repos;
       } catch (err) {
-        if (this.listCache && !isOmniConfig(this.reg)) return this.listCache.repos;
+        if (this.listCache && this.staleListOk) return this.listCache.repos;
         throw new RegistryUnavailableError(
           `The shared instance's registry (${this.instanceLabel}) is unreachable right now: ${err instanceof Error ? err.message : String(err)}`
         );
       }
     }
 
-    const { RegistryStore } = await import('../registry/registry-store');
-    const store = RegistryStore.open({
-      ...fromConnectionProfile(toConnectionProfile(this.reg)),
-      database: this.reg.database,
-    });
+    const store = this.pg
+      ? await openPgRegistryReader(this.pg)
+      : await (async () => {
+          const { RegistryStore } = await import('../registry/registry-store');
+          return RegistryStore.open({
+            ...fromConnectionProfile(toConnectionProfile(this.reg)),
+            database: this.reg.database,
+          });
+        })();
     try {
       // Bound the read so an unreachable registry fails fast instead of hanging
       // the whole tool call for the Spanner RPC deadline.
@@ -213,7 +254,7 @@ export class RepoRouter {
       // Serve a stale cache if we have one on Cloud (a transient blip shouldn't
       // drop cross-repo); on local Spanner Omni, a stopped local container must
       // surface immediately rather than masking the outage behind a stale cache.
-      if (this.listCache && !isOmniConfig(this.reg)) return this.listCache.repos;
+      if (this.listCache && this.staleListOk) return this.listCache.repos;
       throw new RegistryUnavailableError(
         `The shared instance's registry (${this.instanceLabel}) is unreachable right now: ${err instanceof Error ? err.message : String(err)}`
       );
@@ -257,10 +298,12 @@ export class RepoRouter {
     if (inFlight) return inFlight;
 
     this.evictIdle();
-    const cfg: SpannerBackendConfig = {
-      ...fromConnectionProfile(toConnectionProfile(this.reg)),
-      database: repo.graphDatabase,
-    };
+    const cfg: RemoteBackendConfig = this.pg
+      ? { engine: 'postgres', conn: this.pg.conn, schema: repo.graphDatabase }
+      : {
+          ...fromConnectionProfile(toConnectionProfile(this.reg)),
+          database: repo.graphDatabase,
+        };
     const displayRoot = path.join(
       os.tmpdir(),
       'spannercg-remote',

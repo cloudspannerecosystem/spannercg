@@ -24,7 +24,7 @@
 import type { SpannerBackendKind } from '../db/connection-profile';
 
 export interface InstanceSummary {
-  backend: SpannerBackendKind;
+  backend: SpannerBackendKind | 'postgres';
   endpoint?: string | null;
   project: string | null;
   instance: string;

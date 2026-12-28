@@ -22,9 +22,26 @@
  * in depth, not just prompt-layer politeness.
  */
 
-import { RegistryStore } from './registry-store';
+import type { IRegistryStore } from '../storage/registry';
+import { isNotFound, isAlreadyExists } from '../storage/errors';
 import { SpannerStore } from '../db/spanner-store';
-import type { SpannerBackendConfig } from '../db/spanner-config';
+import { isPostgresBackendConfig } from '../db/pg-config';
+import { openGraphStore, createGraphStore } from '../storage/factory';
+import type { RemoteBackendConfig } from '../storage/remote-graph';
+
+/** What the drop path needs from a graph store: either engine's drop (`dropDatabase` on
+ *  Spanner, `dropGraph` on both) plus close. Kept structural so test fakes stay valid. */
+export interface DropGraphHandle {
+  close(): Promise<void>;
+  dropDatabase?(): Promise<void>;
+  dropGraph?(): Promise<void>;
+}
+
+function dropGraphOf(store: DropGraphHandle): Promise<void> {
+  if (typeof store.dropDatabase === 'function') return store.dropDatabase();
+  if (typeof store.dropGraph === 'function') return store.dropGraph();
+  return Promise.reject(new Error('graph store has no drop operation'));
+}
 import { removeConfigKeys } from '../project-config';
 
 /** A live job's heartbeat older than this is a dead writer (matches the
@@ -48,7 +65,7 @@ export interface DropPlan {
 }
 
 export async function planDropRepo(
-  reg: RegistryStore,
+  reg: IRegistryStore,
   repoId: string,
   opts?: { localGraphDatabase?: string | null; nowMs?: number }
 ): Promise<DropPlan> {
@@ -81,13 +98,13 @@ export interface DropResult {
 }
 
 export async function executeDropRepo(deps: {
-  reg: RegistryStore;
+  reg: IRegistryStore;
   /** Opens the graph store for the plan's database; injected so tests fake it. */
-  openGraph: (database: string) => Promise<SpannerStore>;
+  openGraph: (database: string) => Promise<DropGraphHandle>;
   /** CREATES the graph database — used only to verify the drop actually
    *  stuck (see the zombie-burn loop below). Optional: without it the
    *  verification is skipped, which is fine against real Cloud Spanner. */
-  createGraph?: (database: string) => Promise<SpannerStore>;
+  createGraph?: (database: string) => Promise<DropGraphHandle>;
   plan: DropPlan;
   /** Repo root whose spannercg.json binding should be removed; null skips. */
   unbindRoot: string | null;
@@ -127,12 +144,11 @@ export async function executeDropRepo(deps: {
   if (plan.graphDatabase) {
     const store = await deps.openGraph(plan.graphDatabase);
     try {
-      await store.dropDatabase();
+      await dropGraphOf(store);
       graphDatabase = 'dropped';
       onProgress?.('graph', `database ${plan.graphDatabase} dropped`);
     } catch (err) {
-      const code = (err as { grpcCode?: number; code?: number }).grpcCode ?? (err as { code?: number }).code;
-      if (code === 5) {
+      if (isNotFound(err)) {
         graphDatabase = 'not-found';
         onProgress?.('graph', `database ${plan.graphDatabase} already gone`);
       } else {
@@ -161,9 +177,7 @@ export async function executeDropRepo(deps: {
     //      swallowing its CreateDatabase). Leaving the verified-empty shell
     //      guarantees zero pending lazy teardown and converges immediately.
     if (graphDatabase === 'dropped') {
-      const grpcCode = (err: unknown): number | undefined =>
-        (err as { grpcCode?: number; code?: number }).grpcCode ?? (err as { code?: number }).code;
-      const meta = (s: SpannerStore) => s as unknown as { getMetadata(k: string): Promise<string | null> };
+      const meta = (s: DropGraphHandle) => s as unknown as { getMetadata(k: string): Promise<string | null> };
       const waitNameGone = async (): Promise<void> => {
         for (let i = 0; i < 20; i++) {
           const probe = await deps.openGraph(plan.graphDatabase!);
@@ -171,7 +185,7 @@ export async function executeDropRepo(deps: {
             await meta(probe).getMetadata('schema_version');
           } catch (err) {
             await probe.close().catch(() => undefined);
-            if (grpcCode(err) === 5) return; // gone
+            if (isNotFound(err)) return; // gone
             throw err;
           }
           await probe.close().catch(() => undefined);
@@ -182,11 +196,11 @@ export async function executeDropRepo(deps: {
       if (deps.createGraph) {
         const fenceKey = `writer_epoch:${plan.repoId}`;
         for (let cycle = 0; cycle < 5; cycle++) {
-          let probe: SpannerStore;
+          let probe: DropGraphHandle;
           try {
             probe = await deps.createGraph(plan.graphDatabase);
           } catch (err) {
-            if (grpcCode(err) === 6) { probe = await deps.openGraph(plan.graphDatabase); }
+            if (isAlreadyExists(err)) { probe = await deps.openGraph(plan.graphDatabase); }
             else { await new Promise((r) => setTimeout(r, 750)); continue; } // swallowed create — retry
           }
           let residue: string | null;
@@ -200,7 +214,7 @@ export async function executeDropRepo(deps: {
             }
           } catch (err) {
             await probe.close().catch(() => undefined);
-            if (grpcCode(err) === 5) { await new Promise((r) => setTimeout(r, 750)); continue; } // create swallowed by the teardown
+            if (isNotFound(err)) { await new Promise((r) => setTimeout(r, 750)); continue; } // create swallowed by the teardown
             throw err;
           }
           if (residue === null) {
@@ -216,7 +230,7 @@ export async function executeDropRepo(deps: {
             return { registry, graphDatabase, unboundKeys: finishUnbind() };
           }
           onProgress?.('graph', `database ${plan.graphDatabase} resurrected by the backend (${residue}) — dropping again`);
-          await probe.dropDatabase();
+          await dropGraphOf(probe);
           await probe.close().catch(() => undefined);
           await waitNameGone();
         }
@@ -233,12 +247,14 @@ export async function executeDropRepo(deps: {
 
 /** Convenience for the CLI: SpannerStore.open bound to a backend config with
  *  the database swapped per plan. */
-export function graphOpener(cfg: SpannerBackendConfig): (database: string) => Promise<SpannerStore> {
+export function graphOpener(cfg: RemoteBackendConfig): (database: string) => Promise<DropGraphHandle> {
+  if (isPostgresBackendConfig(cfg)) return async (database: string) => openGraphStore({ ...cfg, schema: database });
   return async (database: string) => SpannerStore.open({ ...cfg, database });
 }
 
 /** The create-side sibling of graphOpener — feeds the drop-verification
  *  (zombie-burn) loop in executeDropRepo. */
-export function graphCreator(cfg: SpannerBackendConfig): (database: string) => Promise<SpannerStore> {
+export function graphCreator(cfg: RemoteBackendConfig): (database: string) => Promise<DropGraphHandle> {
+  if (isPostgresBackendConfig(cfg)) return async (database: string) => createGraphStore({ ...cfg, schema: database });
   return async (database: string) => SpannerStore.create({ ...cfg, database });
 }

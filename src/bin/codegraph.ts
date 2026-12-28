@@ -656,6 +656,9 @@ async function shouldDefaultNoLocalState(projectPath: string): Promise<boolean> 
   try {
     if (isInitialized(projectPath)) return false;
     const { envSpannerBackendConfig } = await import('../db/spanner-config');
+    const { isPgSelected, resolvePgProfile } = await import('../db/pg-config');
+    // PostgreSQL pin: a selected engine with coordinates and an explicit graph schema.
+    if (isPgSelected() && process.env.SPANNERCG_PG_SCHEMA?.trim() && resolvePgProfile() !== null) return true;
     return envSpannerBackendConfig() !== null;
   } catch {
     return false;
@@ -716,14 +719,28 @@ async function pushToSpannerIfConfigured(
     // (wedged backend) likewise deserves the plain-language story.
     const { authErrorHint } = await import('../db/spanner-preflight');
     const authHint = authErrorHint(err);
+    const { isPostgresBackendConfig } = await import('../db/pg-config');
+    let pgHint: string | null = null;
+    if (!authHint && opts?.projectPath) {
+      try {
+        const { resolveWriterTargetSync } = await import('../db/attach-resolver');
+        const t = resolveWriterTargetSync(opts.projectPath);
+        if (t && isPostgresBackendConfig(t.cfg)) {
+          const { pgConnectionHint } = await import('../db/pg-preflight');
+          pgHint = pgConnectionHint(err, t.cfg.conn);
+        }
+      } catch { /* fall back to the raw message */ }
+    }
     if (authHint) {
       msg = authHint;
+    } else if (pgHint) {
+      msg = pgHint;
     } else if (code === 4 && opts?.projectPath) {
       try {
         const { classifySpannerError } = await import('../db/spanner-preflight');
         const { resolveWriterTargetSync } = await import('../db/attach-resolver');
         const target = resolveWriterTargetSync(opts.projectPath);
-        if (target) msg = classifySpannerError(err, target.cfg);
+        if (target && !isPostgresBackendConfig(target.cfg)) msg = classifySpannerError(err, target.cfg);
       } catch { /* fall back to the raw message */ }
     }
     const { isScipGuardError } = await import('../db/scip-guard');
@@ -758,6 +775,58 @@ async function pushToSpannerIfConfigured(
 // =============================================================================
 // Commands
 // =============================================================================
+
+/** Shared PostgreSQL flags for `setup` and `connect`. */
+interface PgCliOptions {
+  backend?: string; pgUrl?: string; pgHost?: string; pgPort?: string; pgDatabase?: string; pgUser?: string;
+  pgSslmode?: string; pgSslCa?: string; pgAuth?: string; pgAwsRegion?: string; registrySchema?: string; createRoles?: boolean;
+  reconfigure?: boolean; endpoint?: string; project?: string; instance?: string; registryDb?: string; provision?: boolean;
+}
+
+function addPgOptions(cmd: Command): Command {
+  return cmd
+    .option('--pg-url <url>', 'PostgreSQL URL (postgres://user@host:5432/db?sslmode=require); a password in it is used once, never saved')
+    .option('--pg-host <host>', 'PostgreSQL host')
+    .option('--pg-port <port>', 'PostgreSQL port (default 5432)')
+    .option('--pg-database <name>', 'PostgreSQL database')
+    .option('--pg-user <name>', 'PostgreSQL user (default postgres)')
+    .option('--pg-sslmode <mode>', 'disable, require (default) or verify-full')
+    .option('--pg-ssl-ca <path>', 'CA bundle (PEM) for verify-full')
+    .option('--pg-auth <mode>', 'password (default) or iam (RDS/Aurora IAM database authentication; needs @aws-sdk/rds-signer)')
+    .option('--pg-aws-region <region>', 'AWS region for IAM tokens (default: AWS_REGION, or parsed from an RDS host name)')
+    .option('--registry-schema <name>', 'Schema that holds the registry (default codegraph_registry)');
+}
+
+/** The PostgreSQL branch of `setup` / `connect`. Returns false when the flags are not about PostgreSQL. */
+async function runPgSetupFlow(mode: 'setup' | 'connect', opts: PgCliOptions, interactiveMode?: boolean): Promise<boolean> {
+  const { validatePgSetupFlags, runPostgresSetup, PG_SETUP_CANCEL } = await import('../setup/postgres');
+  const v = validatePgSetupFlags(opts);
+  if (!v.ok) { error(v.error); process.exitCode = 1; return true; }
+  if (!v.engaged && !interactiveMode) return false;
+  const clack = await importESM('@clack/prompts');
+  const { readGlobalConfig, writePostgresProfile } = await import('../setup/global-config');
+  const nonInteractive = Boolean(opts.pgUrl || opts.pgHost || !process.stdin.isTTY);
+  const result = await runPostgresSetup({
+    mode,
+    flags: opts,
+    prompt: {
+      intro: (m: string) => clack.intro(m),
+      outro: (m: string) => clack.outro(m),
+      info: (m: string) => clack.log.info(m),
+      error: (m: string) => clack.log.error(m),
+      text: async (o): Promise<string | symbol> => { const r = await clack.text(o); return clack.isCancel(r) ? PG_SETUP_CANCEL : (r as string); },
+      confirm: async (o): Promise<boolean | symbol> => { const r = await clack.confirm(o); return clack.isCancel(r) ? PG_SETUP_CANCEL : (r as boolean); },
+      task: async (start, work) => { const sp = clack.spinner(); sp.start(start); try { return await work(); } finally { sp.stop(); } },
+    },
+    readConfig: () => readGlobalConfig(),
+    writePostgres: (pg) => writePostgresProfile(pg),
+    installAgents: async () => { const { runInstaller } = await import('../installer'); await runInstaller(); },
+    reconfigure: opts.reconfigure,
+    nonInteractive,
+  });
+  if (result.status !== 'complete' && result.status !== 'cancelled') process.exitCode = 1;
+  return true;
+}
 
 /**
  * The engineer connect flow (CUJ J3): point THIS machine at an existing shared
@@ -820,14 +889,16 @@ async function runConnectFlow(opts: {
  * verify read access, and install into agents. The platform-side `setup`
  * wizard still offers the same flow behind its "Connect" mode.
  */
-program
+addPgOptions(program
   .command('connect')
-  .description('Connect this machine to your team’s shared instance (read-only) and wire up your agents')
+  .description('Connect this machine to your team’s shared instance (read-only) and wire up your agents'))
   .option('--reconfigure', 'Re-ask for the connection settings even when this machine is already configured')
   .option('--project <id>', 'Google Cloud project id')
   .option('--instance <id>', 'Google Cloud Spanner instance id')
   .option('--registry-db <name>', 'Catalog database name (default: codegraph-registry)')
-  .action(async (opts: { reconfigure?: boolean; project?: string; instance?: string; registryDb?: string }) => {
+  .option('--backend <backend>', 'Use "postgres" to connect to a PostgreSQL-hosted instance (see the --pg-* options)')
+  .action(async (opts: { reconfigure?: boolean; project?: string; instance?: string; registryDb?: string } & PgCliOptions) => {
+    if (await runPgSetupFlow('connect', opts)) return;
     await runConnectFlow({
       reconfigure: opts.reconfigure,
       project: opts.project,
@@ -842,11 +913,12 @@ program
  * Spanner instance → cached coordinates) or local Spanner Omni setup.
  * Creates no repo and indexes nothing.
  */
-program
+addPgOptions(program
   .command('setup')
-  .description('Guided setup of the codebase-knowledge backend (Google Cloud Spanner or local Spanner Omni)')
+  .description('Guided setup of the codebase-knowledge backend (Google Cloud Spanner, local Spanner Omni, or PostgreSQL)'))
+  .option('--create-roles', 'PostgreSQL: create the cg_reader / cg_writer roles and grant them on the registry and graphs')
   .option('--reconfigure', 'Re-ask for the connection settings even when this machine is already configured')
-  .option('--backend <backend>', 'Backend kind: "cloud" or "omni"')
+  .option('--backend <backend>', 'Backend kind: "cloud", "omni" or "postgres"')
   .option('--endpoint <host:port>', 'Local Spanner Omni loopback endpoint (e.g. localhost:15000)')
   .option('--project <id>', 'Google Cloud project id (for --backend cloud)')
   .option('--instance <id>', 'Google Cloud Spanner instance id (for --backend cloud)')
@@ -860,7 +932,8 @@ program
     instance?: string;
     registryDb?: string;
     provision?: boolean;
-  }) => {
+  } & PgCliOptions) => {
+    if (await runPgSetupFlow('setup', opts)) return;
     const { validateSetupFlags, runOmniSetup } = await import('../setup/omni');
     const validated = validateSetupFlags(opts);
     if (!validated.ok) {
@@ -913,9 +986,22 @@ program
           { value: 'connect', label: 'Connect this machine to my team’s shared instance', hint: 'engineer — read the shared graphs, no provisioning' },
           { value: 'provision', label: 'Provision or manage the shared instance', hint: 'platform team — create/verify the Spanner instance' },
           { value: 'omni', label: 'Use local Spanner Omni (Docker on this machine)', hint: 'single-machine local Spanner — no GCP project or ADC needed' },
+          { value: 'postgres', label: 'Use PostgreSQL (self-hosted, RDS, Aurora, Cloud SQL)', hint: 'host outside GCP — native PostgreSQL 15+' },
         ],
       });
       if (clack.isCancel(picked)) return;
+      if (picked === 'postgres') {
+        const role = await clack.select({
+          message: 'PostgreSQL: what do you want to do?',
+          options: [
+            { value: 'setup', label: 'Set up the shared registry (platform team)', hint: 'creates the registry; optionally the reader/writer roles' },
+            { value: 'connect', label: 'Connect to my team’s PostgreSQL (engineer)', hint: 'read the shared graphs, nothing is created' },
+          ],
+        });
+        if (clack.isCancel(role)) return;
+        await runPgSetupFlow(role as 'setup' | 'connect', { ...opts, backend: 'postgres' }, true);
+        return;
+      }
       mode = picked as 'connect' | 'provision' | 'omni';
     }
 
@@ -1181,6 +1267,7 @@ program
     const { defaultSpannerDatabaseId } = await import('../db/spanner-config');
     const { resolveRegistryCoords } = await import('../db/attach-resolver');
     const { RegistryStore } = await import('../registry/registry-store');
+    const { PostgresRegistryStore } = await import('../registry/postgres-registry-store');
     const { planDropRepo, executeDropRepo, graphOpener, graphCreator } = await import('../registry/drop-repo');
     const { loadExcludePatterns } = await import('../project-config');
 
@@ -1189,24 +1276,29 @@ program
       // Backend resolution: env, else the machine config from `setup` /
       // `connect`. Without either there is nothing to drop from.
       const { fromConnectionProfile, formatSpannerBackendLabel, toConnectionProfile } = await import('../db/connection-profile');
-      const coords = resolveRegistryCoords();
-      if (!coords) {
+      const pgCfg = await import('../db/pg-config');
+      const pgTarget = pgCfg.isPgSelected() ? pgCfg.resolvePgProfile() : null;
+      const coords = pgTarget ? null : resolveRegistryCoords();
+      if (!coords && !pgTarget) {
         clack.log.error('No shared instance is configured on this machine — nothing to drop from. Run `spannercg setup` (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
         process.exitCode = 1;
         clack.outro('');
         return;
       }
-      const profile = toConnectionProfile(coords);
-      clack.log.info(`Backend: ${formatSpannerBackendLabel(profile)}`);
+      // On PostgreSQL there is no Spanner profile; a placeholder (never 'omni') keeps the Omni-only branches off.
+      const profile = coords ? toConnectionProfile(coords) : ({ backend: 'cloud' } as ReturnType<typeof toConnectionProfile>);
+      clack.log.info(`Backend: ${pgTarget ? `postgres @ ${pgCfg.formatPgLabel(pgTarget.profile)}` : formatSpannerBackendLabel(profile)}`);
 
-      const reg = await RegistryStore.openOrCreate({ ...fromConnectionProfile(profile), database: coords.database });
+      const reg: import('../storage/registry').IRegistryStore = pgTarget
+        ? PostgresRegistryStore.open(pgTarget.profile, { password: pgTarget.password, max: 2 })
+        : await RegistryStore.openOrCreate({ ...fromConnectionProfile(profile), database: coords!.database });
       try {
         const s = clack.spinner();
         s.start('Reading what this repo holds…');
         const plan = await planDropRepo(reg, repoId, {
           // Fallback when the registry has no row: the derived default name,
           // so an orphaned graph database can still be dropped.
-          localGraphDatabase: defaultSpannerDatabaseId(repoId),
+          localGraphDatabase: pgTarget ? pgCfg.defaultPgSchemaId(repoId) : defaultSpannerDatabaseId(repoId),
         });
         s.stop('Plan ready');
 
@@ -1251,7 +1343,9 @@ program
 
         const result = await executeDropRepo({
           reg,
-          openGraph: graphOpener({ ...fromConnectionProfile(profile), database: 'placeholder' }),
+          openGraph: pgTarget
+            ? graphOpener({ engine: 'postgres', conn: pgTarget.profile, schema: 'placeholder' })
+            : graphOpener({ ...fromConnectionProfile(profile), database: 'placeholder' }),
           // The drop-verification (zombie-burn) loop compensates for Spanner
           // Omni's lazy DropDatabase, which can resurrect old storage on a
           // same-name create. Real Cloud Spanner drops durably, so the
@@ -1292,25 +1386,32 @@ async function indexPreflight(
   const clack = await importESM('@clack/prompts');
   const { envSpannerBackendConfig, defaultSpannerDatabaseId, writeRepoId, readCommittedStoreSource, writeStoreSource } = await import('../db/spanner-config');
   const { resolveRegistryCoords, resolveRegistryTarget, readCommittedRepoId, gitOriginSlug } = await import('../db/attach-resolver');
-  const { formatSpannerBackendLabel, fromConnectionProfile, toConnectionProfile } = await import('../db/connection-profile');
+  const { formatSpannerBackendLabel } = await import('../db/connection-profile');
   const { loadExcludePatterns } = await import('../project-config');
 
   // ── Bind: coordinates live OFF-repo (env pin, else the machine config from
   // `spannercg setup`); the repo commits ONLY its identity. A repo with no
   // repoId yet gets one here (interactive confirm) — the sole thing the bind
   // step ever writes to spannercg.json.
-  const envPin = envSpannerBackendConfig();
-  const coords = envPin ? null : resolveRegistryCoords();
+  const { isPgSelected, resolvePgProfile, formatPgLabel, defaultPgSchemaId } = await import('../db/pg-config');
+  let pg: ReturnType<typeof resolvePgProfile> = null;
+  if (isPgSelected()) { try { pg = resolvePgProfile(); } catch (e) { warn(e instanceof Error ? e.message : String(e)); } }
+  const envPin = pg ? null : envSpannerBackendConfig();
+  const coords = envPin || pg ? null : resolveRegistryCoords();
+  const pgSchemaPin = pg ? process.env.SPANNERCG_PG_SCHEMA?.trim() : undefined;
   let repoId = process.env.SPANNERCG_REGISTRY_REPO_ID ?? readCommittedRepoId(projectPath);
+  const backendLabel = (): string => pg ? `postgres @ ${formatPgLabel(pg.profile)}` : formatSpannerBackendLabel(coords!);
   if (envPin) {
     info(`Backend: ${formatSpannerBackendLabel(envPin)} · database ${envPin.database}   (from environment)`);
-  } else if (coords) {
+  } else if (pgSchemaPin) {
+    info(`Backend: ${backendLabel()} · schema ${pgSchemaPin}   (from environment)`);
+  } else if (coords || pg) {
     if (!repoId && opts.interactive) {
       const fallbackId = path.basename(path.resolve(projectPath)).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
       const suggested = gitOriginSlug(projectPath) ?? fallbackId;
-      clack.log.info(`Backend: ${formatSpannerBackendLabel(coords)}${coords.gcpProjectId && coords.backend !== 'omni' ? ` · project ${coords.gcpProjectId}` : ''}   (machine config from setup)`);
+      clack.log.info(`Backend: ${backendLabel()}${coords && coords.gcpProjectId && coords.backend !== 'omni' ? ` · project ${coords.gcpProjectId}` : ''}   (${pg ? 'from environment' : 'machine config from setup'})`);
       const ok = await clack.confirm({
-        message: `Publish this repo's codebase knowledge as "${suggested}" (database ${defaultSpannerDatabaseId(suggested)})?`,
+        message: `Publish this repo's codebase knowledge as "${suggested}" (${pg ? `schema ${defaultPgSchemaId(suggested)}` : `database ${defaultSpannerDatabaseId(suggested)}`})?`,
         initialValue: true,
       });
       if (clack.isCancel(ok)) return 'stopped';
@@ -1322,7 +1423,7 @@ async function indexPreflight(
         clack.log.info('Not bound — indexing locally only (bind later by re-running `spannercg index`).');
       }
     } else if (repoId) {
-      info(`Backend: ${formatSpannerBackendLabel(coords)} · repo "${repoId}"   (machine config from setup)`);
+      info(`Backend: ${backendLabel()} · repo "${repoId}"   (${pg ? 'from environment' : 'machine config from setup'})`);
     } else {
       info('Repo not bound — building local knowledge only (re-run `spannercg index` in a terminal to bind it, or set SPANNERCG_REGISTRY_REPO_ID).');
     }
@@ -1340,8 +1441,8 @@ async function indexPreflight(
   // ── The gate: registry state decides fresh / resume / refuse. ──
   if (regCfg?.repoId) {
     try {
-      const { RegistryStore } = await import('../registry/registry-store');
-      const reg = RegistryStore.open({ ...fromConnectionProfile(toConnectionProfile(regCfg)), database: regCfg.database });
+      const { openRegistryReader } = await import('../storage/factory');
+      const reg = await openRegistryReader(regCfg);
       try {
         const jobs = await reg.listRecentJobs(regCfg.repoId, 1);
         const latest = jobs[0];
@@ -1384,8 +1485,8 @@ async function indexPreflight(
       // A missing registry database = fresh onboarding (it is created on
       // push). Anything else: warn and proceed — the push's own claim is
       // the enforcement layer; the gate is guidance, not the lock.
-      const code = (err as { grpcCode?: number; code?: number }).grpcCode ?? (err as { code?: number }).code;
-      if (code !== 5) {
+      const { isNotFound } = await import('../storage/errors');
+      if (!isNotFound(err)) {
         const { authErrorHint } = await import('../db/spanner-preflight');
         const hint = authErrorHint(err);
         warn(hint
@@ -1668,11 +1769,14 @@ program
         }
         activateEphemeralScratch(projectPath);
         const cfg = target.cfg;
-        const { SpannerStore } = await import('../db/spanner-store');
+        const { openGraphStore, graphNameOf } = await import('../storage/factory');
         const { hydrateScratchFromRemote } = await import('../db/spanner-hydrate');
         const eCg = await CodeGraph.init(projectPath, { index: false });
+        const graphName = graphNameOf(cfg);
+        const { isPostgresBackendConfig: isPgCfg } = await import('../db/pg-config');
+        const engineName = isPgCfg(cfg) ? 'PostgreSQL' : 'Spanner';
         try {
-          const store = SpannerStore.open(cfg);
+          const store = openGraphStore(cfg);
           const { assertScipRunPolicy, isScipGuardError } = await import('../db/scip-guard');
           try {
             await assertScipRunPolicy(store, {
@@ -1693,11 +1797,11 @@ program
           try {
             h = await hydrateScratchFromRemote({ queries, store, projectRoot: projectPath });
           } catch (err) {
-            const code = (err as { grpcCode?: number }).grpcCode ?? (err as { code?: number }).code;
-            if (code === 5) {
+            const { isNotFound } = await import('../storage/errors');
+            if (isNotFound(err)) {
               // Task #36 (1): a missing database must be a deliberate,
               // actionable refusal — sync never auto-creates.
-              error(`Spanner database '${cfg.database}' does not exist — run "spannercg index" first (sync never creates the database).`);
+              error(`${engineName} ${isPgCfg(cfg) ? 'graph schema' : 'database'} '${graphName}' does not exist — run "spannercg index" first (sync never creates the database).`);
               process.exit(1);
             }
             throw err;
@@ -1706,10 +1810,10 @@ program
             // Task #36 (2): an empty remote degrades to a full index by
             // construction — say so, because it can also mean a mis-pointed
             // database name.
-            warn(`Remote database '${cfg.database}' is empty — this sync will behave as a FULL index/push. If that is unexpected, check the repo's registry entry (spannercg repos).`);
+            warn(`Remote ${isPgCfg(cfg) ? 'graph schema' : 'database'} '${graphName}' is empty — this sync will behave as a FULL index/push. If that is unexpected, check the repo's registry entry (spannercg repos).`);
           }
           if (!options.quiet) {
-            info(`Hydrated from Spanner: ${h.inventory} files inventoried, ${h.changed.length} changed, ${h.removed.length} removed — ${h.pulledNodes} nodes, ${h.pulledEdges} edges, ${h.pulledRefs} retry rows pulled`);
+            info(`Hydrated from ${engineName}: ${h.inventory} files inventoried, ${h.changed.length} changed, ${h.removed.length} removed — ${h.pulledNodes} nodes, ${h.pulledEdges} edges, ${h.pulledRefs} retry rows pulled`);
           }
           await eCg.sync({ scipIndexPath });
           // Re-binding may have dirtied UNCHANGED files whose scratch rows
@@ -1799,8 +1903,13 @@ async function runStatusPortal(
 ): Promise<void> {
   const { resolveRegistryCoords } = await import('../db/attach-resolver');
   const { fromConnectionProfile, toConnectionProfile } = await import('../db/connection-profile');
-  const registryConfig = resolveRegistryCoords();
-  if (!registryConfig) {
+  const pgCfg = await import('../db/pg-config');
+  let pgTarget: ReturnType<typeof pgCfg.resolvePgProfile> = null;
+  if (pgCfg.isPgSelected()) {
+    try { pgTarget = pgCfg.resolvePgProfile(); } catch (e) { error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; return; }
+  }
+  const registryConfig = pgTarget ? null : resolveRegistryCoords();
+  if (!registryConfig && !pgTarget) {
     error(
       'No Spanner instance is configured on this machine. Run `spannercg setup` once ' +
       '(or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni); after that the portal works from any directory.',
@@ -1809,9 +1918,10 @@ async function runStatusPortal(
     return;
   }
 
-  const { collectPortalData } = await import('../portal/collect');
-  const collect = () =>
-    collectPortalData({ registry: registryConfig, project: registryConfig.gcpProjectId ?? null, nowMs: Date.now() });
+  const { collectPortalData, collectPortalDataPg } = await import('../portal/collect');
+  const collect = () => pgTarget
+    ? collectPortalDataPg({ profile: pgTarget.profile, password: pgTarget.password, nowMs: Date.now() })
+    : collectPortalData({ registry: registryConfig!, project: registryConfig!.gcpProjectId ?? null, nowMs: Date.now() });
 
   if (options.dashboard) {
     const { startDashboard } = await import('../portal/dashboard');
@@ -1823,15 +1933,18 @@ async function runStatusPortal(
     // selected repo's graph database (no CLI child, no daemon) — symbol
     // search and autocomplete are index-backed queries answering in
     // milliseconds. One cached store per graph database, closed on Ctrl-C.
-    const searchStores = new Map<string, ReturnType<typeof SpannerStore.open>>();
+    const { PostgresStore } = await import('../db/postgres-store');
+    const searchStores = new Map<string, ReturnType<typeof SpannerStore.open> | ReturnType<typeof PostgresStore.open>>();
     const hintCache = new Map<string, Promise<{ symbol: string | null }>>();
     const storeFor = (db: string) => {
       let st = searchStores.get(db);
       if (!st) {
-        st = SpannerStore.open({
-          ...fromConnectionProfile(toConnectionProfile(registryConfig)),
-          database: db,
-        });
+        st = pgTarget
+          ? PostgresStore.open({ engine: 'postgres', conn: pgTarget.profile, schema: db }, { password: pgTarget.password, max: 2 })
+          : SpannerStore.open({
+            ...fromConnectionProfile(toConnectionProfile(registryConfig!)),
+            database: db,
+          });
         searchStores.set(db, st);
       }
       return st;
@@ -1925,21 +2038,31 @@ program
     {
       const { resolveRegistryCoords } = await import('../db/attach-resolver');
       const { formatSpannerBackendLabel } = await import('../db/connection-profile');
-      const coords = resolveRegistryCoords();
-      if (!coords && options.repo) {
+      const pgCfg = await import('../db/pg-config');
+      let pgTarget: ReturnType<typeof pgCfg.resolvePgProfile> = null;
+      if (pgCfg.isPgSelected()) {
+        try { pgTarget = pgCfg.resolvePgProfile(); } catch (e) { error(e instanceof Error ? e.message : String(e)); process.exit(1); }
+      }
+      const coords = pgTarget ? null : resolveRegistryCoords();
+      if (!coords && !pgTarget && options.repo) {
         error('No shared instance is configured — `--repo` reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
         process.exit(1);
       }
-      if (coords) {
-        const backendLabel = formatSpannerBackendLabel(coords);
-        const { collectPortalData } = await import('../portal/collect');
+      if (coords || pgTarget) {
+        const backendLabel = pgTarget ? `postgres @ ${pgCfg.formatPgLabel(pgTarget.profile)}` : formatSpannerBackendLabel(coords!);
+        const { collectPortalData, collectPortalDataPg } = await import('../portal/collect');
         const { renderInstanceStatus, renderRepoDetail, matchRepo, instanceStatusJson } = await import('../portal/text-status');
         let data;
         try {
-          data = await collectPortalData({ registry: coords, project: coords.gcpProjectId ?? null, nowMs: Date.now() });
+          data = pgTarget
+            ? await collectPortalDataPg({ profile: pgTarget.profile, password: pgTarget.password, nowMs: Date.now() })
+            : await collectPortalData({ registry: coords!, project: coords!.gcpProjectId ?? null, nowMs: Date.now() });
         } catch (err) {
           const { authErrorHint } = await import('../db/spanner-preflight');
-          const msg = authErrorHint(err) ?? (err instanceof Error ? err.message : String(err));
+          const { pgConnectionHint: pgConnHint } = await import('../db/pg-preflight');
+          const msg = pgTarget
+            ? (pgCfg.redactSecret(pgConnHint(err, pgTarget.profile) ?? (err instanceof Error ? err.message : String(err)), pgTarget.password))
+            : (authErrorHint(err) ?? (err instanceof Error ? err.message : String(err)));
           error(`Could not reach the shared instance (${backendLabel}): ${msg}`);
           process.exit(1);
         }
@@ -2372,8 +2495,8 @@ program
  */
 async function buildCliRepoRouter(): Promise<import('../mcp/repo-router').RepoRouter | null> {
   const { RepoRouter } = await import('../mcp/repo-router');
-  const { resolveRegistryCoords } = await import('../db/attach-resolver');
-  const coords = resolveRegistryCoords();
+  const { resolveRouterRegistry } = await import('../db/attach-resolver');
+  const coords = resolveRouterRegistry();
   if (!coords) return null;
   return new RepoRouter(coords);
 }

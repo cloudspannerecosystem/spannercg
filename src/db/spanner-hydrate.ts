@@ -61,7 +61,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import type { QueryBuilder } from './queries';
-import type { SpannerStore } from './spanner-store';
+import type { HydrationSource } from '../storage/remote-graph';
 import type { Node, Edge, UnresolvedReference } from '../types';
 
 export interface HydrateResult {
@@ -124,7 +124,7 @@ interface ReadTiming {
 
 export async function hydrateScratchFromRemote(opts: {
   queries: QueryBuilder;
-  store: SpannerStore;
+  store: HydrationSource;
   projectRoot: string;
 }): Promise<HydrateResult> {
   const { queries, store, projectRoot } = opts;
@@ -446,7 +446,7 @@ export async function hydrateScratchFromRemote(opts: {
  */
 export async function hydrateDirtyFilesForPush(opts: {
   queries: QueryBuilder;
-  store: SpannerStore;
+  store: HydrationSource;
 }): Promise<number> {
   const { queries, store } = opts;
   let files: string[] = [];

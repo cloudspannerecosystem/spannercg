@@ -37,12 +37,14 @@ import { WalCheckpointValve, resolveWalValveMb } from './db/wal-valve';
 import { QueryBuilder } from './db/queries';
 import { GraphStore } from './db/driver';
 import { SqliteStore } from './db/sqlite-store';
-import { SpannerStore } from './db/spanner-store';
-import { type SpannerBackendConfig } from './db/spanner-config';
+import type { RemoteGraphStore } from './storage/remote-graph';
 import { formatSpannerBackendLabel } from './db/connection-profile';
+import { isPostgresBackendConfig, isPgSelected, formatPgLabel } from './db/pg-config';
+import type { RemoteBackendConfig } from './storage/remote-graph';
 import { SpannerBackendError } from './errors';
 import { resolveAttachBackend, resolveWriterTarget, resolveWriterTargetSync, resolveRegistryTarget, AttachResolutionError } from './db/attach-resolver';
-import { pushGraphToSpanner, PushResult, openOrCreateSpannerStore } from './db/spanner-push';
+import { pushGraphToSpanner, PushResult } from './db/spanner-push';
+import { openGraphStore, openOrCreateGraphStore, openOrCreateRegistry, graphNameOf } from './storage/factory';
 import { assertScipRunPolicy, ScipGuardError, isScipGuardError } from './db/scip-guard';
 import { tlog } from './ui/timing-log';
 import { BatchingStore } from './db/batching-store';
@@ -194,7 +196,7 @@ export class CodeGraph {
    * attach mode must refuse, and the stub's error says so.
    */
   private readonly attachMode: boolean;
-  private spannerStore: SpannerStore | null = null;
+  private spannerStore: RemoteGraphStore | null = null;
   /** Attach mode only: whether the §7 memory mirror is serving reads. */
   private mirrorEngaged = false;
   /** Whether the most recent `indexAll()`/`sync()` on this instance supplied a `--scip` artifact. */
@@ -213,7 +215,7 @@ export class CodeGraph {
     db: DatabaseConnection,
     queries: QueryBuilder,
     projectRoot: string,
-    attach?: { store: SpannerStore }
+    attach?: { store: RemoteGraphStore }
   ) {
     this.attachMode = !!attach;
     this.db = db;
@@ -247,7 +249,7 @@ export class CodeGraph {
 
   /** Attach-mode wiring: reads flow through the SpannerStore; every
    *  local-index collaborator is a throwing stub. */
-  private wireAttachedLayers(store: SpannerStore): void {
+  private wireAttachedLayers(store: RemoteGraphStore): void {
     try {
       store.setProjectNameTokens(deriveProjectNameTokens(this.projectRoot));
     } catch {
@@ -540,17 +542,20 @@ export class CodeGraph {
    * ranking; it may point at a non-existent directory. Bodies come from the
    * graph's stored content (E3 part 1), so no local files are needed.
    */
-  static async openAttachedFromConfig(cfg: SpannerBackendConfig, displayRoot: string): Promise<CodeGraph> {
+  static async openAttachedFromConfig(cfg: RemoteBackendConfig, displayRoot: string): Promise<CodeGraph> {
     const resolvedRoot = path.resolve(displayRoot);
-    const store = SpannerStore.open(cfg);
+    const store = openGraphStore(cfg);
     // Connectivity + provenance probe: one metadata read tells us the
     // database exists, we can auth, and which graph schema wrote it.
     const schemaVersion = await store.getMetadata('schema_version');
     if (schemaVersion === null) {
       await store.close().catch(() => undefined);
       throw new Error(
-        `Spanner database "${cfg.database}" (${formatSpannerBackendLabel(cfg)}) has no SpannerCG ` +
-          `graph yet. Index and push from a writer clone first (spannercg index).`
+        isPostgresBackendConfig(cfg)
+          ? `PostgreSQL graph schema "${cfg.schema}" (${formatPgLabel(cfg.conn)}) has no SpannerCG ` +
+            `graph yet. Index and push from a writer clone first (spannercg index).`
+          : `Spanner database "${cfg.database}" (${formatSpannerBackendLabel(cfg)}) has no SpannerCG ` +
+            `graph yet. Index and push from a writer clone first (spannercg index).`
       );
     }
     const instance = new CodeGraph(
@@ -1988,7 +1993,7 @@ export class CodeGraph {
    * prepared-statement call and the extra breadth would be pure waste.
    */
   async warmCallNeighborhood(ids: readonly string[]): Promise<void> {
-    if (!this.attachMode || this.mirrorEngaged || ids.length === 0) return;
+    if (!this.isRemoteServing() || ids.length === 0) return;
     // SIZE GUARDS (measured on vscode, 353k nodes): warming a mega-hub —
     // an interface with tens of thousands of implementers — pulls its whole
     // neighborhood as node records, hundreds of MB client-side, and the GC
@@ -2331,6 +2336,11 @@ export class CodeGraph {
     }
     const target = await resolveWriterTarget(this.projectRoot);
     if (!target) {
+      if (isPgSelected()) {
+        throw new Error(
+          'No PostgreSQL backend configured — set SPANNERCG_PG_URL (or SPANNERCG_PG_HOST + SPANNERCG_PG_DATABASE) and either SPANNERCG_PG_SCHEMA or a committed repoId (spannercg.json).'
+        );
+      }
       throw new Error(
         'No Spanner backend configured — run `spannercg setup` on this machine (or set SPANNERCG_SPANNER_INSTANCE + SPANNERCG_SPANNER_DATABASE, or SPANNERCG_SPANNER_BACKEND=omni), and bind the repo with `spannercg index`.'
       );
@@ -2338,7 +2348,7 @@ export class CodeGraph {
     const cfg = target.cfg;
     if (!this.spannerStore) {
       const tOpen = Date.now();
-      this.spannerStore = await openOrCreateSpannerStore(cfg);
+      this.spannerStore = await openOrCreateGraphStore(cfg);
       tlog(`[push-timing] graph store open: ${Date.now() - tOpen}ms`);
     }
     const raw = this.db.getDb() as unknown as { prepare(sql: string): { all(...a: unknown[]): unknown[] } };
@@ -2371,22 +2381,20 @@ export class CodeGraph {
     // fused authorship — this process is master AND worker). The claim
     // wraps every remote write; local stages ran unclaimed because they
     // have zero remote residue by design.
-    const { RegistryStore } = await import('./registry/registry-store');
     const { pushRegistry } = await import('./registry/registry-push');
-    const { JobLedger, HeartbeatRunner, newJobId } = await import('./registry/job-ledger');
+    const { HeartbeatRunner, newJobId } = await import('./registry/job-ledger');
     const { gitHead, pushFileSlabs, localSlabContext, computePushDiff } = await import('./db/spanner-push');
     const { testSeam } = await import('./registry/test-seams');
 
     const tRegOpen = Date.now();
-    const regStore = await RegistryStore.openOrCreate(regCfg);
+    const { store: regStore, ledger } = await openOrCreateRegistry(regCfg);
     tlog(`[push-timing] registry store open: ${Date.now() - tRegOpen}ms`);
-    const ledger = new JobLedger(regStore);
     let hb: InstanceType<typeof HeartbeatRunner> | null = null;
     let handle: import('./registry/job-ledger').JobHandle | null = null;
     let stage = 'CLAIM';
     try {
       const tEnsure = Date.now();
-      await regStore.ensureRepo(regCfg.repoId, { graphDatabase: cfg.database });
+      await regStore.ensureRepo(regCfg.repoId, { graphDatabase: graphNameOf(cfg) });
       tlog(`[push-timing] ensure repo: ${Date.now() - tEnsure}ms`);
       const tAncestry = Date.now();
       const targetSha = gitHead(this.projectRoot);
@@ -2557,7 +2565,7 @@ export class CodeGraph {
       if (!(await ledger.transition(handle, 'PUSH_GRAPH', 'PUSH_REGISTRY'))) throw new Error('fenced before PUSH_REGISTRY');
       result.registry = await pushRegistry({
         raw, queries: this.queries, store: regStore,
-        repoId: regCfg.repoId, graphDatabase: cfg.database,
+        repoId: regCfg.repoId, graphDatabase: graphNameOf(cfg),
         beforeRequest: registryGuard,
         receiptsPromise,
       });
@@ -2605,12 +2613,23 @@ export class CodeGraph {
    * Explore's hot blocks branch on this to replace their sequential
    * per-node loops with anchored server-side traversals.
    */
-  getRemoteGraphOps(): SpannerStore | null {
+  getRemoteGraphOps(): RemoteGraphStore | null {
     // True when serving remotely WITHOUT the mirror. Returns the BATCHING
     // wrapper (it delegates every GQL op) so node/edge reads made by
     // GQL-driven code paths still hit the request memo instead of the wire.
-    if (!this.attachMode || this.mirrorEngaged) return null;
-    return this.store as unknown as SpannerStore;
+    if (!this.isRemoteServing()) return null;
+    return this.store as unknown as RemoteGraphStore;
+  }
+
+  /**
+   * Whether this instance serves reads from a shared remote store (any engine)
+   * rather than a local index. This is a plain predicate: call sites that only
+   * need to know "are we remote?" use it instead of testing
+   * {@link getRemoteGraphOps} for null, so the answer never depends on which
+   * traversal operations a given engine implements.
+   */
+  isRemoteServing(): boolean {
+    return this.attachMode && !this.mirrorEngaged;
   }
 
   // ===========================================================================

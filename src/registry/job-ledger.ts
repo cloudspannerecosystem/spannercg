@@ -23,6 +23,8 @@
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 import type { RegistryStore } from './registry-store';
+import type { IJobLedger } from '../storage/registry';
+import { artifactBlocksClaim, classifyActiveJob, isFenced, nextWriterEpoch } from './ledger-rules';
 
 export interface JobHandle {
   repoId: string;
@@ -80,7 +82,7 @@ export class JobLedger {
       if (!repo) { txn.end(); throw new Error(`repo '${repoId}' is not registered (ensureRepo first)`); }
 
       // Guards before any write (§4.6 creation).
-      if (repo.artifact_policy === 'required' && !artifactCarried) {
+      if (artifactBlocksClaim(repo.artifact_policy, artifactCarried)) {
         txn.end();
         return { claimed: false, reason: 'artifact-required' };
       }
@@ -102,21 +104,25 @@ export class JobLedger {
           json: true,
         });
         const active = jobRows[0] as { state: string; epoch: number; age_ms: number | null } | undefined;
-        const terminal = !active || ['DONE', 'FAILED', 'ABANDONED'].includes(active.state);
-        if (!terminal) {
-          const fresh = active!.age_ms !== null && Number(active!.age_ms) < ttlMs;
-          if (fresh) {
-            if (repo.active_job_id === jobId) {
-              // §4.1 2a: our own ambiguous claim landed — adopt it.
-              txn.end();
-              return {
-                claimed: true, adopted: true, plannedHeal: [],
-                handle: { repoId, jobId, epoch: Number(active!.epoch), ttlMs },
-              };
-            }
-            txn.end();
-            return { claimed: false, reason: 'writer-active' };
-          }
+        const verdict = classifyActiveJob({
+          activeJobId: repo.active_job_id,
+          myJobId: jobId,
+          active: active ? { state: active.state, ageMs: active.age_ms } : undefined,
+          ttlMs,
+        });
+        if (verdict === 'adopt') {
+          // §4.1 2a: our own ambiguous claim landed — adopt it.
+          txn.end();
+          return {
+            claimed: true, adopted: true, plannedHeal: [],
+            handle: { repoId, jobId, epoch: Number(active!.epoch), ttlMs },
+          };
+        }
+        if (verdict === 'writer-active') {
+          txn.end();
+          return { claimed: false, reason: 'writer-active' };
+        }
+        if (verdict === 'stale-takeover') {
           // Stale: take over. Mark ABANDONED + event; collect its plan.
           const [planRows] = await txn.run({
             sql: 'SELECT file_path FROM job_planned_files WHERE repo_id = @repo AND job_id = @job',
@@ -136,7 +142,7 @@ export class JobLedger {
         }
       }
 
-      const epoch = Number(repo.writer_epoch) + 1;
+      const epoch = nextWriterEpoch(repo.writer_epoch);
       txn.insert('index_jobs', {
         repo_id: repoId, job_id: jobId, epoch, kind,
         target_sha: targetSha ?? '', corpus_hash: corpusHash ?? null,
@@ -188,7 +194,7 @@ export class JobLedger {
         json: true,
       });
       const row = rows[0] as { state: string; epoch: number; writer_epoch: number } | undefined;
-      if (!row || Number(row.epoch) !== handle.epoch || Number(row.writer_epoch) !== handle.epoch || !expected.includes(row.state)) {
+      if (!row || isFenced(row, handle, expected)) {
         txn.end();
         return false;
       }
@@ -265,7 +271,7 @@ export class JobLedger {
           json: true,
         });
         const row = rows[0] as { epoch: number; writer_epoch: number } | undefined;
-        if (!row || Number(row.epoch) !== handle.epoch || Number(row.writer_epoch) !== handle.epoch) {
+        if (isFenced(row, handle)) {
           txn.end();
           return false;
         }
@@ -353,7 +359,7 @@ export class HeartbeatRunner {
   private lastSuccess = Date.now();
   private fenced = false;
 
-  constructor(private readonly ledger: JobLedger, private readonly handle: JobHandle) {}
+  constructor(private readonly ledger: IJobLedger, private readonly handle: JobHandle) {}
 
   start(): void {
     const interval = Math.max(1_000, Math.floor(this.handle.ttlMs / 6));
