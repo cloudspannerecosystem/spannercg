@@ -420,6 +420,8 @@ export function computeFingerprint(
     .update(contentHash).update('\0')
     .update(ver ?? '').update('\0')
     .update(scipHash ?? '')
+    // Older registry receipts predate version_ref. Republish SCIP files once.
+    .update(scipHash ? '\0version_ref:1' : '')
     .digest('hex');
 }
 

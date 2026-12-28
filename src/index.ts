@@ -2676,5 +2676,8 @@ export class CodeGraph {
 
 export { ScipGuardError, isScipGuardError };
 
+// Cross-repository reads require an explicit authorized repository scope.
+export { RegistryStore, type ConsumerQuery, type ConsumerPage, type ConsumerHit, type ConsumerCursor } from './registry/registry-store';
+
 // Default export
 export default CodeGraph;

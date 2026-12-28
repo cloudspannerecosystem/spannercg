@@ -26,6 +26,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { parseScipSymbol, symbolHash } from './symbol-parser';
 import {
   createSpannerClient,
   ensureProfileHealthy,
@@ -102,7 +103,7 @@ export interface RegistryFileBundle {
   path: string;
   fingerprint: string;
   defs: Array<{ symbolHash: Buffer; symbolNorm: string; symbolFull: string; nodeId: string; kind: string | null }>;
-  refs: Array<{ symbolHash: Buffer; symbolNorm: string; symbolFull: string; edgeKind: string; nodeId: string; occCount: number; firstLine: number | null }>;
+  refs: Array<{ symbolHash: Buffer; symbolNorm: string; symbolFull: string; versionRef?: string | null; edgeKind: string; nodeId: string; occCount: number; firstLine: number | null }>;
 }
 
 /** Raw `repos` row as the portal reads it (Spanner JSON mode: timestamps are
@@ -153,6 +154,33 @@ export interface RegistryJobEventRow {
 export interface SymbolLookup {
   defs: Array<{ repoId: string; filePath: string; symbolNorm: string; nodeId: string; kind: string | null }>;
   refs: Array<{ repoId: string; filePath: string; symbolNorm: string; edgeKind: string; nodeId: string; occCount: number; firstLine: number | null }>;
+}
+
+/** Exclusive continuation key within a single normalized symbol. */
+export interface ConsumerCursor {
+  symbol: string;
+  repoId: string;
+  filePath: string;
+  edgeKind: string;
+}
+
+export interface ConsumerQuery {
+  allowedRepoIds: readonly string[];
+  after?: ConsumerCursor;
+  limit?: number;
+}
+
+export interface ConsumerHit extends Omit<ConsumerCursor, 'symbol'> {
+  nodeId: string;
+  occCount: number;
+  firstLine: number | null;
+  versionRef: string | null;
+  versionMatch: 'exact' | 'different' | 'unknown';
+}
+
+export interface ConsumerPage {
+  consumers: ConsumerHit[];
+  next: ConsumerCursor | null;
 }
 
 export const REGISTRY_DEFAULT_DATABASE = 'codegraph-registry';
@@ -487,7 +515,7 @@ export class RegistryStore {
         symbol_hash: r.symbolHash,
         edge_kind: r.edgeKind,
         symbol_norm: r.symbolNorm,
-        version_ref: null,
+        version_ref: r.versionRef ?? null,
         node_id: r.nodeId,
         occ_count: r.occCount,
         first_line: r.firstLine,
@@ -671,6 +699,44 @@ export class RegistryStore {
     return {
       defs: defs.map((d) => ({ repoId: d.repo_id, filePath: d.file_path, symbolNorm: d.symbol_norm, nodeId: d.node_id, kind: d.kind ?? null })),
       refs: refs.map((r) => ({ repoId: r.repo_id, filePath: r.file_path, symbolNorm: r.symbol_norm, edgeKind: r.edge_kind, nodeId: r.node_id, occCount: Number(r.occ_count), firstLine: r.first_line === null ? null : Number(r.first_line) })),
+    };
+  }
+
+  /** Read one page of references in index order. The caller supplies the
+   * authorized scope on every page. Version evidence is literal, not semver. */
+  async lookupConsumers(symbol: string, query: ConsumerQuery): Promise<ConsumerPage> {
+    const parsed = parseScipSymbol(symbol);
+    if (!parsed) throw new Error('Expected a global SCIP symbol');
+    const { allowedRepoIds, after, limit = 100 } = query;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new RangeError('Invalid consumer page size');
+    if (after && after.symbol !== symbol) throw new Error('Consumer cursor is for a different symbol');
+    if (!allowedRepoIds.length) return { consumers: [], next: null };
+    const rows = await this.q<{
+      repo_id: string; file_path: string; edge_kind: string; node_id: string;
+      occ_count: number; first_line: number | null; version_ref: string | null;
+    }>(
+      `SELECT repo_id, file_path, edge_kind, node_id, occ_count, first_line, version_ref
+       FROM symbol_refs@{FORCE_INDEX=refs_by_symbol}
+       WHERE symbol_hash = @hash AND symbol_norm = @norm AND repo_id IN UNNEST(@allowed)
+       ${after ? `AND (repo_id > @repo OR (repo_id = @repo AND
+         (file_path > @path OR (file_path = @path AND edge_kind > @kind))))` : ''}
+       ORDER BY repo_id, file_path, edge_kind LIMIT @lim`,
+      {
+        hash: symbolHash(parsed.symbolNorm), norm: parsed.symbolNorm, allowed: allowedRepoIds, lim: limit + 1,
+        ...(after && { repo: after.repoId, path: after.filePath, kind: after.edgeKind }),
+      }
+    );
+    const consumers = rows.slice(0, limit).map((r): ConsumerHit => ({
+      repoId: r.repo_id, filePath: r.file_path, edgeKind: r.edge_kind, nodeId: r.node_id,
+      occCount: Number(r.occ_count), firstLine: r.first_line == null ? null : Number(r.first_line),
+      versionRef: r.version_ref ?? null,
+      versionMatch: !parsed.version || parsed.version === '.' || !r.version_ref || r.version_ref === '.'
+        ? 'unknown' : r.version_ref === parsed.version ? 'exact' : 'different',
+    }));
+    const last = consumers[limit - 1];
+    return {
+      consumers,
+      next: last && rows.length > limit ? { symbol, repoId: last.repoId, filePath: last.filePath, edgeKind: last.edgeKind } : null,
     };
   }
 

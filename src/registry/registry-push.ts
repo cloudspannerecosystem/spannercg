@@ -101,14 +101,21 @@ export async function pushRegistry(opts: {
       }
       const parsed = parseScipSymbol(r.symbolFull);
       if (!parsed) return [];
-      return [{ symbolHash: symbolHash(parsed.symbolNorm), symbolNorm: parsed.symbolNorm, symbolFull: r.symbolFull, edgeKind: r.edgeKind, nodeId: r.nodeId, occCount: r.occCount, firstLine: r.firstLine }];
+      const versionRef = parsed.version && parsed.version !== '.' && parsed.version.length <= 128 ? parsed.version : null;
+      return [{ symbolHash: symbolHash(parsed.symbolNorm), symbolNorm: parsed.symbolNorm, symbolFull: r.symbolFull, versionRef, edgeKind: r.edgeKind, nodeId: r.nodeId, occCount: r.occCount, firstLine: r.firstLine }];
     });
-    // One row per (file, hash[, kind]) — PK discipline: distinct symbol_fulls
-    // can normalize to one hash (they can't here, but cheap insurance).
+    // Distinct versions normalize to one key. A conflict cannot support
+    // a version-specific match, even if the first row has a concrete version.
     const seenDef = new Set<string>();
     const dedupDefs = defs.filter((d) => { const k = d.symbolHash.toString('hex'); if (seenDef.has(k)) return false; seenDef.add(k); return true; });
-    const seenRef = new Set<string>();
-    const dedupRefs = refs.filter((r) => { const k = `${r.symbolHash.toString('hex')}|${r.edgeKind}`; if (seenRef.has(k)) return false; seenRef.add(k); return true; });
+    const seenRef = new Map<string, typeof refs[number]>();
+    for (const ref of refs) {
+      const key = `${ref.symbolHash.toString('hex')}|${ref.edgeKind}`;
+      const prior = seenRef.get(key);
+      if (!prior) seenRef.set(key, ref);
+      else if (prior.versionRef !== ref.versionRef) prior.versionRef = null;
+    }
+    const dedupRefs = [...seenRef.values()];
     defRows += dedupDefs.length;
     refRows += dedupRefs.length;
     return { path: p, fingerprint: expected.get(p)!, defs: dedupDefs, refs: dedupRefs };
