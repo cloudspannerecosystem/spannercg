@@ -133,6 +133,28 @@ describe('GET /api/search + /api/suggest', () => {
   const start = (search?: Search, suggest?: Suggest) =>
     startDashboard({ port: 0, collect: async () => fixtureWithRepo(), search, suggest });
 
+  it('loads only the expanded card and rejects unknown repo IDs before collecting', async () => {
+    const reads: Array<string | undefined> = [];
+    handle = await startDashboard({
+      port: 0,
+      collect: async (repoId) => {
+        reads.push(repoId);
+        const data = fixtureWithRepo();
+        if (!repoId) data.repos[0]!.overviewOnly = true;
+        return data;
+      },
+    });
+    const html = await (await fetch(handle.url)).text();
+    expect(html).toContain('data-repo="valkey"');
+    expect(html).not.toContain('Latest run');
+    expect((await fetch(handle.url + 'api/detail?repo=unknown')).status).toBe(404);
+    expect(reads).toEqual([undefined]);
+    const detail = await (await fetch(handle.url + 'api/detail?repo=valkey')).text();
+    expect(detail).toContain('class="card-detail" open');
+    expect(detail).toContain('Latest run');
+    expect(reads).toEqual([undefined, 'valkey']);
+  });
+
   it('search runs the injected runner with the repo GRAPH DATABASE; the page shows the bar', async () => {
     const seen: string[] = [];
     handle = await start(async (db, q, offset) => { seen.push(`${db}:${q}:${offset}`); return emptyResult; });

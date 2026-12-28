@@ -134,6 +134,33 @@ For a compact list, run `spannercg repos`. Both commands accept `--json` for scr
 
 When you run `spannercg status` inside an onboarded checkout, the output adds a line that points at that repo's row. In a checkout that isn't onboarded yet, it points at `spannercg index` instead.
 
+### Read one page of a large catalog
+
+```bash
+spannercg status --limit 100 --json
+spannercg status --limit 100 --after acme/payments-service --json
+```
+
+Pass the previous response's `page.nextAfter` to `--after` until it is
+`null`. Each page lists repository IDs in ascending order, strictly after
+the cursor. Counts and totals cover only that page. Use a limit from 1
+to 1,000. With only `--after`, the limit defaults to 100. Concurrent pushes
+can change the catalog between pages. Omit both flags for the full overview.
+
+The overview and live dashboard use counts from the last successful push.
+Expanding a card loads live details. The offline HTML export still collects
+all details up front. Repos with an active job, a failed successor or a
+missing or mismatched summary fall back to live reads.
+
+New catalogs include these columns. To enable summaries on an older catalog,
+apply both statements to its registry database. Each successful push with
+an updated writer then populates the corresponding row.
+
+```sql
+ALTER TABLE repos ADD COLUMN status_summary STRING(MAX);
+ALTER TABLE repos ADD COLUMN status_published_at TIMESTAMP OPTIONS (allow_commit_timestamp = true);
+```
+
 ## Inspect one repo
 
 To see one repo's details, run the following command:

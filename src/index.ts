@@ -559,15 +559,8 @@ export class CodeGraph {
       resolvedRoot,
       { store }
     );
-    // Exact-parity search index (search-shim.ts): start the background build
-    // NOW so its one full-nodes fetch overlaps session startup — by the time
-    // an agent's first search lands it is usually ready, and every
-    // search-family read then returns byte-identical results to a local
-    // SQLite index of this graph.
-    store.startSearchShim();
-    // Remote serving without the mirror: wrap reads in the batching layer so
-    // the ~40 N+1 call sites across traversal/render coalesce into batched
-    // queries (measured 350 RPCs -> a fraction) without touching them.
+    // A file read needs no search index. The first search starts the shared
+    // FTS build on demand via SpannerStore.shimQB().
     instance.store = BatchingStore.forRequest(store);
     instance.graphManager = new GraphQueryManager(instance.store);
     instance.traverser = new GraphTraverser(instance.store);
@@ -575,8 +568,8 @@ export class CodeGraph {
     // Graph reads always go to Spanner (through the batching layer above) —
     // whole-graph RAM mirroring doesn't scale to the repos remote serving
     // exists for and is not used. The ONE in-memory structure is the
-    // search shim started above: search-family reads need FTS5 semantics for
-    // cross-backend parity, and its nodes-only index is size-gated.
+    // lazy search shim: search-family reads need FTS5 semantics for
+    // cross-backend parity, and its nodes-only index spills to disk on large graphs.
     return instance;
   }
 
@@ -2512,9 +2505,14 @@ export class CodeGraph {
       // Reuse the diff computed for plan persistence above — recomputing it
       // inside pushGraphToSpanner doubled the full remote inventory pull
       // (the claim + fence guarantee nothing wrote in between).
+      const { encodeStatusSummary } = await import('./registry/status-summary');
+      let summary: string | undefined;
       const result = await pushGraphToSpanner({
         raw, queries: this.queries, store: this.spannerStore, projectRoot: this.projectRoot,
         beforeSlab: guard, diff, storeSource: opts?.storeSource,
+        onStats: handle.supportsSummary ? (stats) => {
+          summary = encodeStatusSummary(raw, stats, myEpoch, targetSha, cfg.database, regCfg.repoId);
+        } : undefined,
       });
 
       // Takeover healing (§4.3 rule 3): clean any partial/stale rows for the
@@ -2564,7 +2562,7 @@ export class CodeGraph {
 
       await testSeam('before-commit', this.projectRoot);
       const tCommit = Date.now();
-      const committed = await ledger.commitPoint(handle, { targetSha, artifactCarried: carriedScip });
+      const committed = await ledger.commitPoint(handle, { targetSha, artifactCarried: carriedScip, summary });
       tlog(`[push-timing] registry commit point: ${Date.now() - tCommit}ms`);
       if (!committed) {
         // Taken over while finishing: the successor owns the repo; our data

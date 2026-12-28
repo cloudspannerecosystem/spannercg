@@ -133,7 +133,7 @@ function timelineStrip(repo: RepoSummary): string {
     + `${esc(job.kind)} · ${esc(job.targetShaShort)}${dur}${job.worker ? ` · ${esc(job.worker)}` : ''}</div>${when}${err}`;
 }
 
-function repoCard(repo: RepoSummary): string {
+export function repoCard(repo: RepoSummary, expanded = false): string {
   const { identity: id, freshness: fr, scale: sc, quality: ql, shape: sh } = repo;
   const langs = id.languages.length ? id.languages.join(', ') : '—';
   const verified = pctLabel(ql.compilerVerifiedPct);
@@ -165,7 +165,7 @@ function repoCard(repo: RepoSummary): string {
     unresolved = `<div class="detail-row">${label}<span class="detail-v">${value}</span></div>`;
   }
 
-  return `<article class="card card-${repo.status}">
+  const header = `<article class="card card-${repo.status}">
   <header class="card-head">
     <div class="card-title">
       <span class="status-dot dot-${repo.status}"></span>
@@ -179,10 +179,15 @@ function repoCard(repo: RepoSummary): string {
     ${metric(countLabel(sc.edges), 'relationships')}
     ${metric(countLabel(sc.files), 'files')}
     ${metric(verified, 'SCIP-covered relationships', { emphasis: true, tip: 'Of the call and reference relationships — the only kinds a compiler index produces — the share covered by the SCIP index rather than inferred from syntax. Structural edges (containment, imports, inheritance) are excluded: SCIP never emits them, so counting them would only understate coverage.' })}
-    ${metric(resolved, 'refs resolved')}
-  </div>
+    ${repo.overviewOnly ? '' : metric(resolved, 'refs resolved')}
+  </div>`;
+  if (repo.overviewOnly) {
+    return `${header}<details class="card-detail" data-repo="${esc(id.repoId)}">
+      <summary>Details</summary><span class="muted">Loading…</span></details></article>`;
+  }
+  return `${header}
   ${provenanceBar(ql.edgesByProvenance)}
-  <details class="card-detail">
+  <details class="card-detail"${expanded ? ' open' : ''}>
     <summary>Details</summary>
     <div class="detail-grid">
       <div class="detail-col">
@@ -404,7 +409,7 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
   });
 
   const cards = sortedRepos.length
-    ? `<div class="cards">${sortedRepos.map(repoCard).join('\n')}</div>`
+    ? `<div class="cards">${sortedRepos.map((r) => repoCard(r)).join('\n')}</div>`
     : `<div class="empty">No repositories indexed on this instance yet.<br>`
       + `Run <span class="mono">spannercg index</span> from a project to onboard it.</div>`;
 
@@ -453,6 +458,19 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
 
   const liveJs = opts.live ? `<script>
   (function(){
+    document.addEventListener('toggle', async function(event){
+      var d=event.target;
+      if(!d.open || !d.dataset.repo || d.dataset.loading) return;
+      d.dataset.loading='1';
+      try{
+        var response=await fetch('/api/detail?repo='+encodeURIComponent(d.dataset.repo));
+        if(!response.ok) throw Error();
+        var card=await response.text();
+        if(d.open) d.closest('article').outerHTML=card;
+      }catch(e){
+        d.querySelector('span').textContent='Could not load details. Close and reopen to retry.';
+      }finally{delete d.dataset.loading;}
+    },true);
     // Reload only when the MEANINGFUL state changes (a repo's status, size, or
     // its latest job) — never on the snapshot timestamp or a ticking heartbeat,
     // so an open Details panel and the scroll position survive a quiet poll.
@@ -460,7 +478,7 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
       return (d.repos||[]).map(function(r){
         var j=(r.jobs&&r.jobs[0])||{};
         return [r.identity.repoId,r.status,r.scale.nodes,r.scale.edges,r.scale.files,
-          r.freshness.headShaShort,j.jobId,j.state].join(':');
+          r.freshness.headShaFull,r.freshness.indexedAtMs,j.jobId,j.state].join(':');
       }).join('|')+'#'+d.instance.repoCount;
     }
     var cur=null;
@@ -543,7 +561,8 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
         q.placeholder='Search a symbol'+(j.symbol?' \\u2014 e.g. '+j.symbol:'\\u2026');
       }catch(e){}
     }
-    loadHint();
+    // Loading the overview alone should not open a graph for a search hint.
+    q.addEventListener('focus',loadHint,{once:true});
     r.addEventListener('change',loadHint);
 
     // ---- syntax-aware line rendering (tiny heuristic tokenizer) ----

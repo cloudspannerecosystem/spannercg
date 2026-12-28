@@ -211,13 +211,27 @@ export class AttachResolutionError extends Error {
 /** Injectable registry read so the resolver is testable without Spanner. */
 export type RegistryLister = (coords: RegistryConfig) => Promise<RegistryRepoRow[]>;
 
-async function defaultListRepos(coords: RegistryConfig): Promise<RegistryRepoRow[]> {
-  const { RegistryStore } = await import('../registry/registry-store');
-  const store = RegistryStore.open(coords);
+interface ResolverDeps {
+  env?: NodeJS.ProcessEnv;
+  listRepos?: RegistryLister;
+  getRepo?: (coords: RegistryConfig, repoId: string) => Promise<RegistryRepoRow | null>;
+}
+
+/** Point lookup on the normal path. Only a read-side miss needs the
+ * case-insensitive fallback, where two case variants must remain ambiguous. */
+async function lookupRepo(coords: RegistryConfig, id: string, deps: ResolverDeps, allowCaseFold: boolean) {
+  const store = deps.getRepo || deps.listRepos ? null : (await import('../registry/registry-store')).RegistryStore.open(coords);
   try {
-    return await store.listRepos();
+    const row = await (store ? store.getRepo(id) : deps.getRepo?.(coords, id));
+    if (row) return row;
+    if (!allowCaseFold && (store || deps.getRepo)) return null;
+    const rows = await (store ? store.listRepos() : deps.listRepos?.(coords)) ?? [];
+    const exact = rows.find(r => r.repo_id === id);
+    if (exact || !allowCaseFold) return exact;
+    const matches = rows.filter(r => r.repo_id.toLowerCase() === id.toLowerCase());
+    return matches.length === 1 ? matches[0] : null;
   } finally {
-    await store.close().catch(() => undefined);
+    await store?.close().catch(() => undefined);
   }
 }
 
@@ -229,14 +243,15 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
 }
 
 /**
- * Registry-path resolution cache, keyed by project root. Without it, an
+ * Cache by checkout, identity and registry. A changed binding must never
+ * reuse the previous tenant's graph, even within the TTL. Without this, an
  * UN-onboarded repo pays a fresh network lookup (up to the 8s timeout) on
  * every MCP request — the engine retries the default open per tools/call, and
  * a stall that long per call teaches agents the same abandonment an isError
  * would. Failures are cached briefly (the repo may be onboarded any minute);
  * successes a bit longer (the DB name for a repo is stable between pushes).
  */
-const resolutionCache = new Map<string, { at: number; res: AttachResolution }>();
+const resolutionCache = new Map<string, { expires: number; result: Promise<AttachResolution> }>();
 const RESOLUTION_FAIL_TTL_MS = 60_000;
 const RESOLUTION_OK_TTL_MS = 5 * 60_000;
 
@@ -252,67 +267,73 @@ const RESOLUTION_OK_TTL_MS = 5 * 60_000;
  */
 export async function resolveAttachBackend(
   projectRoot: string,
-  deps: { env?: NodeJS.ProcessEnv; listRepos?: RegistryLister } = {},
+  deps: ResolverDeps = {},
 ): Promise<AttachResolution> {
   const env = deps.env ?? process.env;
 
   const block = envSpannerBackendConfig(env);
   if (block) return { ok: true, source: 'env', cfg: block };
 
-  const cached = resolutionCache.get(projectRoot);
-  if (cached && Date.now() - cached.at < (cached.res.ok ? RESOLUTION_OK_TTL_MS : RESOLUTION_FAIL_TTL_MS)) {
-    return cached.res;
-  }
-
-  const remember = (res: AttachResolution): AttachResolution => {
-    resolutionCache.set(projectRoot, { at: Date.now(), res });
-    return res;
-  };
-
   const repoId = attachRepoIdentity(projectRoot);
   if (!repoId) {
-    return remember({
+    return {
       ok: false, reason: 'no-identity',
       detail: `${projectRoot} has no committed repoId (spannercg.json) and no git origin to derive one from.`,
-    });
+    };
   }
   const coords = resolveRegistryCoords(env);
   if (!coords) {
-    return remember({
+    return {
       ok: false, reason: 'no-coords',
       detail: 'No shared-instance coordinates on this machine — run `spannercg setup` (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).',
-    });
+    };
   }
 
-  let rows: RegistryRepoRow[];
+  const key = JSON.stringify([projectRoot, repoId, coords]);
+  const cached = resolutionCache.get(key);
+  if (cached && Date.now() < cached.expires) return cached.result;
+
+  // Share the in-flight read and start its TTL when the answer arrives.
+  const entry = { expires: Infinity, result: resolveRegistered(repoId, coords, deps) };
+  if (resolutionCache.size >= 256) resolutionCache.delete(resolutionCache.keys().next().value!);
+  resolutionCache.set(key, entry);
+  try {
+    const res = await entry.result;
+    entry.expires = Date.now() + (res.ok ? RESOLUTION_OK_TTL_MS : RESOLUTION_FAIL_TTL_MS);
+    return res;
+  } catch (err) {
+    if (resolutionCache.get(key) === entry) resolutionCache.delete(key);
+    throw err;
+  }
+}
+
+async function resolveRegistered(repoId: string, coords: RegistryConfig, deps: ResolverDeps): Promise<AttachResolution> {
+  let hit: RegistryRepoRow | undefined | null;
   const instanceLabel = formatSpannerBackendLabel(coords);
   try {
-    rows = await withTimeout((deps.listRepos ?? defaultListRepos)(coords), REGISTRY_LOOKUP_TIMEOUT_MS);
+    hit = await withTimeout(lookupRepo(coords, repoId, deps, true), REGISTRY_LOOKUP_TIMEOUT_MS);
   } catch (err) {
-    return remember({
+    return {
       ok: false, reason: 'registry-unreachable',
       detail: `Could not reach the shared instance (${instanceLabel}) to look up "${repoId}": ${err instanceof Error ? err.message : String(err)}`,
-    });
+    };
   }
 
-  const exact = rows.find((r) => r.repo_id === repoId);
-  const ci = exact ? [exact] : rows.filter((r) => r.repo_id.toLowerCase() === repoId.toLowerCase());
-  const hit = exact ?? (ci.length === 1 ? ci[0] : undefined);
   if (!hit) {
-    return remember({
+    return {
       ok: false, reason: 'repo-not-registered',
       detail: `"${repoId}" is not indexed on the shared instance (${instanceLabel}). ` +
         `A platform writer onboards it with \`spannercg index\`; until then use your local tools here.`,
-    });
+    };
   }
 
-  return remember({
+  return {
     ok: true, source: 'registry', repoId: hit.repo_id,
     cfg: {
       ...fromConnectionProfile(toConnectionProfile(coords)),
       database: hit.graph_database,
     },
-  });
+  };
 }
 
 // ── the writer-side resolution (index / sync / push) ────────────────────────
@@ -336,7 +357,7 @@ export interface WriterTarget {
  * resolveWriterTarget upgrades it to the registry's recorded name.
  */
 export function resolveWriterTargetSync(projectRoot: string, env: NodeJS.ProcessEnv = process.env): WriterTarget | null {
-  const repoId = env.SPANNERCG_REGISTRY_REPO_ID ?? readCommittedRepoId(projectRoot);
+  const repoId = env.SPANNERCG_REGISTRY_REPO_ID?.trim() ?? readCommittedRepoId(projectRoot);
   const pin = envSpannerBackendConfig(env);
   if (pin) return { cfg: pin, repoId, source: 'env' };
   const coords = resolveRegistryCoords(env);
@@ -354,13 +375,12 @@ export function resolveWriterTargetSync(projectRoot: string, env: NodeJS.Process
 /**
  * Full writer-target resolution: like the sync form, but under machine
  * coordinates the graph database name is looked up in the registry (the repo
- * may have been onboarded under a different derivation). An unreachable
- * phone book keeps the derived default — the push itself will surface
- * connectivity with its own actionable error.
+ * may have been onboarded under a different derivation). An absent registry
+ * or repo is first onboarding. Never guess placement during an outage.
  */
 export async function resolveWriterTarget(
   projectRoot: string,
-  deps: { env?: NodeJS.ProcessEnv; listRepos?: RegistryLister } = {},
+  deps: ResolverDeps = {},
 ): Promise<WriterTarget | null> {
   const env = deps.env ?? process.env;
   const sync = resolveWriterTargetSync(projectRoot, env);
@@ -368,10 +388,11 @@ export async function resolveWriterTarget(
   const coords = resolveRegistryCoords(env);
   if (coords) {
     try {
-      const rows = await withTimeout((deps.listRepos ?? defaultListRepos)(coords), REGISTRY_LOOKUP_TIMEOUT_MS);
-      const hit = rows.find((r) => r.repo_id === sync.repoId);
+      const hit = await withTimeout(lookupRepo(coords, sync.repoId!, deps, false), REGISTRY_LOOKUP_TIMEOUT_MS);
       if (hit) return { ...sync, cfg: { ...sync.cfg, database: hit.graph_database } };
-    } catch { /* unreachable — keep the derived default */ }
+    } catch (err) {
+      if ((err as { code?: number }).code !== 5) throw err; // NOT_FOUND on first onboarding
+    }
   }
   return sync;
 }
@@ -386,7 +407,7 @@ export function resolveRegistryTarget(projectRoot: string, env: NodeJS.ProcessEn
   const pin = envRegistryBackendConfig(env);
   if (pin) return pin;
   const coords = resolveRegistryCoords(env);
-  const repoId = env.SPANNERCG_REGISTRY_REPO_ID ?? readCommittedRepoId(projectRoot);
+  const repoId = env.SPANNERCG_REGISTRY_REPO_ID?.trim() ?? readCommittedRepoId(projectRoot);
   if (!coords || !repoId) return null;
   return {
     ...fromConnectionProfile(toConnectionProfile(coords)),
