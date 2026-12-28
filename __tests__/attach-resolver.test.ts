@@ -24,13 +24,14 @@ import {
   resolveRegistryCoords,
   hasAttachIdentity,
   resolveAttachBackend,
+  resolveWriterTarget,
   __clearAttachCachesForTests,
 } from '../src/db/attach-resolver';
 import { isSpannerAttachRoot } from '../src/directory';
 import type { RegistryRepoRow } from '../src/registry/registry-store';
 
 const ENV_KEYS = [
-  'SPANNERCG_REGISTRY_INSTANCE', 'SPANNERCG_REGISTRY_PROJECT', 'SPANNERCG_REGISTRY_DATABASE',
+  'SPANNERCG_REGISTRY_REPO_ID', 'SPANNERCG_REGISTRY_INSTANCE', 'SPANNERCG_REGISTRY_PROJECT', 'SPANNERCG_REGISTRY_DATABASE',
   'SPANNERCG_REGISTRY_ENDPOINT', 'SPANNERCG_SPANNER_BACKEND', 'SPANNERCG_SPANNER_ENDPOINT',
   'SPANNERCG_SPANNER_INSTANCE', 'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_SPANNER_PROJECT',
   'XDG_CONFIG_HOME', 'APPDATA',
@@ -190,6 +191,33 @@ async function resolveFresh(...args: Parameters<typeof resolveAttachBackend>) {
 }
 
 describe('resolveAttachBackend', () => {
+  it('uses point reads for shared readers and writers and isolates changed checkout identities', async () => {
+    writeMachineConfig({ instance: 'i1' });
+    writeRepoConfig({ repoId: 'acme/app' });
+    let reads = 0;
+    const deps = {
+      getRepo: async (_coords: unknown, id: string) => { reads++; return row(id, 'cg-' + id.split('/').pop()); },
+      listRepos: async () => { throw new Error('should not scan'); },
+    };
+    const cfg = { database: 'cg-app' };
+    for (const res of await Promise.all(Array.from({ length: 10 }, () => resolveAttachBackend(dir, deps)))) {
+      expect(res).toMatchObject({ ok: true, cfg });
+    }
+    expect(reads).toBe(1);
+    expect(await resolveWriterTarget(dir, deps)).toMatchObject({ cfg });
+    expect(reads).toBe(2);
+    fs.writeFileSync(path.join(dir, 'spannercg.json'), JSON.stringify({ repoId: 'acme/other' }));
+    expect(await resolveAttachBackend(dir, deps)).toMatchObject({ cfg: { database: 'cg-other' } });
+  });
+
+  it('never guesses the writer database on an outage', async () => {
+    writeMachineConfig({ instance: 'i1' });
+    writeRepoConfig({ repoId: 'acme/app' });
+    await expect(resolveWriterTarget(dir, { getRepo: async () => { throw new Error('offline'); } })).rejects.toThrow(/offline/);
+    const first = await resolveWriterTarget(dir, { getRepo: async () => null });
+    expect(first?.cfg.database).toBe('cg-acme-app');
+  });
+
   it('short-circuits on the env pin (SPANNERCG_SPANNER_*); a committed spanner block is ignored', async () => {
     // A legacy committed block must NOT resolve — coordinates live off-repo.
     writeRepoConfig({ spanner: { instance: 'i', database: 'd', endpoint: 'localhost:15000' } });
