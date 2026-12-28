@@ -3528,14 +3528,15 @@ program
   .description('Type-check local TypeScript consumers before and after a proposed npm package upgrade')
   .option('-j, --json', 'Output as JSON')
   .option('--evidence <file>', 'JSON mapping consumer project arguments to test coverage and failures')
+  .option('--group-diagnostics', 'Output compact JSON with identical compiler messages grouped by site')
   .option('--also <candidates...>', 'Check additional candidates against the same installed baselines')
-  .action(async (candidate: string, projects: string[], options: { json?: boolean; evidence?: string; also?: string[] }) => {
+  .action(async (candidate: string, projects: string[], options: { json?: boolean; evidence?: string; also?: string[]; groupDiagnostics?: boolean }) => {
     try {
       // Keep the compiler optional for indexing, MCP and all other commands.
       try { require.resolve('typescript'); } catch {
         throw new Error('Install TypeScript 5.9 alongside SpannerCG to use verify-change');
       }
-      const { verifyChanges } = await import('../verification/typescript');
+      const { verifyChanges, groupDiagnostics } = await import('../verification/typescript');
       const { planTests, readEvidence } = await import('../verification/test-plan');
       const evidence = options.evidence ? readEvidence(options.evidence) : undefined;
       const reports = [];
@@ -3547,7 +3548,15 @@ program
         }
         reports.push({ ...checks, consumers });
       }
-      if (options.json) console.log(JSON.stringify(options.also ? reports : reports[0], null, 2));
+      if (options.groupDiagnostics) {
+        const compact = reports.map(report => ({
+          ...report,
+          consumers: report.consumers.map(({ diagnostics, ...consumer }) => ({
+            ...consumer, diagnosticGroups: groupDiagnostics(diagnostics),
+          })),
+        }));
+        console.log(JSON.stringify(options.also ? compact : compact[0]));
+      } else if (options.json) console.log(JSON.stringify(options.also ? reports : reports[0], null, 2));
       else for (const report of reports) {
         console.log(`Checking ${report.candidate.name}@${report.candidate.version} with TypeScript ${report.typescript}`);
         for (const c of report.consumers) {

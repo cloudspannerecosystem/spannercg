@@ -11,7 +11,7 @@ import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { sys } from 'typescript';
-import { verifyChange, verifyChanges } from '../src/verification/typescript';
+import { groupDiagnostics, verifyChange, verifyChanges } from '../src/verification/typescript';
 
 let root: string;
 let app: string;
@@ -146,4 +146,16 @@ it('separates baselines by both project and package', () => {
   put(other, 'node_modules/' + pkg + '/index.d.ts', 'export {};');
   const dirs = [candidate, alt, candidate];
   expect(verifyChanges(dirs, [app, other])).toEqual(dirs.map(d => verifyChange(d, [app, other])));
+});
+
+it('groups only identical messages and codes, keeping repeated and unlocated diagnostics in order', () => {
+  const a = { code: 1, message: 'a', file: 'a.ts', line: 4, column: 2 };
+  const b = { ...a, message: 'b', file: undefined, line: undefined, column: undefined };
+  const input = [a, b, { ...a, code: 2 }, a, { ...a, line: 9 }];
+  expect(JSON.parse(JSON.stringify(groupDiagnostics(input)))).toEqual([
+    { code: 1, message: 'a', sites: [[0, 'a.ts', 4, 2], [3, 'a.ts', 4, 2], [4, 'a.ts', 9, 2]] },
+    { code: 1, message: 'b', sites: [[1, null, null, null]] },
+    { code: 2, message: 'a', sites: [[2, 'a.ts', 4, 2]] },
+  ]);
+  expect(groupDiagnostics([])).toEqual([]);
 });

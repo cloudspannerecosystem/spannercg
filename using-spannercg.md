@@ -283,6 +283,13 @@ order. Each project and installed package shares its baseline within this invoca
 Each candidate gets an independent compiler and module resolution cache. Keep the
 checkouts fixed during the batch and rerun after edits. Exit codes cover the entire batch.
 
+For compact JSON, use `--group-diagnostics` with a single release or a batch.
+Each consumer replaces `diagnostics` with `diagnosticGroups`. Each group has the
+exact compiler `code`, `message` and every occurrence in `sites`. A site is
+`[originalIndex, file, line, column]` with a zero-based index, one-based line and
+column, and `null` for missing locations. Sort by index to restore compiler order.
+The command still uses all diagnostics for test selection and exit status.
+
 #### Which tests should I run first?
 
 If a local SpannerCG index exists in the consumer, `verify-change` follows dependents up

@@ -40,6 +40,22 @@ export interface ConsumerCheck {
   diagnostics: ReturnType<typeof diagnostic>[];
 }
 
+// Preserve compiler order even when the same message recurs at non-adjacent sites.
+export function groupDiagnostics(diagnostics: ConsumerCheck['diagnostics']) {
+  type Site = [index: number, file?: string, line?: number, column?: number];
+  const groups = new Map<string, { code: number; message: string; sites: Site[] }>();
+  diagnostics.forEach(({ code, message, file, line, column }, index) => {
+    const key = JSON.stringify([code, message]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { code, message, sites: [] };
+      groups.set(key, group);
+    }
+    group.sites.push([index, file, line, column]);
+  });
+  return [...groups.values()];
+}
+
 // Keep compiler-visible paths in the consumer. Replace the entire package tree
 // (including exports and deleted files) without changing either checkout.
 function check(root: string, config: ts.ParsedCommandLine, name: string, installed: string, candidate?: string) {

@@ -115,6 +115,9 @@ it('runs the built command from failed upgrade through repair, including an unch
         ['covers-diagnostic', 'depends-on-diagnostic', 'covers-import', 'depends-on-import'] }] },
     }],
   });
+  expect(verify('app', '--group-diagnostics')).toMatchObject({
+    exit: 1, checks: [{ status: 'regression', diagnosticGroups: [{ code: 2554 }], plan: { fullCI: true } }],
+  });
   expect(verify('unavailable', 'app', '--also', installed)).toMatchObject({
     exit: 1,
     checks: [
