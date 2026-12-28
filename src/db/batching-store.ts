@@ -39,26 +39,9 @@ import type { GraphStore } from './driver';
 import { compareEdgesCanonical } from './driver';
 import { LRUCache } from '../resolution/lru-cache';
 
-/**
- * How long to hold a batch open before flushing (ms).
- *
- * Sizing: a SEQUENTIAL `await` loop cannot coalesce within one tick — each
- * iteration awaits before the next call is made — so a same-tick-only window
- * degenerates to one RPC per iteration (measured: 87 flushes holding 1-2 ids
- * each). Holding the batch a few ms lets the *other* concurrent branches of
- * explore contribute their ids, and — critically — the LOOKAHEAD flush below
- * keeps a sequential loop's own successive calls in one batch: after a flush
- * resolves, the next iteration's call opens a new batch that waits again.
- * The window is pure added latency ONLY when nothing else is in flight, and
- * it is bounded per request.
- */
+// Group callers arriving within the same window. A request arriving during
+// the RPC can still join it by key, without extending the window.
 const BATCH_WINDOW_MS = Number(process.env.SPANNERCG_BATCH_WINDOW_MS ?? 6);
-
-interface PendingNodeBatch {
-  ids: Set<string>;
-  waiters: Array<{ ids: readonly string[]; resolve: (m: Map<string, Node>) => void; reject: (e: unknown) => void }>;
-  timer: NodeJS.Timeout | null;
-}
 
 type Direction = 'outgoing' | 'incoming';
 type EdgeGroups = Map<string, Edge[]>;
@@ -76,71 +59,60 @@ function fits(key: string, value: unknown, bytes: number): boolean {
 class RowCache<T> extends LRUCache<string, T> {
   constructor(entries: number, private readonly entryBytes: number) { super(entries); }
   override set(key: string, value: T): void {
+    if (Array.isArray(value) && value.length > 256) return; // Avoid serializing large hubs.
     if (fits(key, value, this.entryBytes)) super.set(key, value);
   }
 }
 
-/**
- * One owner per (direction, id), from enqueue through RPC settlement. A
- * completed adjacency is published in one step, never appended to. Callers
- * retain their own group references so eviction cannot truncate a response.
- */
-class Adjacency {
-  private readonly rows = new RowCache<Edge[]>(4096, 4096);
-  private readonly pending = new Map<string, Promise<EdgeGroups>>();
-  private batch: { ids: Set<string>; result: Promise<EdgeGroups> } | null = null;
+/** Share a key until its read settles. Each caller holds its own rows so
+ * eviction or an oversized response cannot truncate an in-flight answer. */
+class BatchedRows<T> extends RowCache<T> {
+  private readonly pending = new Map<string, Promise<Map<string, T>>>();
+  private batch: { ids: Set<string>; result: Promise<Map<string, T>> } | null = null;
 
-  constructor(private readonly direction: Direction, private readonly inner: GraphStore) {}
+  constructor(entries: number, bytes: number, private readonly fetchRows: (ids: string[]) => Promise<Map<string, T>>) {
+    super(entries, bytes);
+  }
 
-  has(id: string): boolean { return this.rows.has(id) || this.pending.has(id); }
+  override has(id: string): boolean { return super.has(id) || this.pending.has(id); }
 
-  private fill(ids: Set<string>, fetch: () => Promise<Edge[]>): Promise<EdgeGroups> {
-    const result = fetch().then((edges) => {
-      const grouped: EdgeGroups = new Map();
-      for (const id of ids) grouped.set(id, []);
-      const outgoing = this.direction === 'outgoing';
-      for (const e of edges) grouped.get(outgoing ? e.source : e.target)?.push(e);
-      for (const [id, list] of grouped) {
-        list.sort((a, b) => compareEdgesCanonical(a, b, outgoing ? 'target' : 'source'));
-        // A single large hub must not turn a key limit into unbounded storage.
-        if (list.length <= 256) this.rows.set(id, list);
-      }
-      return grouped;
+  private track(ids: Set<string>, load: Promise<Map<string, T>>): Promise<Map<string, T>> {
+    return load.then(rows => {
+      for (const [key, row] of rows) this.set(key, row);
+      return rows;
     }).finally(() => {
       for (const id of ids) this.pending.delete(id);
     });
-    return result;
   }
 
-  /** A cold fused read supplies the same complete rows as an ordinary fill. */
-  seed(ids: readonly string[], edges: Promise<Edge[]>): Promise<EdgeGroups> {
-    const result = this.fill(new Set(ids), () => edges);
+  /** Register a cold, unfiltered fused read before another caller can enqueue. */
+  seed(ids: readonly string[], load: Promise<Map<string, T>>): Promise<Map<string, T>> {
+    const result = this.track(new Set(ids), load);
     for (const id of ids) this.pending.set(id, result);
     return result;
   }
 
-  private enqueue(id: string): Promise<EdgeGroups> {
+  private enqueue(id: string): Promise<Map<string, T>> {
     if (!this.batch) {
       const ids = new Set<string>();
-      const result = this.fill(ids, async () => {
-        await new Promise<void>((resolve) => setTimeout(resolve, BATCH_WINDOW_MS));
+      const load = new Promise<void>(resolve => setTimeout(resolve, BATCH_WINDOW_MS)).then(() => {
         this.batch = null;
-        return this.inner.getEdgesForNodes([...ids], this.direction);
+        return this.fetchRows([...ids]);
       });
-      this.batch = { ids, result };
+      this.batch = { ids, result: this.track(ids, load) };
     }
     this.batch.ids.add(id);
     this.pending.set(id, this.batch.result);
     return this.batch.result;
   }
 
-  async read(ids: readonly string[], kinds?: EdgeKind[]): Promise<Edge[]> {
-    const held: EdgeGroups = new Map();
-    const waits = new Map<Promise<EdgeGroups>, string[]>();
+  async read(ids: readonly string[]): Promise<Map<string, T>> {
+    const held = new Map<string, T>();
+    const waits = new Map<Promise<Map<string, T>>, string[]>();
     const keys = new Set(ids);
     for (const id of keys) {
-      const hit = this.rows.get(id);
-      if (hit) held.set(id, hit);
+      const hit = this.get(id);
+      if (hit !== undefined) held.set(id, hit);
       else {
         const result = this.pending.get(id) ?? this.enqueue(id);
         const needed = waits.get(result);
@@ -148,26 +120,59 @@ class Adjacency {
         else waits.set(result, [id]);
       }
     }
-    if (waits.size) {
-      await Promise.all([...waits].map(async ([result, needed]) => {
-        const batch = await result;
-        for (const id of needed) held.set(id, batch.get(id)!);
-      }));
+    if (!waits.size) return held;
+    await Promise.all([...waits].map(async ([result, needed]) => {
+      const batch = await result;
+      for (const id of needed) {
+        const row = batch.get(id);
+        if (row !== undefined) held.set(id, row);
+      }
+    }));
+    // Both backends return rows in request order, independent of cache history.
+    const out = new Map<string, T>();
+    for (const id of keys) if (held.has(id)) out.set(id, held.get(id)!);
+    return out;
+  }
+}
+
+class Adjacency {
+  private readonly rows: BatchedRows<Edge[]>;
+  constructor(private readonly direction: Direction, inner: GraphStore) {
+    this.rows = new BatchedRows(4096, 4096, async ids =>
+      this.group(ids, await inner.getEdgesForNodes(ids, direction)));
+  }
+
+  has(id: string): boolean { return this.rows.has(id); }
+
+  private group(ids: readonly string[], edges: Edge[]): EdgeGroups {
+    const grouped: EdgeGroups = new Map();
+    for (const id of ids) grouped.set(id, []);
+    const outgoing = this.direction === 'outgoing';
+    for (const e of edges) grouped.get(outgoing ? e.source : e.target)?.push(e);
+    for (const list of grouped.values()) {
+      list.sort((a, b) => compareEdgesCanonical(a, b, outgoing ? 'target' : 'source'));
     }
+    return grouped;
+  }
+
+  seed(ids: readonly string[], edges: Promise<Edge[]>): Promise<EdgeGroups> {
+    return this.rows.seed(ids, edges.then(result => this.group(ids, result)));
+  }
+
+  async read(ids: readonly string[], kinds?: EdgeKind[]): Promise<Edge[]> {
     const out: Edge[] = [];
-    for (const id of keys) {
-      for (const e of held.get(id)!) if (!kinds?.length || kinds.includes(e.kind)) out.push(e);
+    for (const list of (await this.rows.read(ids)).values()) {
+      for (const e of list) if (!kinds?.length || kinds.includes(e.kind)) out.push(e);
     }
     return out;
   }
 }
 
 export class BatchingStore implements GraphStore {
-  private readonly nodeMemo = new RowCache<Node>(4096, 2048);
+  private readonly nodeMemo = new BatchedRows<Node>(4096, 2048, ids => this.inner.getNodesByIds(ids));
   private readonly adjacency: Record<Direction, Adjacency>;
   private readonly fileMemo = new RowCache<FileRecord | null>(4096, 1024);
   private readonly contentMemo = new RowCache<string>(128, 65536);
-  private nodeBatch: PendingNodeBatch | null = null;
 
   constructor(private readonly inner: GraphStore) {
     this.adjacency = {
@@ -277,67 +282,8 @@ export class BatchingStore implements GraphStore {
 
   // --- node batching -------------------------------------------------------
 
-  private flushNodes(): void {
-    const batch = this.nodeBatch;
-    if (!batch) return;
-    this.nodeBatch = null;
-    if (batch.timer) clearTimeout(batch.timer);
-    const ids = [...batch.ids];
-    const settle = (fetched: Map<string, Node>, err: unknown) => {
-      for (const w of batch.waiters) {
-        if (err) {
-          w.reject(err);
-          continue;
-        }
-        const out = new Map<string, Node>();
-        for (const id of w.ids) {
-          const n = fetched.get(id) ?? this.nodeMemo.get(id);
-          if (n) out.set(id, n);
-        }
-        w.resolve(out);
-      }
-    };
-    this.inner
-      .getNodesByIds(ids)
-      .then((m) => {
-        for (const [id, n] of m) this.nodeMemo.set(id, n);
-        settle(m, null);
-      })
-      .catch((e) => settle(new Map(), e));
-  }
-
-  async getNodesByIds(ids: readonly string[]): Promise<Map<string, Node>> {
-    const hits = new Map<string, Node>();
-    const misses: string[] = [];
-    for (const id of ids) {
-      const hit = this.nodeMemo.get(id);
-      if (hit) hits.set(id, hit);
-      else misses.push(id);
-    }
-
-    let fetched: Map<string, Node> | null = null;
-    if (misses.length > 0) {
-      fetched = await new Promise<Map<string, Node>>((resolve, reject) => {
-        if (!this.nodeBatch) {
-          this.nodeBatch = { ids: new Set(), waiters: [], timer: null };
-          this.nodeBatch.timer = setTimeout(() => this.flushNodes(), BATCH_WINDOW_MS);
-        }
-        for (const id of misses) this.nodeBatch.ids.add(id);
-        this.nodeBatch.waiters.push({ ids: misses, resolve, reject });
-      });
-    }
-    // CONTRACT (matches both backends' getNodesByIds): iteration order is
-    // the REQUESTED-ids order regardless of memo state. "Hits first, misses
-    // appended" leaked fetch HISTORY into the result's order — and through
-    // Map-iterating consumers, into tool output (measured: the same explore
-    // returned different text after an unrelated query warmed the memo).
-    const out = new Map<string, Node>();
-    for (const id of ids) {
-      if (out.has(id)) continue;
-      const n = hits.get(id) ?? fetched?.get(id);
-      if (n) out.set(id, n);
-    }
-    return out;
+  getNodesByIds(ids: readonly string[]): Promise<Map<string, Node>> {
+    return this.nodeMemo.read(ids);
   }
 
   async getNodeById(id: string): Promise<Node | null> {

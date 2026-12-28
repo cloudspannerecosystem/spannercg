@@ -19,6 +19,31 @@ const wrap = (store: object) => BatchingStore.forRequest(store as GraphStore);
 const call = (source: string, target: string, line = 1): Edge => ({ source, target, kind: 'calls', line });
 
 describe('attached graph batching', () => {
+  it('joins a dispatched node read and preserves request order across overlapping batches', async () => {
+    const started = deferred<void>(), first = deferred<Map<string, { id: string }>>();
+    const fetch = vi.fn(async (ids: string[]) => {
+      if (fetch.mock.calls.length === 1) { started.resolve(); return first.promise; }
+      return new Map(ids.map(id => [id, { id }]));
+    });
+    const store = wrap({ getNodesByIds: fetch });
+    const a = store.getNodeById('a');
+    await started.promise;
+    const mixed = store.getNodesByIds(['b', 'a', 'b', 'c']);
+    first.resolve(new Map([['a', { id: 'a' }]]));
+    expect(await a).toEqual({ id: 'a' });
+    expect([...(await mixed).keys()]).toEqual(['b', 'a', 'c']);
+    expect(fetch.mock.calls.map(([ids]) => ids)).toEqual([['a'], ['b', 'c']]);
+  });
+
+  it('retries a rejected node read and does not cache an absent row', async () => {
+    const fetch = vi.fn().mockRejectedValueOnce(new Error('busy'))
+      .mockResolvedValueOnce(new Map()).mockResolvedValueOnce(new Map([['a', { id: 'a' }]]));
+    const store = wrap({ getNodesByIds: fetch });
+    await expect(store.getNodeById('a')).rejects.toThrow('busy');
+    expect(await store.getNodeById('a')).toBeNull();
+    expect(await store.getNodeById('a')).toEqual({ id: 'a' });
+  });
+
   it('coalesces through settlement and keeps all real call sites in canonical order', async () => {
     const started = deferred<void>(), first = deferred<Edge[]>();
     const fetch = vi.fn(async (ids: string[]) => {

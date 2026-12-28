@@ -147,8 +147,11 @@ export function scoreFindRelevantContext(
   const nodeCount = subgraph.nodes.size;
   const edgeCount = subgraph.edges.length;
   let verdict: PathVerdict;
-  if (subgraph.truncated) verdict = { outcome: 'unknown', reason: 'Retrieval budget reached' };
-  else if (expectedPath) verdict = verifyPath(subgraph, expectedPath, sources);
+  if (subgraph.truncated) {
+    // A returned path can still be checked without claiming complete retrieval.
+    const path = expectedPath && verifyPath(subgraph, expectedPath, sources).path;
+    verdict = { outcome: 'unknown', reason: 'Retrieval budget reached', ...(path && { path }) };
+  } else if (expectedPath) verdict = verifyPath(subgraph, expectedPath, sources);
   else verdict = { outcome: recall >= PASS_THRESHOLD ? 'pass' : 'fail' };
 
   return {

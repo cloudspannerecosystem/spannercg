@@ -93,7 +93,10 @@ describe('evidence-aware retrieval evaluation', () => {
   });
 
   it('marks truncated or unavailable evidence unknown, never a success', () => {
-    expect(score({ ...fixture(), truncated: true })).toMatchObject({ pass: false, outcome: 'unknown' });
+    const partial = score({ ...fixture(), truncated: true });
+    expect(partial).toMatchObject({ pass: false, outcome: 'unknown' });
+    expect(partial.path).toEqual(score(fixture()).path);
+    expect(score({ ...fixture(), edges: [], truncated: true }).path).toBeUndefined();
     expect(scoreFindRelevantContext('test', ['checkout'], fixture(), 2, undefined, path).outcome).toBe('unknown');
   });
 
