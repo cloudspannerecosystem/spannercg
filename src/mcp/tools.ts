@@ -756,6 +756,11 @@ export const tools: ToolDefinition[] = [
           description: 'Maximum number of files to include source code from (default: 12)',
           default: 12,
         },
+        includeConsumers: {
+          type: 'boolean',
+          description: 'With an explicit repo, show indexed references from other repositories to up to five entry symbols. Coverage depends on the published SCIP indexes.',
+          default: false,
+        },
         projectPath: projectPathProperty,
         repo: repoProperty,
       },
@@ -1790,6 +1795,15 @@ export class ToolHandler {
    * NotIndexed/PathRefusal, which {@link executeReadTool} classifies.
    */
   private async dispatchTool(toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
+    // Validate the opt-in before even the memo reset below can resolve a repo.
+    if (toolName === 'spannercg_explore' && args.includeConsumers !== undefined) {
+      if (typeof args.includeConsumers !== 'boolean') return this.errorResult('includeConsumers must be a boolean');
+      if (args.includeConsumers) {
+        const repo = this.validateString(args.repo, 'repo for includeConsumers');
+        if (typeof repo !== 'string') return repo;
+        if (!repo.trim()) return this.errorResult('includeConsumers requires an explicit, non-empty repo name.');
+      }
+    }
     // Remote serving: per-request memo hygiene (see BatchingStore.beginRequest)
     // — cross-request SEARCH memoization is output-affecting and, with the
     // local search shim, saves nothing. No-op on local backends.
@@ -2875,6 +2889,17 @@ export class ToolHandler {
       .slice(0, 5);
   }
 
+  private async buildConsumerSection(cg: CodeGraph, subgraph: Subgraph): Promise<string> {
+    const roots = this.exploreRoots(subgraph).map(({ id, filePath, name, startLine }) => ({ id, filePath, name, startLine }));
+    const heading = '**Cross-repository consumers**';
+    if (!roots.length) return heading + '\n\nNo entry symbols to check. Try a specific definition name.';
+    try {
+      const section = await this.repoRouter?.consumers(cg, roots);
+      if (section?.trim()) return section;
+    } catch { /* Keep the local answer useful even when the registry lookup fails. */ }
+    return heading + '\n\nConsumer lookup unavailable. Retry before assessing cross-repository impact.';
+  }
+
   /**
    * Get one level at a time through the normal traverser. The batching store
    * coalesces lookups in each wave across all roots and reuses warmed rows.
@@ -3085,9 +3110,13 @@ export class ToolHandler {
 
     const budget: ExploreOutputBudget = await statsPromise;
     const maxFiles = clamp((args.maxFiles as number) || budget.defaultMaxFiles, 1, 20);
+    // Capture the ranked roots before enrichment. Overlap this independent
+    // registry read with local traversal, then count it against the same cap.
+    const consumerSection = args.includeConsumers === true ? this.buildConsumerSection(cg, subgraph) : null;
 
     if (subgraph.nodes.size === 0) {
-      return this.textResult(`No relevant code found for "${query}"`);
+      const note = consumerSection ? `\n\n${await consumerSection}` : '';
+      return this.textResult(`No relevant code found for "${query}"${note}`);
     }
 
     // Graph-aware glue: findRelevantContext builds the subgraph from name/text
@@ -3803,7 +3832,8 @@ export class ToolHandler {
     lines.push('> The code below is the **verbatim source** of these files, line-numbered and byte-for-byte identical to what the Read tool returns — from your working tree where it matches the index, and from the indexed as-built copy for files not checked out here. It is NOT a summary, outline, or stale cache. Treat each block as a Read you have already performed: do not Read a file shown here.');
     lines.push('');
 
-    let totalChars = lines.join('\n').length;
+    const consumerText = consumerSection ? `${await consumerSection}\n\n` : '';
+    let totalChars = consumerText.length + lines.join('\n').length;
     let filesIncluded = 0;
     let verbatimFilesIncluded = 0;
     let symbolOnlyFilesIncluded = 0;
@@ -4469,7 +4499,7 @@ export class ToolHandler {
     // vscode explore did exactly this in the n=4 A/B). So allow a little
     // necessary overflow above the 24K budget, but hard-stop at 25K — never into
     // externalize territory.
-    const output = flow.text + lines.join('\n');
+    const output = consumerText + flow.text + lines.join('\n');
 
     const hardCeiling = Math.min(Math.round(budget.maxOutputChars * 1.5), 25000);
     let finalText: string;

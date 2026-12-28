@@ -417,6 +417,39 @@ export class RepoRouter {
     }
   }
 
+  async consumers(cg: CodeGraph, roots: { id: string; name: string; filePath: string }[]): Promise<string> {
+    const match = [...(this.requests.getStore() ?? this.handles)].find(([, handle]) => handle.cg === cg);
+    const snapshot = cg.readBounds;
+    if (!match || !snapshot) throw new RegistryUnavailableError('No matching catalog snapshot');
+    const { reg, repoId, alias } = this.registryForHandle(match[0]);
+    const { RegistryStore } = await import('../registry/registry-store');
+    const { renderConsumers } = await import('./consumers');
+    const config = fromConnectionProfile(toConnectionProfile(reg));
+    const registry = RegistryStore.open({ ...config, database: reg.database });
+    try {
+      const rows = await withTimeout(registry.consumers(repoId, roots, snapshot), LIST_TIMEOUT_MS);
+      if (alias) for (const row of rows) if (row.repo_id) row.repo_id = alias + '::' + row.repo_id;
+      // A registry match alone does not grant access to another graph.
+      return await withTimeout(renderConsumers(roots, rows, async (database, ids, sha) => {
+        if (!/^[a-z][a-z0-9_-]{0,29}$/.test(database)) return new Map();
+        const { SpannerStore } = await import('../db/spanner-store');
+        const store = SpannerStore.open({ ...config, database });
+        try {
+          await store.pinPublication(snapshot);
+          // A failed writer can leave new per-file receipts with the OLD
+          // head SHA. Reject a rewind even if the caller ID still exists.
+          if (store.readBounds !== snapshot || !store.publicationId) return new Map();
+          if (sha && await store.getMetadata('indexed_commit_sha') !== sha) return new Map();
+          return await store.getNodesByIds(ids);
+        } finally {
+          await store.close().catch(() => undefined);
+        }
+      }), LIST_TIMEOUT_MS);
+    } finally {
+      await registry.close().catch(() => undefined);
+    }
+  }
+
   private evictIdle(): void {
     const now = nowMs();
     for (const [id, h] of this.handles) {
