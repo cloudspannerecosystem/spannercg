@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-const {validate, resume, schedule} = require('../scripts/ingest-fleet.cjs');
+const {validate, resume, schedule, publication} = require('../scripts/ingest-fleet.cjs');
 
 const env = { SPANNERCG_SPANNER_DATABASE: 'shared:pool-a', SPANNERCG_REGISTRY_DATABASE: 'catalog' };
 const revisions = ['a'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)];
@@ -50,4 +50,18 @@ it('bounds concurrency, stops scheduling on failure and drains other in-flight w
   await expect(schedule(jobs, 0, run)).rejects.toThrow(/concurrency/);
   await expect(schedule(jobs, 2, run)).rejects.toThrow(/b failed/);
   expect(events).toEqual(['a','b','a committed']);
+});
+
+it('queues emulator publications in order and releases on receipt or exit', () => {
+  const granted: string[] = [];
+  const [a,b,c,d] = ['a','b','c','d'].map(id => ({postMessage: () => granted.push(id)}));
+  for (const t of [a,b,c,d]) publication(t, true);
+  publication(b, false); // Waiting worker exits.
+  expect(granted).toEqual(['a']);
+  publication(a, false); // Receipt.
+  publication(a, false); // Exit after receipt cannot grant twice.
+  expect(granted).toEqual(['a','c']);
+  publication(c, false); // Current writer exits without a receipt.
+  expect(granted).toEqual(['a','c','d']);
+  publication(d, false);
 });

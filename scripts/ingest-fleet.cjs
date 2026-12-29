@@ -9,6 +9,7 @@
 'use strict';
 const { readFileSync, realpathSync, statSync } = require('node:fs');
 const { isAbsolute } = require('node:path');
+const { once } = require('node:events');
 const { Worker, workerData, isMainThread, parentPort } = require('node:worker_threads');
 
 function validate(jobs, env) {
@@ -71,6 +72,10 @@ async function ingest({repoId, root, revisions, paths, typeScript}) {
       if (graph.snapshot.sha !== revision || [config.repoId, config.registry?.repoId].some(id => id && id !== repoId))
         throw Error('Git snapshot does not match manifest');
       const indexed = performance.now();
+      if (process.env.SPANNER_EMULATOR_HOST) {
+        parentPort.postMessage('publish');
+        await once(parentPort, 'message');
+      }
       const pushed = await graph.pushToSpanner({storeSource: true});
       const end = performance.now();
       parentPort.postMessage({repoId, revision, mode: cold ? 'cold' : 'sync', ms: end - t,
@@ -79,15 +84,31 @@ async function ingest({repoId, root, revisions, paths, typeScript}) {
   } finally { graph.close(); }
 }
 
+// One emulator database serializes writers. Queue only the push, keeping Git
+// and compiler work parallel. A receipt or worker exit hands off the permit.
+const writers = new Set();
+function publication(thread, ready) {
+  const first = writers.values().next().value;
+  if (ready) {
+    writers.add(thread);
+    if (!first) thread.postMessage('granted');
+  } else if (writers.delete(thread) && first === thread) {
+    writers.values().next().value?.postMessage('granted');
+  }
+}
+
 function worker(job) {
   return new Promise((resolve, reject) => {
     const thread = new Worker(__filename, {workerData: job, env: {...process.env, SPANNERCG_REGISTRY_REPO_ID: job.repoId}});
     let published;
     thread.on('message', row => {
+      if (row === 'publish') return publication(thread, true);
+      publication(thread, false);
       published = row.revision;
       console.log(JSON.stringify(row));
     });
     thread.once('error', reject);
+    thread.once('exit', () => publication(thread, false));
     thread.once('exit', code => code || published !== job.revisions.at(-1)
       ? reject(Error('Worker exited before completing history, code ' + code)) : resolve());
   });
@@ -106,7 +127,7 @@ async function schedule(jobs, limit, run = worker) {
   if (failure) throw failure;
 }
 
-module.exports = {validate, resume, schedule};
+module.exports = {validate, resume, schedule, publication};
 if (require.main === module) {
   if (!isMainThread) ingest(workerData).catch(e => { throw e; });
   else {
