@@ -24,7 +24,7 @@ import {
   UnresolvedReference,
 } from '../types';
 import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage } from './grammars';
-import { generateNodeId, getNodeText, getChildByField, getPrecedingDocstring } from './tree-sitter-helpers';
+import { generateNodeId, semanticIds, getNodeText, getChildByField, getPrecedingDocstring } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile } from './generated-detection';
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
@@ -414,6 +414,7 @@ export class TreeSitterExtractor {
   private valueRefScopes: Array<{ id: string; node: SyntaxNode; name: string }> = [];
   private errors: ExtractionError[] = [];
   private extractor: LanguageExtractor | null = null;
+  private readonly ids = semanticIds();
   private nodeStack: string[] = []; // Stack of parent node IDs
   // C/C++ enclosing `namespace ns { … }` names, prepended to every contained
   // symbol's qualifiedName (see visitNode). Prefix-only by design — no
@@ -1331,8 +1332,6 @@ export class TreeSitterExtractor {
       return null;
     }
 
-    const id = generateNodeId(this.filePath, kind, name, node.startPosition.row + 1);
-
     // Some grammars (e.g. Dart) model a function/method body as a *sibling* of
     // the signature node, so the declaration node's own range is just the
     // signature line. Extend endLine to the resolved body when it sits beyond
@@ -1348,7 +1347,7 @@ export class TreeSitterExtractor {
     }
 
     const newNode: Node = {
-      id,
+      id: '',
       kind,
       name,
       qualifiedName: this.buildQualifiedName(name),
@@ -1361,6 +1360,8 @@ export class TreeSitterExtractor {
       updatedAt: Date.now(),
       ...extra,
     };
+
+    const id = newNode.id = this.ids?.(newNode) ?? generateNodeId(this.filePath, kind, name, newNode.startLine);
 
     // Persist extra symbol-level modifiers (e.g. Kotlin `expect`/`actual`) onto
     // the node's decorators list so the resolver can pair multiplatform

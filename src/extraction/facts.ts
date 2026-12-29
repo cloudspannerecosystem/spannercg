@@ -10,7 +10,7 @@ import type { SqliteDatabase, SqliteStatement } from '../db/sqlite-adapter';
 import { CodeGraphPackageVersion } from '../mcp/version';
 import { LRUCache } from '../resolution/lru-cache';
 import type { ExtractionResult, Language } from '../types';
-import { EXTRACTION_VERSION } from './extraction-version';
+import { EXTRACTION_VERSION, symbolIdentity } from './extraction-version';
 import { readGrammarWasmBytes } from './grammars';
 import { getKernel, kernelRoutes, materializeKernelResult } from './kernel';
 
@@ -53,7 +53,7 @@ export class ExtractionFacts {
     const env = process.env;
     const kernel = kernelRoutes(language) ? getKernel()?.contractInfo() : undefined;
     const key = createHash('sha256').update(JSON.stringify([
-      CodeGraphPackageVersion, EXTRACTION_VERSION, await grammarKey(language), kernel?.abiVersion, kernel?.kernelVersion,
+      CodeGraphPackageVersion, symbolIdentity() ? [EXTRACTION_VERSION, symbolIdentity()] : EXTRACTION_VERSION, await grammarKey(language), kernel?.abiVersion, kernel?.kernelVersion,
       file, hash, language, frameworks, env.SPANNERCG_KERNEL, env.SPANNERCG_KERNEL_PATH, env.SPANNERCG_KERNEL_LANGS,
       env.SPANNERCG_VALUE_REFS, env.CODEGRAPH_VALUE_REFS,
       env.SPANNERCG_KERNEL_CCPP_ERROR_EXTRACT, env.CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT,

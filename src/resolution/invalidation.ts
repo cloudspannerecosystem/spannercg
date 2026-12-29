@@ -6,6 +6,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { QueryBuilder } from '../db/queries';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
+import { hashContent } from '../extraction';
 import { getParser } from '../extraction/grammars';
 import type { GitSource } from '../git-source';
 import type { FileRecord, Language } from '../types';
@@ -14,6 +15,10 @@ import { extractImportMappings, extractReExports, resolveImportPath } from './im
 import { loadProjectAliases } from './path-aliases';
 import type { ResolutionContext } from './types';
 import { loadWorkspacePackages } from './workspace-packages';
+
+const surfaceTable = `CREATE TABLE IF NOT EXISTS resolution_surfaces (
+  path TEXT PRIMARY KEY, content_hash TEXT NOT NULL, signature TEXT NOT NULL
+) WITHOUT ROWID`;
 
 function rebuild(reason: string): never {
   throw Object.assign(new Error(reason + '. Rebuild the index.'), { code: 'SPANNERCG_REBUILD_REQUIRED' });
@@ -36,6 +41,8 @@ export function recordDependencies(db: SqliteDatabase, root: string, paths?: rea
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS resolution_target ON resolution_probes(target);
       DELETE FROM resolution_probes;
+      ${surfaceTable};
+      DELETE FROM resolution_surfaces;
     `);
     const remove = db.prepare('DELETE FROM resolution_probes WHERE owner=?');
     const add = db.prepare('INSERT OR IGNORE INTO resolution_probes VALUES (?,?)');
@@ -99,7 +106,7 @@ function surface(language: Language, text: string): string | undefined {
       result += text.slice(start, body.startIndex) + '\n'.repeat(body.endPosition.row - body.startPosition.row);
       start = body.endIndex;
     }
-    return result + text.slice(start);
+    return hashContent(language + '\0' + result + text.slice(start));
   } finally { tree.delete(); }
 }
 
@@ -109,6 +116,12 @@ export function affectedFiles(db: SqliteDatabase, _root: string, changed: readon
   source?: GitSource, currentDependents?: (paths: string[]) => string[]): string[] {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='resolution_probes'").get())
     rebuild('Missing dependency index');
+  if (!changed.length) return [];
+  // Older indexes have only the probe table. Learn signatures on demand.
+  db.exec(surfaceTable);
+  const read = db.prepare('SELECT signature FROM resolution_surfaces WHERE path=? AND content_hash=?');
+  const write = db.prepare('INSERT OR REPLACE INTO resolution_surfaces VALUES (?,?,?)');
+  const forget = db.prepare('DELETE FROM resolution_surfaces WHERE path=?');
   const queries = new QueryBuilder(db);
   const reverse = db.prepare('SELECT owner FROM resolution_probes WHERE target=?');
   const importers = (p: string) => {
@@ -127,18 +140,26 @@ export function affectedFiles(db: SqliteDatabase, _root: string, changed: readon
   const affected = new Set<string>();
   const seeds: string[] = [];
   for (const p of changed) {
+    if (source && !source.fileExists(p) && queries.getFileByPath(p)) forget.run(p);
     const callers = [...queries.getDependentFilePaths(p), ...importers(p)];
     if (!callers.length) {
       if (currentDependents) seeds.push(p);
       continue;
     }
-    const language = queries.getFileByPath(p)?.language;
-    if (source && language && ['typescript','tsx','go'].includes(language) && source.fileExists(p)) {
-      const before = source.previousFile(p);
+    const file = queries.getFileByPath(p);
+    if (source && file && ['typescript','tsx','go'].includes(file.language) && source.fileExists(p)) {
+      // Learn signatures only for providers with consumers. Key against
+      // the sealed file hash so failed or skipped edits cannot bless stale facts.
+      const cached = read.get(p, file.contentHash);
+      const before = cached ? undefined : source.previousFile(p);
+      const old = cached?.signature ?? (before === undefined ? undefined : surface(file.language, before));
       const after = source.readFile(p);
-      if (before !== undefined && after !== undefined) {
-        const old = surface(language, before);
-        if (old !== undefined && old === surface(language, after)) continue;
+      if (after !== undefined) {
+        const next = surface(file.language, after);
+        if (next !== undefined) {
+          write.run(p, hashContent(after), next);
+          if (old === next) continue;
+        }
       }
     }
     seeds.push(p);

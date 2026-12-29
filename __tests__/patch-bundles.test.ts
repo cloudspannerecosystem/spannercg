@@ -24,13 +24,13 @@ function bundle(id = 'a'): Bundle {
 // Record SDK calls, retaining the production serializer, byte meter and retries.
 function fixture(...codes: number[]) {
   class Group { upsert = vi.fn(); deleteRows = vi.fn(); }
-  const write = vi.fn((_groups: Group[]) =>
-    Readable.from([{ indexes: [0], status: { code: codes.shift() ?? 0, message: 'write failed' } }]));
+  const write = vi.fn((groups: Group[]) =>
+    Readable.from([{ indexes: groups.map((_, i) => i), status: { code: codes.shift() ?? 0, message: 'write failed' } }]));
   const prior = [{ id: 'a', file_path: 'a.ts', kind: 'function', name: 'a', docstring: null }];
-  const db = { batchWriteAtLeastOnce: write, run: async ({sql}: {sql: string}) =>
-    [sql.includes('FROM nodes') ? prior : []] };
+  const read = vi.fn(async ({sql}: {sql: string}) => [sql.includes('FROM nodes') ? prior : []]);
+  const db = { batchWriteAtLeastOnce: write, run: read };
   const store: SpannerStore = Reflect.construct(SpannerStore, [{MutationGroup: Group}, {}, db, {backend: 'cloud'}]);
-  return {store, write};
+  return {store, write, read};
 }
 
 it('rejects structural edits, clamped paths and oversized groups before any write', async () => {
@@ -69,6 +69,46 @@ it('rechecks the writer fence before retrying a transient group failure', async 
   expect(write).toHaveBeenCalledOnce();
 });
 
+function plan(prior: Bundle[], removed: string[] = []): NonNullable<Parameters<SpannerStore['patchBundles']>[3]> {
+  return {prior, removed, bodyPaths: [], stats: {base: 'journal', beforeRows: 0, afterRows: 0,
+    upserts: 0, deletes: 0, auxiliary: 0, groups: 0, estimatedBytes: 0}};
+}
+
+it('charges the delta even in a large file, ignores extraction time and preserves occurrence order', async () => {
+  const {store, write, read} = fixture();
+  const before = bundle();
+  before.nodes = Array.from({length: 512}, (_, i) => ({...before.nodes[0]!, id: String(i)}));
+  before.refs = Array.from({length: 1600}, () => ({filePath: 'a.ts', fromNodeId: '0', referenceKind: 'call',
+    referenceName: 'f', line: 1, column: 0}));
+  const after = structuredClone(before);
+  for (const n of after.nodes) n.updatedAt++;
+  expect(await store.patchBundles([after], [], undefined, plan([before]))).toBe(true);
+  expect(write).not.toHaveBeenCalled();
+  [after.nodes[510], after.nodes[511]] = [after.nodes[511]!, after.nodes[510]!];
+  after.refs.pop();
+  const job = plan([before]);
+  expect(await store.patchBundles([after], [], undefined, job)).toBe(true);
+  expect(read).not.toHaveBeenCalled();
+  expect(job.stats).toMatchObject({beforeRows: 2112, afterRows: 2111, upserts: 2, deletes: 1, auxiliary: 0, groups: 1});
+  const group = write.mock.calls[0]![0][0]!;
+  expect(group.upsert.mock.calls).toEqual([['nodes', [expect.objectContaining({id:'511', file_seq:510}),
+    expect.objectContaining({id:'510', file_seq:511})]]]);
+  expect(group.deleteRows.mock.calls).toEqual([['unresolved_refs', [SpannerStore.deterministicRefId(before.refs[0]!,1599)]]]);
+});
+
+it('drains outgoing edges before packed node deletes and fences each stage before the receipt', async () => {
+  const {store, write} = fixture();
+  const a = bundle();
+  a.nodes = Array.from({length: 550}, (_, i) => ({...a.nodes[0]!, id: String(i)}));
+  a.edges = a.nodes.map(n => ({source: n.id, target: '0', kind: 'calls'}));
+  const guard = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(new Error('lost lease'));
+  await expect(store.patchBundles([], [], guard, plan([a], ['a.ts']))).rejects.toThrow('lost lease');
+  expect(write.mock.calls.map(([groups]) => groups.flatMap(g =>
+    g.deleteRows.mock.calls.map(([table, keys]) => [table, keys.length]))))
+    .toEqual([[['edges',550]], [['nodes',400],['nodes',150]]]);
+});
+
 const local = /^127\.0\.0\.1:\d+$/.test(process.env.SPANNER_EMULATOR_HOST ?? '');
 it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('patches owned keys, preserves fan-in and replays duplicate refs', async () => {
   const store = await SpannerStore.create({
@@ -102,6 +142,30 @@ it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('patches owned 
       expect(refs).toEqual(expect.arrayContaining(a.refs.map(r =>
         expect.objectContaining({...r, refId: SpannerStore.deterministicRefId(r)}))));
     }
+    // A removes its old outgoing call. B is deleted. Its replacement C
+    // calls A and the new edge must survive replay, including an SDK retry.
+    const c = bundle('c');
+    c.edges = [{source: 'c', target: 'a', kind: 'calls', line: 7}];
+    const edited = {...a, refs: a.refs.slice(0,1), edges: []};
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const job = plan([a,b], ['b.ts']);
+      expect(await store.patchBundles([edited,c], [], undefined, job)).toBe(true);
+      expect(job.stats.groups).toBe(1);
+      expect(await store.getNodeById('b')).toBeNull();
+      expect(await store.getFileByPath('b.ts')).toBeNull();
+      expect(await store.getOutgoingEdges('a')).toEqual([]);
+      expect(await store.getIncomingEdges('a')).toMatchObject(c.edges);
+      expect(await store.getUnresolvedRefs()).toHaveLength(1);
+      expect((await store.getFileContents(['a.ts'])).get('a.ts')).toBe('new');
+    }
+    // Force scoped authoritative reads and check a pure deletion.
+    const repair = plan([], ['a.ts','c.ts']);
+    delete repair.prior;
+    expect(await store.patchBundles([], [], undefined, repair)).toBe(true);
+    expect(await store.getNodeById('a')).toBeNull();
+    expect(await store.getIncomingEdges('a')).toEqual([]);
+    expect(await store.getUnresolvedRefs()).toEqual([]);
+    expect((await store.getFileContents(['a.ts'])).size).toBe(0);
   } finally {
     await store.close();
   }

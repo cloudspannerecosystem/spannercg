@@ -31,8 +31,10 @@ export class TypeScriptCalls {
   private readonly program: TS.Program;
   private readonly imports = new Map<string, Set<string>>();
   private readonly sites = new WeakMap<TS.SourceFile, Map<number, TS.CallExpression[]>>();
+  private readonly symbols = new WeakMap<TS.SourceFile, Map<string, { start: number; id: string }[]>>();
 
-  constructor(private readonly context: ResolutionContext, options: TypeScriptOptions, changed: readonly string[] = []) {
+  constructor(private readonly context: ResolutionContext, options: TypeScriptOptions, changed: readonly string[] = [],
+    previous?: TypeScriptCalls, modified: readonly string[] = []) {
     this.root = context.getProjectRoot();
     const { ts, root } = this;
     const { source, config, conditions } = options;
@@ -59,7 +61,9 @@ export class TypeScriptCalls {
     const system = { ...ts.sys, ...reads };
     const roots = [...new Set([...context.getAllFiles(), ...changed])]
       .filter(f => /\.[cm]?tsx?$/i.test(f)).map(f => path.resolve(root, f)).filter(system.fileExists);
-    source?.preload?.(roots.map(f => this.relative(f)));
+    const dirty = new Set(modified);
+    let old = previous?.program;
+    source?.preload?.(roots.filter(f => !old?.getSourceFile(f) || dirty.has(this.relative(f))).map(f => this.relative(f)));
     const file = path.resolve(root, config ?? 'tsconfig.json');
     let settings: TS.CompilerOptions = { module: ts.ModuleKind.NodeNext, target: ts.ScriptTarget.ES2022 };
     if (config || system.fileExists(file)) {
@@ -72,6 +76,16 @@ export class TypeScriptCalls {
     }
     if (conditions) settings.customConditions = [...(settings.customConditions ?? []), ...conditions];
     const host = Object.assign(ts.createCompilerHost(settings, true), reads);
+    if (old) {
+      const parse = host.getSourceFile;
+      host.getSourceFile = (file, target, error, fresh) => {
+        const prior = !fresh && !dirty.has(this.relative(file)) && old?.getSourceFile(file);
+        return prior && !('redirectInfo' in prior) ? prior : parse(file, target, error, fresh);
+      };
+      // A new path can shadow a previously resolved module. Re-probe imports
+      // even on reused ASTs, keeping this revision's complete reverse graph.
+      host.hasInvalidatedResolutions = () => true;
+    }
     const cache = ts.createModuleResolutionCache(root, host.getCanonicalFileName, settings);
     host.resolveModuleNameLiterals = (names, fileName, redirect, opts, sf) => {
       const results = names.map(name => ts.resolveModuleName(name.text, fileName, opts, host, cache, redirect,
@@ -88,7 +102,8 @@ export class TypeScriptCalls {
       source?.preload?.(targets);
       return results;
     };
-    this.program = ts.createProgram(roots, settings, host);
+    this.program = ts.createProgram(roots, settings, host, old);
+    old = undefined; // the host must not retain the chain of earlier programs
   }
 
   private relative(file: string): string {
@@ -154,12 +169,19 @@ export class TypeScriptCalls {
     const arrow = init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init));
     const from = (arrow ? init : declaration).getStart(file);
     const to = arrow ? from : name.getStart(file);
-    const lines = file.getLineStarts();
-    const targets = this.context.getNodesInFile(relative).filter(n => {
-      const start = lines[n.startLine - 1]! + n.startColumn;
-      return n.name === name.text && n.kind !== 'file' && n.kind !== 'import' && from <= start && start <= to;
-    });
-    return targets.length === 1
+    let byName = this.symbols.get(file);
+    if (!byName) {
+      byName = new Map();
+      const lines = file.getLineStarts();
+      for (const n of this.context.getNodesInFile(relative)) {
+        if (n.kind === 'file' || n.kind === 'import') continue;
+        if (!byName.has(n.name)) byName.set(n.name, []);
+        byName.get(n.name)!.push({ start: lines[n.startLine - 1]! + n.startColumn, id: n.id });
+      }
+      this.symbols.set(file, byName);
+    }
+    const targets = byName.get(name.text)?.filter(n => from <= n.start && n.start <= to);
+    return targets?.length === 1
       ? { original: ref, targetNodeId: targets[0]!.id, confidence: 1, resolvedBy: 'typescript' } : null;
   }
 }

@@ -235,20 +235,34 @@ export class ReferenceResolver {
   private frameworks: FrameworkResolver[] = [];
   private tsOptions?: TypeScriptOptions;
   private tsCalls?: TypeScriptCalls;
+  private previousCalls?: TypeScriptCalls;
 
-  setTypeScript(options?: TypeScriptOptions): void {
+  // Only a sealed Git transition supplies a complete delta (including
+  // non-indexed dependencies) and matching compiler options and typings.
+  setTypeScript(options?: TypeScriptOptions, continuous = false): void {
     this.tsOptions = options;
+    const reuse = continuous && options && this.git;
+    if (reuse && !reuse.changed.length) return;
+    this.previousCalls = reuse ? this.tsCalls : undefined;
     this.tsCalls = undefined;
   }
 
+  private compiler(roots: readonly string[] = []): TypeScriptCalls {
+    if (!this.tsCalls) {
+      this.tsCalls = new TypeScriptCalls(this.context, this.tsOptions!, roots, this.previousCalls, this.git?.changed);
+      this.previousCalls = undefined;
+    }
+    return this.tsCalls;
+  }
+
   typeScriptImports(): Iterable<[string,string]> {
-    return this.tsOptions ? (this.tsCalls ??= new TypeScriptCalls(this.context, this.tsOptions)).importPairs() : [];
+    return this.tsOptions ? this.compiler().importPairs() : [];
   }
 
   typeScriptDependents(changed: readonly string[]): string[] {
     if (!this.tsOptions || !changed.length) return [];
     const roots = this.git ? changed.filter(p => this.git!.fileExists(p)) : changed;
-    return (this.tsCalls ??= new TypeScriptCalls(this.context, this.tsOptions, roots)).dependents(changed);
+    return this.compiler(roots).dependents(changed);
   }
 
   // Chained static-factory/fluent call refs the first pass couldn't resolve,
@@ -914,7 +928,7 @@ export class ReferenceResolver {
    */
   resolveOne(ref: UnresolvedRef): ResolvedRef | null {
     if (this.tsOptions && ref.referenceKind === 'calls' && (ref.language === 'typescript' || ref.language === 'tsx')) {
-      return (this.tsCalls ??= new TypeScriptCalls(this.context, this.tsOptions)).resolve(ref);
+      return this.compiler().resolve(ref);
     }
     // Skip built-in/external references
     if (this.isBuiltInOrExternal(ref)) {

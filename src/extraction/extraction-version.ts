@@ -30,3 +30,6 @@
  * in the product is load-bearing").
  */
 export const EXTRACTION_VERSION = 25;
+
+/** Empty for legacy indexes. Changing schemes requires a clean rebuild. */
+export const symbolIdentity = () => process.env.SPANNERCG_STABLE_IDS === '1' ? 'semantic-v1' : '';

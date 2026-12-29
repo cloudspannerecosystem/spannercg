@@ -18,6 +18,7 @@
  *
  * Incremental by construction: the remote `files` table's content hashes are
  * diffed against the local ones, and only changed/removed files transfer.
+ * Claimed Git deltas patch exact owner keys. Reconciliation works as follows.
  *   1. deleteFiles(changed ∪ removed)   — cascades outgoing edges, cleans
  *      incoming cross-file edges into the doomed nodes
  *   2. storeFileBundles(changed)        — three-stage flush
@@ -37,7 +38,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Node, Edge, FileRecord, type GraphStats } from '../types';
 import type { QueryBuilder } from './queries';
-import { SpannerStore } from './spanner-store';
+import { SpannerStore, type PatchStats } from './spanner-store';
+import { symbolIdentity } from '../extraction/extraction-version';
 import { shouldStoreSource, type SpannerBackendConfig } from './spanner-config';
 import { tlog } from '../ui/timing-log';
 import { validatePathWithinRoot } from '../utils';
@@ -48,6 +50,7 @@ interface RawSqlite {
 }
 
 export interface PushResult {
+  patch?: PatchStats;
   filesPushed: number;
   filesDeleted: number;
   edgesRestored: number;
@@ -130,14 +133,16 @@ export function gitHead(projectRoot: string): string | null {
 let cachedExtractorVersion: string | null = null;
 /** package.json version — the extractor-logic component of the push fingerprint. */
 export function extractorVersion(): string {
-  if (cachedExtractorVersion !== null) return cachedExtractorVersion;
-  try {
-    cachedExtractorVersion =
-      (JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'package.json'), 'utf8')) as { version?: string }).version ?? '';
-  } catch {
-    cachedExtractorVersion = '';
+  const identity = symbolIdentity();
+  if (cachedExtractorVersion === null) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'package.json'), 'utf8'));
+      cachedExtractorVersion = pkg.version ?? '';
+    } catch {
+      cachedExtractorVersion = '';
+    }
   }
-  return cachedExtractorVersion;
+  return identity && cachedExtractorVersion ? cachedExtractorVersion + '/' + identity : cachedExtractorVersion ?? '';
 }
 
 /** A file's unresolved-reference rows (pending AND failed), for the push. */
@@ -156,8 +161,9 @@ function loadFileRefs(raw: RawSqlite, filePath: string): Array<Record<string, un
         status: (r.status as string) ?? 'pending',
         nameTail: (r.name_tail as string) ?? '',
       }));
-  } catch {
-    return [];
+  } catch (err) {
+    if (err instanceof Error && /no such table: unresolved_refs/i.test(err.message)) return [];
+    throw err; // A failed read cannot prove that all previously stored refs disappeared.
   }
 }
 
@@ -283,15 +289,29 @@ export async function pushGraphToSpanner(opts: {
   // Unclaimed writers can change files without advancing the registry epoch.
   if (!pending) await store.setMetadata('push_manifest_job', '');
 
-  // A continuous claimed journal covers *all* changed owners. Patch only
-  // small updates with a known base. Structural edits use cascade + restore.
-  if (pending && !shard && diff.paths && !removed.length && allChanged.length <= 16 &&
-      allChanged.every(p => remoteByPath.has(p)) && store.patchBundles) {
+  // Only a continuous claimed journal covers every owner of changed
+  // incoming edges. A missing bundle receipt requires scoped remote reads.
+  let patch: PatchStats | undefined;
+  if (pending && !shard && diff.paths && store.patchBundles && (diff.stage ||
+      (!removed.length && allChanged.length <= 16 && allChanged.every(p => remoteByPath.has(p))))) {
     const bundles = allChanged.map(bundleReader(raw, diff));
+    const existing = new Set([...allChanged.filter(p => remoteByPath.has(p)), ...removed]);
+    let prior = diff.stage && diff.prior?.([...existing]);
+    if (prior && (prior.length !== existing.size || prior.some(({file}) => {
+      const r = remoteByPath.get(file.path);
+      return !existing.has(file.path) || !r || computeFingerprint(r.contentHash, r.extractorVersion, r.scipDocHash) !==
+        computeFingerprint(file.contentHash, file.extractorVersion, file.scipDocHash);
+    }) || new Set(prior.map(b => b.file.path)).size !== existing.size)) prior = undefined;
+    const bodyPaths = prior && opts.git ? allChanged.filter(p =>
+      remoteByPath.get(p)?.contentHash !== diff.localByPath.get(p)?.contentHash) : allChanged;
     const bodies = shouldStoreSource(projectRoot, storeSource)
-      ? readBodies(projectRoot, allChanged, diff.localByPath, opts.git) : [];
-    if (await store.patchBundles(bundles, bodies, beforeSlab)) {
-      return { filesPushed: allChanged.length, filesDeleted: 0, unchanged, edgesRestored: 0, splitPointsAdded: 0 };
+      ? readBodies(projectRoot, bodyPaths, diff.localByPath, opts.git) : [];
+    if (diff.stage) patch = {base: prior ? 'journal' : 'remote', beforeRows: 0, afterRows: 0, upserts: 0,
+      deletes: 0, auxiliary: 0, estimatedBytes: 0, groups: 0};
+    if (await store.patchBundles(bundles, bodies, beforeSlab ?? opts.beforeDelete,
+      patch && {prior, removed, bodyPaths, stats: patch})) {
+      diff.stage?.(bundles);
+      return { filesPushed: allChanged.length, filesDeleted: removed.length, unchanged, edgesRestored: 0, splitPointsAdded: 0, patch };
     }
   }
 
@@ -438,13 +458,17 @@ export async function pushGraphToSpanner(opts: {
   // filesDeleted reports files REMOVED FROM DISK — a user fact. Changed
   // files' stale remote copies (also in toDelete) are internal bookkeeping
   // and made a plain edit read as "removed 1 file" in the summary.
-  return { filesPushed: myChanged.length, filesDeleted: removed.filter(inMyShard).length, edgesRestored, unchanged: unchanged + diff.allChanged.length - allChanged.length, splitPointsAdded };
+  return { ...(patch && {patch}), filesPushed: myChanged.length, filesDeleted: removed.filter(inMyShard).length, edgesRestored, unchanged: unchanged + diff.allChanged.length - allChanged.length, splitPointsAdded };
 }
+
+export type FileBundle = Parameters<SpannerStore['storeFileBundles']>[0][number];
 
 /** Everything the push decides from, computed once. Shared by the
  *  single-process push and the multi-process orchestrator (whose workers
  *  receive explicit path lists and must NOT re-diff per bucket). */
 export interface PushDiff {
+  prior?: (paths: string[]) => FileBundle[] | undefined;
+  stage?: (bundles: FileBundle[]) => void;
   fanIn?: import('./push-manifest').FanInDelta[];
   /** Restricted inventory (including deletes). Undefined means a full reconcile. */
   paths?: readonly string[];
@@ -592,7 +616,7 @@ export async function pushFileSlabs(
   raw: RawSqlite,
   store: SpannerStore,
   paths: string[],
-  ctx: Pick<PushDiff, 'localByPath' | 'scipHashByPath' | 'version'>,
+  ctx: Pick<PushDiff, 'localByPath' | 'scipHashByPath' | 'version' | 'stage'>,
   collectNodeIds?: Set<string>,
   beforeSlab?: () => Promise<void>
 ): Promise<void> {
@@ -614,6 +638,7 @@ export async function pushFileSlabs(
     const slab = slabPaths.map(read);
     if (collectNodeIds) for (const b of slab) for (const n of b.nodes) collectNodeIds.add(n.id);
     await store.storeFileBundles(slab);
+    ctx.stage?.(slab);
   }
 }
 

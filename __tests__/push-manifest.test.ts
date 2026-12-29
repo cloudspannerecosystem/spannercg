@@ -340,3 +340,72 @@ it.each(['safe','dirty','mixed','receipt','positive','dangling','other','recover
     expect(store.insertEdges).toHaveBeenCalledWith([expect.objectContaining({source:'old',target:'replacement',metadata:{confidence:1}})]);
   }
 });
+
+it('reads the acknowledged Git bundle only across a verified publication and rejects corrupt payloads', async () => {
+  const graph = {
+    getAllFiles: async () => [],
+    getFilesByPaths: async () => new Map(),
+  } as unknown as SpannerStore;
+  const publish = async (job: typeof next) => {
+    const manifest = beginPushManifest(db, {...job, git: true});
+    const diff = await computePushDiff(db, queries, graph, manifest.paths, manifest.owners);
+    manifest.bind!(diff);
+    return {diff, manifest};
+  };
+  const {diff,manifest} = await publish(next);
+  const file = queries.getFileByPath('changed')!;
+  const sent = {file, nodes: [], refs: [], edges: []};
+  diff.allChanged = [file.path];
+  diff.stage!([sent]);
+  expect(db.prepare('SELECT count(*) n FROM push_images').get().n).toBe(0);
+  db.exec("UPDATE files SET content_hash='new' WHERE path='changed'");
+  manifest.commit!();
+  const nextPush = await publish(third);
+  expect(nextPush.diff.prior!([file.path])).toEqual([sent]);
+  expect(nextPush.diff.prior!([file.path,'absent'])).toBeUndefined();
+  db.exec("UPDATE push_images SET digest='bad'");
+  expect(nextPush.diff.prior!([file.path])).toBeUndefined();
+  nextPush.manifest.commit!();
+  expect(db.prepare('SELECT count(*) n FROM push_images').get().n).toBe(0);
+});
+
+it('never publishes a late Git image after takeover or a broken base', async () => {
+  const graph = {getAllFiles: async () => []} as unknown as SpannerStore;
+  const bind = async (job: typeof next) => {
+    const m = beginPushManifest(db, {...job, target: 'git', git: true});
+    const diff = await computePushDiff(db, queries, graph);
+    m.bind!(diff);
+    diff.stage!([{file: queries.getFileByPath('old')!,nodes:[],refs:[],edges:[]}]);
+    return m;
+  };
+  const abandoned = await bind(next);
+  db.exec("UPDATE files SET content_hash='winner' WHERE path='old'");
+  const winner = await bind(third);
+  winner.commit!();
+  abandoned.commit!();
+  const fourth = {...third, target: 'git', git: true, epoch: 4, jobId: 'four', priorJob: 'three', priorSha: 'c'};
+  const manifest = beginPushManifest(db, fourth);
+  const diff = await computePushDiff(db, queries, {getFilesByPaths: async () => new Map()} as unknown as SpannerStore, manifest.paths);
+  manifest.bind!(diff);
+  expect(diff.prior!(['old'])![0]!.file.contentHash).toBe('winner');
+  manifest.commit!();
+  expect(beginPushManifest(db, {...fourth,epoch:5,priorJob:'lost'}).paths).toBeUndefined();
+  expect(db.prepare('SELECT count(*) n FROM push_images').get().n).toBe(0);
+});
+
+it('prefetches registry keys without issuing a write before the transition and fence', async () => {
+  const {prepareRegistryPush} = await import('../src/registry/registry-push');
+  const graph = {getAllFiles: async () => []} as unknown as SpannerStore;
+  const diff = await computePushDiff(db, queries, graph);
+  const trace: string[] = [];
+  const store = {
+    getRegistryFiles: async () => new Map(),
+    getExistingSymbolKeys: async () => { trace.push('read'); },
+    pushFileBundles: async (...args: any[]) => { await args.at(-1)(); trace.push('write'); },
+  } as unknown as RegistryStore;
+  const write = await prepareRegistryPush({raw:db, queries, diff, store, repoId:'org/repo', graphDatabase:'a',
+    beforeRequest: async () => { throw Error('fenced'); }});
+  expect(trace).toEqual(['read']);
+  await expect(write()).rejects.toThrow('fenced');
+  expect(trace).toEqual(['read']);
+});

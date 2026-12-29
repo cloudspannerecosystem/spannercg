@@ -74,7 +74,7 @@ import { GraphTraverser, GraphQueryManager } from './graph';
 import { ContextBuilder, createContextBuilder } from './context';
 import { Mutex, FileLock } from './utils';
 import { FileWatcher, WatchOptions, PendingFile, LockUnavailableError } from './sync';
-import { EXTRACTION_VERSION } from './extraction/extraction-version';
+import { EXTRACTION_VERSION, symbolIdentity } from './extraction/extraction-version';
 import { getCodeGraphDir } from './directory';
 import { deriveProjectNameTokens } from './search/query-utils';
 import { CodeGraphPackageVersion } from './mcp/version';
@@ -173,6 +173,17 @@ function hasScipInput(p: IndexOptions['scipIndexPath']): p is string | string[] 
   return Array.isArray(p) ? p.length > 0 : Boolean(p);
 }
 
+/** A legacy graph has no identity stamp. Only an empty index may switch. */
+function checkIdentity(queries: QueryBuilder, initialize = false): void {
+  const target = symbolIdentity();
+  if ((queries?.getMetadata?.('symbol_identity') || '') === target) return;
+  if (!initialize || queries.getAllFilePaths().length) {
+    throw Object.assign(new Error('Symbol identity changed. Clear and rebuild the index.'),
+      { code: 'SPANNERCG_REBUILD_REQUIRED' });
+  }
+  queries.setMetadata('symbol_identity', target);
+}
+
 /**
  * Main SpannerCG class
  *
@@ -187,6 +198,7 @@ export class CodeGraph {
   private store!: GraphStore;
   private projectRoot: string;
   private snapshot?: GitSource;
+  private snapshotInputs?: string;
   get gitStats() { return this.snapshot?.stats; }
   // Assigned via wireLayers() from the constructor (and again on reopen) — the
   // `!` tells TS these are definitely set even though the assignment is one
@@ -643,6 +655,7 @@ export class CodeGraph {
   // revision, publish partial rows or reuse an invalidated object map.
   private startRevision(options: IndexOptions, fresh: boolean) {
     const prior = this.queries.getMetadata('git_revision');
+    checkIdentity(this.queries, fresh);
     if (options.git && hasScipInput(options.scipIndexPath)) {
       throw Error('A local SCIP artifact cannot be verified against a Git object snapshot.');
     }
@@ -659,10 +672,13 @@ export class CodeGraph {
     }
     if (spec) this.queries.setMetadata('git_revision', 'pending');
     else if (prior) this.queries.setMetadata('git_revision', '');
-    const source = spec ? new GitSource(this.projectRoot, spec, fresh ? undefined : prior!, this.snapshot) : undefined;
+    // Another writer may have rebuilt this SHA with different visibility or typings.
+    const warm = !fresh && this.snapshotInputs === signature && this.snapshot?.sha === prior ? this.snapshot : undefined;
+    this.snapshotInputs = undefined;
+    const source = spec ? new GitSource(this.projectRoot, spec, fresh ? undefined : prior!, warm) : undefined;
     this.snapshot = this.resolver.git = this.orchestrator.git = source;
     this.resolver.setTypeScript(options.typeScript && (source
-      ? { ...options.typeScript, source: source.compilerSource() } : options.typeScript));
+      ? { ...options.typeScript, source: source.compilerSource() } : options.typeScript), !!warm);
     if (fresh && (source || options.typeScript || inputs)) {
       this.queries.setMetadata('git_inputs', source || options.typeScript ? signature : '');
     }
@@ -671,9 +687,12 @@ export class CodeGraph {
   }
 
   private finishRevision(source: GitSource, touched?: readonly string[]) {
-    recordDependencies(this.db.getDb(), this.projectRoot, touched, source, this.resolver.typeScriptImports());
+    if (!touched || touched.length) {
+      recordDependencies(this.db.getDb(), this.projectRoot, touched, source, this.resolver.typeScriptImports());
+    }
     if (!touched) this.queries.setMetadata('git_frameworks', this.orchestrator.frameworkInputs());
     this.queries.setMetadata('git_revision', source.sha);
+    this.snapshotInputs = this.queries.getMetadata('git_inputs') ?? undefined;
   }
 
   /**
@@ -1026,6 +1045,7 @@ export class CodeGraph {
         return { success: false, filesIndexed: 0, filesSkipped: 0, filesErrored: 0, nodesCreated: 0, edgesCreated: 0, errors: [{ message: 'Could not acquire file lock - another process may be indexing', severity: 'error' as const }], durationMs: 0 };
       }
       try {
+        checkIdentity(this.queries, true);
         return this.orchestrator.indexFiles(filePaths);
       } finally {
         this.fileLock.release();
@@ -2426,6 +2446,7 @@ export class CodeGraph {
     if (this.attachMode) {
       throw new Error('This clone is attached (read-only) — push runs from a writer clone.');
     }
+    checkIdentity(this.queries);
     const target = await resolveWriterTarget(this.projectRoot);
     if (!target) {
       throw new Error(
@@ -2480,7 +2501,7 @@ export class CodeGraph {
     // wraps every remote write; local stages ran unclaimed because they
     // have zero remote residue by design.
     const { RegistryStore } = await import('./registry/registry-store');
-    const { pushRegistry } = await import('./registry/registry-push');
+    const { prepareRegistryPush } = await import('./registry/registry-push');
     const { JobLedger, HeartbeatRunner, newJobId } = await import('./registry/job-ledger');
     const { gitHead, computePushDiff, clearPublishedDirtySet, publishPushMetadata } = await import('./db/spanner-push');
     const { testSeam } = await import('./registry/test-seams');
@@ -2616,7 +2637,9 @@ export class CodeGraph {
       stage = 'PUSH_GRAPH';
       const tDiff = Date.now();
       const manifest = beginPushManifest(raw, {
-        target: JSON.stringify([placement, regCfg]), jobId: handle.jobId, epoch: myEpoch, targetSha, priorJob,
+        target: JSON.stringify([placement, regCfg, this.snapshot ? this.queries.getMetadata('git_inputs') : null,
+          storeSource, process.env.SPANNERCG_MAX_STORED_CONTENT_BYTES]),
+        git: !!this.snapshot, jobId: handle.jobId, epoch: myEpoch, targetSha, priorJob,
         priorSha: claim.adopted || claim.plannedHeal.length || Number(registered?.writer_epoch) !== myEpoch - 1
           ? null : checkpointSha,
       });
@@ -2628,6 +2651,7 @@ export class CodeGraph {
       const diff = await computePushDiff(raw, this.queries, this.spannerStore, manifest.paths,
         [...(this.snapshot && !manifest.paths ? this.queries.getAllFilePaths() : manifest.owners ?? []), ...recover]);
       diff.fanIn = manifest.fanIn;
+      manifest.bind?.(diff);
       tlog(`[push-timing] remote inventory + diff: ${Date.now() - tDiff}ms (${diff.remoteByPath.size} remote files)`);
       const tPlan = Date.now();
       // Stage-one nodes or references may exist without a file marker, even
@@ -2644,16 +2668,16 @@ export class CodeGraph {
         await this.spannerStore.deleteFiles(orphans);
       }
 
-      // Prefetch the registry receipts inventory concurrently with the
-      // graph push — this job holds the claim, receipts only advance, and
-      // the pull cost (~1 min at IntelliJ) otherwise sits on the critical
-      // path of the PUSH_REGISTRY stage.
-      const tReceipts = Date.now();
-      const receiptsPromise = regStore.getRegistryFiles(regCfg.repoId, diff.paths).then((rows) => {
-        tlog(`[push-timing] registry receipts pull: ${Date.now() - tReceipts}ms (${rows.size} rows, concurrent with graph push)`);
-        return rows;
+      // Only reads overlap. Registry writes still require PUSH_REGISTRY.
+      // Keep large full reconciliations streamed after the graph phase.
+      const receiptsPromise = regStore.getRegistryFiles(regCfg.repoId, diff.paths);
+      const registry = () => prepareRegistryPush({
+        raw, queries: this.queries, store: regStore, repoId: regCfg.repoId,
+        graphDatabase: cfg.database, beforeRequest: registryGuard, diff,
+        receiptsPromise,
       });
-      receiptsPromise.catch(() => undefined); // observed later; never unhandled
+      const prepared = this.snapshot && diff.paths ? registry() : undefined;
+      (prepared ?? receiptsPromise).catch(() => undefined);
 
       // Reuse the diff computed for plan persistence above — recomputing it
       // inside pushGraphToSpanner doubled the full remote inventory pull
@@ -2672,12 +2696,8 @@ export class CodeGraph {
       await testSeam('between-pushes', this.projectRoot);
       stage = 'PUSH_REGISTRY';
       if (!(await ledger.transition(handle, 'PUSH_GRAPH', 'PUSH_REGISTRY'))) throw new Error('fenced before PUSH_REGISTRY');
-      result.registry = await pushRegistry({
-        raw, queries: this.queries, store: regStore,
-        repoId: regCfg.repoId, graphDatabase: cfg.database,
-        beforeRequest: registryGuard,
-        receiptsPromise, diff,
-      });
+      const writeRegistry = await (prepared ?? registry());
+      result.registry = await writeRegistry();
 
       // Publish only while we still own the graph. A crash before the ledger
       // commit leaves no matching local checkpoint and forces a full diff.

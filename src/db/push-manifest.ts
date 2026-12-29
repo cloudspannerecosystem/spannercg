@@ -6,6 +6,9 @@
  * https://opensource.org/licenses/MIT.
  */
 
+import { createHash } from 'node:crypto';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import type { FileBundle, PushDiff } from './spanner-push';
 import type { SqliteDatabase } from './sqlite-adapter';
 import { computeFingerprint, extractorVersion, MAX_MANIFEST_PATHS } from './spanner-push';
 import { tlog } from '../ui/timing-log';
@@ -21,6 +24,7 @@ interface Publication {
   targetSha: string | null;
   priorSha: string | null;
   priorJob: string | null;
+  git?: boolean;
 }
 
 /**
@@ -33,6 +37,7 @@ export function beginPushManifest(db: SqliteDatabase, pub: Publication): {
   paths?: string[];
   owners?: string[];
   fanIn?: FanInDelta[];
+  bind?: (diff: PushDiff) => void;
   commit?: () => void;
 } {
   const version = extractorVersion();
@@ -128,6 +133,59 @@ export function beginPushManifest(db: SqliteDatabase, pub: Publication): {
       db.prepare("UPDATE push_manifest SET token=? WHERE path<>'' AND token IS NOT NULL").run(pub.jobId);
       db.exec("DELETE FROM push_manifest WHERE path='' OR token IS NULL");
       db.prepare("INSERT INTO push_manifest VALUES('', ?)").run(pub.jobId);
+      // Keep the exact rows sent, never a later view of mutable SQLite.
+      // The marker for this job is still uncommitted. A crash, stale writer
+      // or missing entry makes the next writer read the authoritative rows.
+      if (pub.git) {
+        db.exec('CREATE TABLE IF NOT EXISTS push_images(path TEXT PRIMARY KEY, payload BLOB, digest TEXT)');
+        if (!paths) db.exec('DELETE FROM push_images');
+      }
+      let saveImages: (() => void) | undefined;
+      const bind = (diff: PushDiff) => {
+        if (!pub.git) return;
+        const digest = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
+        const read = db.prepare('SELECT payload,digest FROM push_images WHERE path=?');
+        if (paths && diff.paths) diff.prior = keys => {
+          const prior: FileBundle[] = [];
+          let bytes = 0;
+          try {
+            for (const key of keys) {
+              const row = read.get(key);
+              if (!row || digest(row.payload) !== row.digest) return;
+              const json = inflateRawSync(row.payload, {maxOutputLength: 16 << 20});
+              if ((bytes += json.length) > (32 << 20)) return;
+              const image = JSON.parse(json.toString());
+              if (image.file.path !== key) return;
+              prior.push(image);
+            }
+            return prior;
+          } catch { return; }
+        };
+        const staged = new Map<string, Buffer>();
+        let bytes = 0;
+        diff.stage = bundles => {
+          for (const b of bundles) {
+            if (bytes >= (16 << 20) || staged.size >= 256) break;
+            if (b.nodes.length + b.refs.length + b.edges.length > 65_536) continue;
+            const json = JSON.stringify(b);
+            if (Buffer.byteLength(json) > (16 << 20)) continue;
+            const data = deflateRawSync(json, {level: 1});
+            if (data.length > 512 * 1024) continue;
+            staged.set(b.file.path, data);
+            bytes += data.length;
+          }
+        };
+        saveImages = () => {
+          // Evict every touched owner, even when the fallback restored it
+          // without a full upload. Missing images cost reads, never guesses.
+          const drop = db.prepare('DELETE FROM push_images WHERE path=?');
+          if (paths && !diff.paths) db.exec('DELETE FROM push_images');
+          if (diff.paths) for (const path of [...diff.allChanged, ...diff.removed]) drop.run(path);
+          const put = db.prepare('INSERT OR REPLACE INTO push_images VALUES(?,?,?)');
+          for (const [path, data] of staged) put.run(path, data, digest(data));
+          db.exec('DELETE FROM push_images WHERE rowid IN (SELECT rowid FROM push_images ORDER BY rowid DESC LIMIT -1 OFFSET 256)');
+        };
+      };
       const commit = () => {
         try {
           db.transaction(() => {
@@ -136,13 +194,14 @@ export function beginPushManifest(db: SqliteDatabase, pub: Publication): {
             const saved = db.prepare("UPDATE push_manifest SET token=? WHERE path='' AND token=?")
               .run(key(pub.epoch, pub.targetSha, pub.jobId), pub.jobId);
             if (!saved.changes) return;
+            saveImages?.();
             db.exec(`INSERT INTO push_manifest(path,token) SELECT DISTINCT path,'dirty' FROM push_net WHERE true
               ON CONFLICT(path) DO UPDATE SET token='dirty';`);
             db.prepare("DELETE FROM push_manifest WHERE path<>'' AND token=?").run(pub.jobId);
           })();
         } catch { tlog('[push-timing] local checkpoint unavailable; next push will reconcile'); }
       };
-      return { paths, owners, commit, fanIn: paths && fanIn.length <= MAX_MANIFEST_PATHS ? fanIn : undefined };
+      return { paths, owners, bind, commit, fanIn: paths && fanIn.length <= MAX_MANIFEST_PATHS ? fanIn : undefined };
     })();
   } catch {
     tlog('[push-timing] change journal unavailable; using full reconciliation');

@@ -316,6 +316,20 @@ function unpackSearchRows(rows: { search_row_v1: string | null }[]): ShimNodeRow
 /** Edge projection: the interleave parent-key column `id` IS the source. */
 const EDGE_COLS = 'id AS source, target, kind, line, col, provenance, metadata';
 
+/** Logical graph row counts include cascades. Auxiliary rows cover file
+ * markers, source bodies and vocabulary. Bytes are estimated before retries. */
+export interface PatchStats {
+  base: 'journal' | 'remote';
+  beforeRows: number;
+  afterRows: number;
+  upserts: number;
+  deletes: number;
+  auxiliary: number;
+  estimatedBytes: number;
+  groups: number;
+  fallback?: string;
+}
+
 export class SpannerStore implements GraphStore {
   /**
    * Set once a closed-subgraph prefetch has overflowed its size cap, so later
@@ -2431,10 +2445,16 @@ export class SpannerStore implements GraphStore {
    * and bound bytes separately. Indexed cascades have unknown fan-out, so
    * node deletes must never go through this packer.
    */
-  private async upsertStage(tables: Partial<Record<
+  private async upsertStage(tables: Parameters<SpannerStore['upsertGroups']>[0]): Promise<void> {
+    const groups = this.upsertGroups(tables);
+    const parallelism = SpannerStore.envConcurrency('SPANNERCG_BATCHWRITE_CONCURRENCY', 1);
+    await this.batchWrite(groups, Math.ceil(groups.length / parallelism));
+  }
+
+  private upsertGroups(tables: Partial<Record<
     'nodes' | 'edges' | 'unresolved_refs' | 'name_segment_vocab' | 'files' | 'file_contents',
     Record<string, unknown>[]
-  >>): Promise<void> {
+  >>): SpannerMutationGroup[] {
     const parallelism = SpannerStore.envConcurrency('SPANNERCG_BATCHWRITE_CONCURRENCY', 1);
     const maxBytes = Math.min(resolveByteBudget(), 2 * 1024 * 1024);
     const overhead = 128 + Buffer.byteLength(this.repoId ?? '');
@@ -2465,15 +2485,14 @@ export class SpannerStore implements GraphStore {
       }
     }
     flush();
-    await this.batchWrite(groups, Math.ceil(groups.length / parallelism));
+    return groups;
   }
 
-  // Only explicit keys with bounded secondary-index work. Node deletions
-  // cascade to an unbounded number of indexed edges and stay separate.
-  private deleteGroups(table: 'edges' | 'unresolved_refs' | 'files',
+  // Node keys are only safe here after draining all their outgoing edges.
+  private deleteGroups(table: 'edges' | 'unresolved_refs' | 'files' | 'nodes' | 'file_contents',
     keys: Parameters<SpannerMutationGroup['deleteRows']>[1]): SpannerMutationGroup[] {
     const overhead = 128 + Buffer.byteLength(this.repoId ?? '');
-    return chunkByBudget(keys, k => estimateUtf8Bytes(k) + overhead, 1024, Math.min(resolveByteBudget(), 2 * 1024 * 1024))
+    return chunkByBudget(keys, k => estimateUtf8Bytes(k) + overhead, table === 'nodes' ? 400 : 1024, Math.min(resolveByteBudget(), 2 * 1024 * 1024))
       .map(slice => this.group(g => g.deleteRows(table, slice)));
   }
 
@@ -2764,70 +2783,154 @@ export class SpannerStore implements GraphStore {
     return {nodes, vocab, refs, edges, files: bundles.map(b => SpannerStore.fileToRow(b.file, b.nodes.length))};
   }
 
-  /** A small edit with stable node keys needs no cascades. Compare the
-   * actual remote rows, including edge payloads and duplicate references.
-   * Surviving incoming edges are owned by their source, never torn down. */
+  /** The claimed path has every changed owner (including incoming edges)
+   * in the durable recovery plan. A direct unclaimed call can only patch
+   * stable node sets, as it cannot prove coverage of other owners. */
   async patchBundles(
     bundles: Parameters<SpannerStore['storeFileBundles']>[0],
     bodies: Array<{path: string; content: string; contentHash: string}>,
-    guard?: () => Promise<void>
+    guard?: () => Promise<void>,
+    plan?: { prior?: Parameters<SpannerStore['storeFileBundles']>[0]; removed: string[];
+      bodyPaths: string[]; stats: PatchStats }
   ): Promise<boolean> {
     type Row = Record<string, unknown>;
-    const {nodes, refs, edges, files} = this.bundleRows(bundles);
-    const paths = bundles.map(b => b.file.path);
-    if (nodes.length > 256 || refs.length + edges.length > 1500 ||
-        paths.some(p => clampIndexedString(p) !== p)) return false;
-    const ids = nodes.map(n => n.id);
-    const [prior, outgoing, queue] = await Promise.all([
-      this.q<Row>(`SELECT ${NODE_COLS} FROM nodes WHERE file_path IN UNNEST(@paths) LIMIT 257`, {paths}),
-      ids.length ? this.q<Row>('SELECT id, target, kind, line_key, col_key, line, col, provenance, metadata, source_file_path FROM edges WHERE id IN UNNEST(@ids) LIMIT 1501', {ids}) : [],
-      this.q<Row>('SELECT ref_id, from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language, status, name_tail FROM unresolved_refs WHERE file_path IN UNNEST(@paths) LIMIT 1501', {paths}),
-    ]);
-    const byId = new Map(prior.map(n => [n.id, n]));
-    if (byId.size !== nodes.length || outgoing.length > 1500 || queue.length > 1500 ||
-        nodes.some(n => byId.get(n.id)?.file_path !== n.file_path)) return false;
-    const differs = (r: Row, old?: Row) => !old || Object.keys(old).some(k => old[k] !== r[k]);
+    const stats = plan?.stats;
+    const fallback = (reason: string) => {
+      if (stats) stats.fallback = reason;
+      return false;
+    };
+    const removed = plan?.removed ?? [];
+    const paths = [...bundles.map(b => b.file.path), ...removed];
+    if (paths.some(p => clampIndexedString(p) !== p) ||
+        bundles.some(b => b.nodes.some(n => n.filePath !== b.file.path))) return fallback('owner');
+
+    const current = this.bundleRows(bundles);
+    if (!plan && (current.nodes.length > 256 || current.refs.length + current.edges.length > 1500)) return false;
+    let before: {nodes: Row[]; refs: Row[]; edges: Row[]; files?: Row[]};
+    if (plan?.prior) {
+      const seq = this.refSeq;
+      before = this.bundleRows(plan.prior);
+      this.refSeq = seq;
+    } else {
+      // Structural edits must scan edges by OLD source keys. The legacy
+      // stable-only path can overlap all three reads and reject new keys.
+      const nodeLimit = plan ? 65536 : 256, rowLimit = plan ? 65536 : 1500;
+      const outgoing = (ids: unknown[]) => ids.length ? this.q<Row>(
+        `SELECT id, target, kind, line_key, col_key, line, col, provenance, metadata, source_file_path
+         FROM edges WHERE id IN UNNEST(@ids) LIMIT ${rowLimit + 1}`, {ids}) : [];
+      const [nodes, refs, stable] = await Promise.all([
+        this.q<Row>(`SELECT ${NODE_COLS} FROM nodes WHERE file_path IN UNNEST(@paths) LIMIT ${nodeLimit + 1}`, {paths}),
+        this.q<Row>(`SELECT ref_id, from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language, status, name_tail
+          FROM unresolved_refs WHERE file_path IN UNNEST(@paths) LIMIT ${rowLimit + 1}`, {paths}),
+        plan ? undefined : outgoing(current.nodes.map(n => n.id)),
+      ]);
+      if (nodes.length > nodeLimit || refs.length > rowLimit) return fallback('read-limit');
+      const edges = stable ?? await outgoing(nodes.map(n => n.id));
+      if (edges.length > rowLimit) return fallback('read-limit');
+      before = {nodes, refs, edges};
+    }
+
+    if (!plan) {
+      const prior = new Map(before.nodes.map(n => [n.id, n]));
+      if (prior.size !== current.nodes.length || current.nodes.some(n => {
+        const old = prior.get(n.id);
+        return !old || old.file_path !== n.file_path || old.name !== n.name || old.kind !== n.kind;
+      })) return false;
+    }
+    // Preserve the last actual node update time on extraction-only refreshes.
+    // file_seq is observable in search tie breaks. Reference seq is synthetic.
+    const diff = (old: Row[], next: Row[], key: (row: Row) => unknown) => {
+      const missing = new Map(old.map(r => [key(r), r]));
+      const upsert = next.filter(row => {
+        const k = key(row), prev = missing.get(k);
+        missing.delete(k);
+        return !prev || Object.keys(prev).some(f => f !== 'updated_at' && f !== 'seq' && prev[f] !== row[f]);
+      });
+      return {upsert, missing: [...missing.values()]};
+    };
     const edgeKey = (e: Row) => [e.id, e.target, e.kind, e.line_key, e.col_key] as (string | number)[];
-    const key = (e: Row) => JSON.stringify(edgeKey(e));
-    const oldEdges = new Map(outgoing.map(e => [key(e), e]));
-    const oldRefs = new Map(queue.map(r => [r.ref_id, r]));
-    const changedNodes = nodes.filter(n => differs(n, byId.get(n.id)));
-    const changedEdges = edges.filter(e => {
-      const k = key(e), old = oldEdges.get(k);
-      oldEdges.delete(k);
-      return differs(e, old);
+    const nodes = diff(before.nodes, current.nodes, n => n.id);
+    const edges = diff(before.edges, current.edges, e => JSON.stringify(edgeKey(e)));
+    const refs = diff(before.refs, current.refs, r => r.ref_id);
+    const files = diff(before.files ?? [], current.files, f => f.path).upsert;
+    // Vocab is append-only. A new or renamed symbol needs its segments.
+    const names = new Set(before.nodes.filter(n => n.kind !== 'file' && n.kind !== 'import').map(n => n.name));
+    const vocab = current.vocab.filter(v => !names.has(v.name));
+    const dead = nodes.missing.map(n => n.id as string);
+    const obsolete = refs.missing.map(r => r.ref_id as string);
+    const content = bodies.map(b => ({path: b.path, content: b.content, content_hash: b.contentHash}));
+    const present = new Set(bodies.map(b => b.path));
+    const absent = (plan?.bodyPaths ?? paths).filter(p => !present.has(p));
+    const upserts = nodes.upsert.length + edges.upsert.length + refs.upsert.length;
+    const deletes = dead.length + edges.missing.length + obsolete.length;
+    const auxiliary = files.length + removed.length + vocab.length + absent.length + content.length;
+    if (stats) Object.assign(stats, {
+      beforeRows: before.nodes.length + before.edges.length + before.refs.length,
+      afterRows: current.nodes.length + current.edges.length + current.refs.length,
+      upserts, deletes, auxiliary,
     });
-    const changedRefs = refs.filter(r => {
-      const old = oldRefs.get(r.ref_id);
-      oldRefs.delete(r.ref_id);
-      return differs(r, old);
-    });
-    // Name segments are append-only, as in storeFileBundles. A rename
-    // requires the vocabulary write, so use the normal structural path.
-    if (nodes.some(n => byId.get(n.id)?.name !== n.name || byId.get(n.id)?.kind !== n.kind)) return false;
-    if (128 * changedNodes.length + 32 * (changedEdges.length + changedRefs.length +
-        oldRefs.size + oldEdges.size + 2 * files.length) > 60_000) return false;
-    const group = this.group(g => {
-      if (oldEdges.size) g.deleteRows('edges', [...oldEdges.values()].map(edgeKey));
-      if (oldRefs.size) g.deleteRows('unresolved_refs', [...oldRefs.keys()] as string[]);
-      if (changedNodes.length) g.upsert('nodes', changedNodes);
-      if (changedEdges.length) g.upsert('edges', changedEdges);
-      if (changedRefs.length) g.upsert('unresolved_refs', changedRefs);
-      g.upsert('files', files);
-      if (bodies.length) g.upsert('file_contents', bodies.map(b => ({
-        path: b.path, content: b.content, content_hash: b.contentHash,
-      })));
-      const absent = paths.filter(p => !bodies.some(b => b.path === p));
-      if (absent.length) g.deleteRows('file_contents', absent);
-    });
-    if ((this.groupBytes.get(group) ?? Infinity) > 4 * 1024 * 1024) return false;
+    if (!upserts && !deletes && !auxiliary) return true;
+
+    const stages: SpannerMutationGroup[][] = [];
+    const cost = 32 * (upserts + deletes + auxiliary) + 96 * (nodes.upsert.length + dead.length);
+    if (cost <= 60_000) {
+      // Count every cascaded edge against the budget, but let Spanner
+      // remove it with the source. No delete ever targets a retained node.
+      const doomed = new Set(dead);
+      const stale = edges.missing.filter(e => !doomed.has(e.id as string)).map(edgeKey);
+      const group = this.group(g => {
+        if (stale.length) g.deleteRows('edges', stale);
+        if (dead.length) g.deleteRows('nodes', dead);
+        if (obsolete.length) g.deleteRows('unresolved_refs', obsolete);
+        if (nodes.upsert.length) g.upsert('nodes', nodes.upsert);
+        if (vocab.length) g.upsert('name_segment_vocab', vocab);
+        if (edges.upsert.length) g.upsert('edges', edges.upsert);
+        if (refs.upsert.length) g.upsert('unresolved_refs', refs.upsert);
+        if (removed.length) g.deleteRows('files', removed);
+        if (files.length) g.upsert('files', files);
+        if (content.length) g.upsert('file_contents', content);
+        if (absent.length) g.deleteRows('file_contents', absent);
+      });
+      if ((this.groupBytes.get(group) ?? Infinity) <= Math.min(resolveByteBudget(), 4 * 1024 * 1024)) stages.push([group]);
+    }
+    if (!stages.length) {
+      if (!plan) return false;
+      // Each stage may replay in arbitrary order. Drain outgoing edges
+      // before packing node deletes so cascades cannot exceed the budget.
+      stages.push([
+        ...this.deleteGroups('edges', edges.missing.map(edgeKey)),
+        ...this.deleteGroups('unresolved_refs', obsolete),
+        ...this.upsertGroups({nodes: nodes.upsert, name_segment_vocab: vocab, unresolved_refs: refs.upsert}),
+      ], [
+        ...this.deleteGroups('nodes', dead),
+        ...this.upsertGroups({edges: edges.upsert}),
+      ], [
+        ...this.deleteGroups('files', removed),
+        ...this.upsertGroups({files}),
+      ], [
+        ...this.deleteGroups('file_contents', absent),
+        ...this.upsertGroups({file_contents: content}),
+      ]);
+    }
+
     this.namesCache = this.statsCache = this.dominantCache = null;
     this.dropSearchShim();
-    try {
-      await this.batchWrite([group], 1, guard);
-    } catch (e) {
-      if (SpannerStore.missingContentTable(e)) return false;
-      throw e;
+    for (const groups of stages) {
+      if (stats) {
+        stats.groups += groups.length;
+        for (const g of groups) stats.estimatedBytes += this.groupBytes.get(g) ?? 0;
+      }
+      try {
+        await this.batchWrite(groups, Infinity, guard);
+      } catch (err) {
+        // No writes landed if the sole atomic group was rejected. A partial
+        // staged failure must instead be recovered through the durable plan.
+        if (SpannerStore.missingContentTable(err)) {
+          if (stages.length === 1) return fallback('content-schema');
+          if (groups === stages.at(-1)) continue; // Only optional source rows remain on legacy databases.
+        }
+        throw err;
+      }
     }
     return true;
   }

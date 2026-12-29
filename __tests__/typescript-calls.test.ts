@@ -12,6 +12,8 @@ import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { CodeGraph } from '../src';
 import type { ReferenceResolver, TypeScriptOptions } from '../src/resolution';
+import type { ResolutionContext } from '../src/resolution/types';
+import { TypeScriptCalls } from '../src/resolution/typescript';
 import type { DatabaseConnection } from '../src/db';
 
 async function index(files: Record<string,string>, options: TypeScriptOptions = {}) {
@@ -132,3 +134,31 @@ it('uses pinned ambient assertions to narrow a Git call and invalidates changed 
     await expect(graph.sync(options)).rejects.toMatchObject({code:'SPANNERCG_REBUILD_REQUIRED'});
   } finally {graph.close();fs.rmSync(root,{recursive:true,force:true});}
 }, 30000);
+
+it('reuses Git syntax and rechecks the import graph when a hidden candidate shadows an index', () => {
+  const files: Record<string,string> = {
+    'tsconfig.json': '{"compilerOptions":{"noLib":true,"module":"NodeNext"}}',
+    'client.ts': 'import { call } from "./impl"; call()',
+    'impl/index.ts': 'export function call() {}',
+  };
+  const reads: string[] = [];
+  const context = {
+    getProjectRoot: () => '/virtual', getAllFiles: () => ['client.ts'],
+  } as ResolutionContext;
+  const source = {
+    readFile(f: string) { reads.push(f); return files[f]; },
+    fileExists: (f: string) => Object.hasOwn(files, f),
+    directoryExists: (d: string) => !d || d === 'impl',
+  };
+  const first = new TypeScriptCalls(context, {source});
+  expect(first.dependents(['impl/index.ts'])).toEqual(['client.ts']);
+  reads.length = 0;
+  files['impl.ts'] = 'export function call() {}';
+  const second = new TypeScriptCalls(context, {source}, [], first, ['impl.ts']);
+  expect(reads).not.toContain('client.ts');
+  expect(second.dependents(['impl/index.ts'])).toEqual([]);
+  expect(second.dependents(['impl.ts'])).toEqual(['client.ts']);
+  delete files['impl.ts'];
+  const third = new TypeScriptCalls(context, {source}, [], second, ['impl.ts']);
+  expect([...third.importPairs()]).toEqual([['client.ts', 'impl/index.ts']]);
+});

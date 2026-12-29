@@ -34,7 +34,7 @@ export interface RegistryPushResult {
   skippedNodeIds?: number;
 }
 
-export async function pushRegistry(opts: {
+interface RegistryPushOptions {
   raw: RawSqlite;
   queries: QueryBuilder;
   store: RegistryStore;
@@ -50,7 +50,13 @@ export async function pushRegistry(opts: {
   receiptsPromise?: Promise<Map<string, string>>;
   /** A claimed writer supplied the local snapshot after verifying repo placement. */
   diff?: PushDiff;
-}): Promise<RegistryPushResult> {
+}
+
+export async function pushRegistry(opts: RegistryPushOptions): Promise<RegistryPushResult> {
+  return (await prepareRegistryPush(opts))();
+}
+
+export async function prepareRegistryPush(opts: RegistryPushOptions): Promise<() => Promise<RegistryPushResult>> {
   const { raw, queries, store, repoId, graphDatabase, beforeRequest, receiptsPromise, diff } = opts;
   const tPush = Date.now();
 
@@ -73,7 +79,7 @@ export async function pushRegistry(opts: {
   const removed = (diff?.paths ?? [...receipts.keys()]).filter((p) => receipts.has(p) && !localByPath.has(p));
   const unchanged = (diff ? diff.unchanged + diff.allChanged.length : localByPath.size) - changed.length;
   if (changed.length === 0 && removed.length === 0) {
-    return { filesPushed: 0, filesRemoved: 0, defRows: 0, refRows: 0, unchanged, durationMs: Date.now() - tPush };
+    return async () => ({ filesPushed: 0, filesRemoved: 0, defRows: 0, refRows: 0, unchanged, durationMs: Date.now() - tPush });
   }
 
   // Bundle the changed files from the overlay's persisted tables. Files with
@@ -128,15 +134,17 @@ export async function pushRegistry(opts: {
 
   // Pre-read existing keys for changed+removed (feeds in-group keyed deletes).
   const existing = await store.getExistingSymbolKeys(repoId, [...changed, ...removed]);
-  await store.pushFileBundles(repoId, bundles, removed, existing, beforeRequest);
+  return async () => {
+    await store.pushFileBundles(repoId, bundles, removed, existing, beforeRequest);
 
-  return {
-    filesPushed: changed.length,
-    filesRemoved: removed.length,
-    defRows,
-    refRows,
-    unchanged,
-    durationMs: Date.now() - tPush,
-    ...(skippedNodeIds > 0 ? { skippedNodeIds } : {}),
+    return {
+      filesPushed: changed.length,
+      filesRemoved: removed.length,
+      defRows,
+      refRows,
+      unchanged,
+      durationMs: Date.now() - tPush,
+      ...(skippedNodeIds > 0 ? { skippedNodeIds } : {}),
+    };
   };
 }

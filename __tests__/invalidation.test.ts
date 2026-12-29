@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
+import { hashContent } from '../src/extraction';
 import { loadGrammarsForLanguages } from '../src/extraction/grammars';
 import type { GitSource } from '../src/git-source';
 import { affectedFiles, recordDependencies } from '../src/resolution/invalidation';
@@ -113,4 +114,19 @@ it('tracks newly reached declaration chains without returning unindexed owners',
   const { source, callers } = fixture({'a.ts':''});
   recordDependencies(db, root, ['a.ts'], source, [['a.ts','hidden.d.ts'],['hidden.d.ts','upstream.d.ts']]);
   expect(callers('upstream.d.ts')).toEqual(['a.ts']);
+});
+
+it('reuses only the signature corresponding to the sealed provider bytes', () => {
+  const files = {'api.ts':'export function f(): number { return 1 }', 'c.ts':'import {f} from "./api"'};
+  const { callers, previousFile } = fixture(files);
+  files['api.ts'] = 'export function f(): number { return 2 }';
+  expect(callers('api.ts')).toEqual([]);
+  db.prepare("UPDATE files SET content_hash=? WHERE path='api.ts'").run(hashContent(files['api.ts']));
+  files['api.ts'] = 'export function f(): number { return 3 }';
+  expect(callers('api.ts')).toEqual([]);
+  expect(previousFile).toHaveBeenCalledOnce();
+  // A skipped seal leaves a mismatched memo. Read the real old input.
+  files['api.ts'] = 'export function f() { return "a" }';
+  expect(callers('api.ts')).toEqual(['c.ts']);
+  expect(previousFile).toHaveBeenCalledTimes(2);
 });
