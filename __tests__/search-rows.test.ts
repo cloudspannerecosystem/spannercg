@@ -28,7 +28,7 @@ function reader(rows: unknown[], repoId?: string) {
   const q = vi.fn(async () => [node]);
   const positions = new Map<string, number[][]>();
   const store: SpannerStore = Object.assign(Object.create(SpannerStore.prototype), {
-    profile: { backend: 'cloud' }, db: { table }, repoId, q, positions,
+    profile: { backend: 'cloud' }, db: { table }, repoId, q, positions, covered: new Set<string>(),
     getMetadata: async () => null, projectNameTokens: new Set<string>(),
   });
   return { store, read, table, q, positions };

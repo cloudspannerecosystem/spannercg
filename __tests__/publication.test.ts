@@ -33,6 +33,36 @@ it.each([0, 1, 2000, 2001])('activates only the final transaction for a %i-file 
   expect(txn.insert.mock.invocationCallOrder[0]).toBeLessThan(txn.commit.mock.invocationCallOrder.at(-1)!);
 });
 
+it('commits receipts, both events and the new head together only from the active graph stage', async () => {
+  const row = { state: 'PENDING', epoch: 2, writer_epoch: 2, next_seq: 3, artifact_policy: 'optional' };
+  const txn = {
+    run: vi.fn(async () => [[row]]), commit: vi.fn(), rollback: vi.fn(),
+    upsert: vi.fn(), deleteRows: vi.fn(), update: vi.fn(), insert: vi.fn(),
+  };
+  const ledger = new JobLedger({
+    runTransaction: (fn: (t: typeof txn) => Promise<boolean>) => fn(txn),
+  } as unknown as RegistryStore);
+  const commit = () => ledger.commitPoint(handle, {
+    targetSha: 'sha', artifactCarried: true, receipts: { upserts: new Map([['a', 'fp']]), removed: ['b'] },
+  });
+  expect(await commit()).toBe(false);
+  row.state = 'PUSH_GRAPH';
+  row.writer_epoch++;
+  expect(await commit()).toBe(false);
+  row.writer_epoch--;
+  expect(await commit()).toBe(true);
+  expect(txn.rollback).toHaveBeenCalledTimes(2);
+  expect(txn.commit).toHaveBeenCalledTimes(1);
+  expect(txn.upsert.mock.calls).toEqual([['registry_files', [{ repo_id: handle.repoId, file_path: 'a', fingerprint: 'fp' }]]]);
+  expect(txn.deleteRows.mock.calls).toEqual([['registry_files', [[handle.repoId, 'b']]]]);
+  expect(txn.insert.mock.calls.map(([, e]) => [e.seq, e.from_state, e.to_state])).toEqual([
+    [3, 'PUSH_GRAPH', 'PUSH_REGISTRY'], [4, 'PUSH_REGISTRY', 'DONE'],
+  ]);
+  expect(txn.update).toHaveBeenCalledWith('repos', expect.objectContaining({
+    active_job_id: null, head_sha: 'sha', artifact_policy: 'required',
+  }));
+});
+
 const local = /^127\.0\.0\.1:\d+$/.test(process.env.SPANNER_EMULATOR_HOST ?? '');
 it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('preserves events, SCIP keys and policy on a claimed publication', async () => {
   const store = await RegistryStore.create({
@@ -67,8 +97,8 @@ it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('preserves even
     const keys = await store.getExistingSymbolKeys(repo, ['file']);
     expect(keys.defKeys.get('file')).toEqual([symbol.symbolHash]);
     expect(keys.refKeys.get('file')).toEqual([{ hash: symbol.symbolHash, edgeKind: 'calls' }]);
-    const receipts = Array.from({ length: 100 }, (_, i) => ({ path: String(i), fingerprint: 'a', defs: [], refs: [] }));
-    await store.pushFileBundles(repo, [...receipts, { ...receipts[0]!, path: 'file' }], [], keys);
+    const seeds = Array.from({ length: 100 }, (_, i) => ({ path: String(i), fingerprint: 'a', defs: [], refs: [] }));
+    await store.pushFileBundles(repo, [...seeds, { ...seeds[0]!, path: 'file' }], [], keys);
     expect((await store.getRegistryFiles(repo)).size).toBe(101);
     expect(await store.getExistingSymbolKeys(repo, ['file'])).toEqual({ defKeys: new Map(), refKeys: new Map() });
     expect(await ledger.commitPoint(h, { targetSha: 'a', artifactCarried: true })).toBe(true);
@@ -78,6 +108,16 @@ it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('preserves even
     expect((await store.getJobEvents(repo, h.jobId)).map(e => [Number(e.seq), e.to_state])).toEqual([
       [1, 'PENDING'], [2, 'PENDING'], [3, 'PUSH_GRAPH'], [4, 'PUSH_REGISTRY'], [5, 'DONE'],
     ]);
+
+    const next = await claim();
+    await ledger.persistPlannedFiles(next, ['file', 'new'], true);
+    const receipts = { upserts: new Map([['new', 'abc']]), removed: ['file'] };
+    expect(await ledger.commitPoint(h, { targetSha: 'stale', artifactCarried: true, receipts })).toBe(false);
+    expect((await store.getRegistryFiles(repo)).has('new')).toBe(false);
+    expect(await ledger.commitPoint(next, { targetSha: 'b', artifactCarried: true, receipts })).toBe(true);
+    expect(await store.getRegistryFiles(repo, ['file', 'new'])).toEqual(new Map([['new', 'abc']]));
+    expect((await store.getJobEvents(repo, next.jobId)).map(e => e.to_state))
+      .toEqual(['PENDING', 'PUSH_GRAPH', 'PUSH_REGISTRY', 'DONE']);
   } finally {
     await store.close();
   }

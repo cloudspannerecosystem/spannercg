@@ -93,20 +93,46 @@ export function recordDependencies(db: SqliteDatabase, root: string, paths?: rea
 
 // Only mask bodies with an explicit result type. Inferred return values can
 // change the target of a call in another file. Keep declaration lines (IDs).
-function surface(language: Language, text: string): string | undefined {
+function surface(language: Language, text: string, detachedModule?: string): string | undefined {
   const tree = getParser(language)?.parse(text);
   if (!tree) return;
   try {
     if (tree.rootNode.hasError) return;
+    // With no incoming graph edge, line shifts cannot change an existing
+    // target ID. Require both identical isolated declarations and identical
+    // source outside typed bodies (including alias and import bindings).
+    let declarations: string | undefined;
+    if (detachedModule) {
+      const ts: typeof import('typescript') = require('typescript');
+      // TypeScript before 5.5 has no isolated declaration emitter.
+      if (!ts.transpileDeclaration) return;
+      try {
+        const emitted = ts.transpileDeclaration(text, {fileName: detachedModule});
+        if (emitted.diagnostics?.length || !emitted.outputText) return;
+        declarations = emitted.outputText;
+      } catch { return; }
+    }
     let start = 0, result = '';
     for (const fn of tree.rootNode.descendantsOfType(['function_declaration','method_definition','method_declaration'])) {
-      if (fn.startIndex < start || (language !== 'go' && !fn.childForFieldName('return_type'))) continue;
+      if (fn.startIndex < start) continue;
+      // Never mask an inner function in an inferred result or a namespace.
+      const owner = fn.parent?.type === 'class_body' ? fn.parent.parent : fn;
+      const outer = owner?.parent;
+      if (language !== 'go' && outer?.type !== 'program' &&
+          !(outer?.type === 'export_statement' && outer.parent?.type === 'program')) continue;
+      // An untyped field can acquire its type from a constructor assignment.
+      const ctor = declarations && fn.parent?.type === 'class_body' &&
+        fn.childForFieldName('name')?.text === 'constructor' &&
+        !fn.parent.namedChildren.some(n => n?.type === 'public_field_definition' &&
+          !n.childForFieldName('type') && !n.childForFieldName('value'));
+      if (!ctor && language !== 'go' && !fn.childForFieldName('return_type')) continue;
       const body = fn.childForFieldName('body');
       if (!body) continue;
-      result += text.slice(start, body.startIndex) + '\n'.repeat(body.endPosition.row - body.startPosition.row);
+      result += text.slice(start, body.startIndex) +
+        (declarations ? '{}' : '\n'.repeat(body.endPosition.row - body.startPosition.row));
       start = body.endIndex;
     }
-    return hashContent(language + '\0' + result + text.slice(start));
+    return hashContent(JSON.stringify([language, declarations, result + text.slice(start)]));
   } finally { tree.delete(); }
 }
 
@@ -141,7 +167,8 @@ export function affectedFiles(db: SqliteDatabase, _root: string, changed: readon
   const seeds: string[] = [];
   for (const p of changed) {
     if (source && !source.fileExists(p) && queries.getFileByPath(p)) forget.run(p);
-    const callers = [...queries.getDependentFilePaths(p), ...importers(p)];
+    const direct = queries.getDependentFilePaths(p);
+    const callers = [...direct, ...importers(p)];
     if (!callers.length) {
       if (currentDependents) seeds.push(p);
       continue;
@@ -150,12 +177,13 @@ export function affectedFiles(db: SqliteDatabase, _root: string, changed: readon
     if (source && file && ['typescript','tsx','go'].includes(file.language) && source.fileExists(p)) {
       // Learn signatures only for providers with consumers. Key against
       // the sealed file hash so failed or skipped edits cannot bless stale facts.
+      const detached = currentDependents && !direct.length && file.language !== 'go' ? p : undefined;
       const cached = read.get(p, file.contentHash);
       const before = cached ? undefined : source.previousFile(p);
-      const old = cached?.signature ?? (before === undefined ? undefined : surface(file.language, before));
+      const old = cached?.signature ?? (before === undefined ? undefined : surface(file.language, before, detached));
       const after = source.readFile(p);
       if (after !== undefined) {
-        const next = surface(file.language, after);
+        const next = surface(file.language, after, detached);
         if (next !== undefined) {
           write.run(p, hashContent(after), next);
           if (old === next) continue;
@@ -165,7 +193,7 @@ export function affectedFiles(db: SqliteDatabase, _root: string, changed: readon
     seeds.push(p);
     for (const caller of callers) affected.add(caller);
   }
-  if (currentDependents && seeds.length) for (const p of currentDependents(seeds)) affected.add(p);
+  if (currentDependents) for (const p of currentDependents(seeds)) affected.add(p);
   for (const p of affected) for (const caller of importers(p)) affected.add(caller);
   for (const p of changed) affected.delete(p);
   return [...affected].filter(p => queries.getFileByPath(p)).sort();

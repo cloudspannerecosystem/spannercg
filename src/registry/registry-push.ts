@@ -52,11 +52,18 @@ interface RegistryPushOptions {
   diff?: PushDiff;
 }
 
-export async function pushRegistry(opts: RegistryPushOptions): Promise<RegistryPushResult> {
-  return (await prepareRegistryPush(opts))();
+export interface RegistryReceipts {
+  upserts: ReadonlyMap<string, string>;
+  removed: string[];
 }
 
-export async function prepareRegistryPush(opts: RegistryPushOptions): Promise<() => Promise<RegistryPushResult>> {
+export async function pushRegistry(opts: RegistryPushOptions): Promise<RegistryPushResult> {
+  const plan = await prepareRegistryPush(opts);
+  await plan.write();
+  return plan.result();
+}
+
+export async function prepareRegistryPush(opts: RegistryPushOptions) {
   const { raw, queries, store, repoId, graphDatabase, beforeRequest, receiptsPromise, diff } = opts;
   const tPush = Date.now();
 
@@ -78,9 +85,7 @@ export async function prepareRegistryPush(opts: RegistryPushOptions): Promise<()
   }
   const removed = (diff?.paths ?? [...receipts.keys()]).filter((p) => receipts.has(p) && !localByPath.has(p));
   const unchanged = (diff ? diff.unchanged + diff.allChanged.length : localByPath.size) - changed.length;
-  if (changed.length === 0 && removed.length === 0) {
-    return async () => ({ filesPushed: 0, filesRemoved: 0, defRows: 0, refRows: 0, unchanged, durationMs: Date.now() - tPush });
-  }
+  const count = changed.length + removed.length;
 
   // Bundle the changed files from the overlay's persisted tables. Files with
   // no scip rows (uncovered, or no artifact at all) still get their receipt —
@@ -134,10 +139,17 @@ export async function prepareRegistryPush(opts: RegistryPushOptions): Promise<()
 
   // Pre-read existing keys for changed+removed (feeds in-group keyed deletes).
   const existing = await store.getExistingSymbolKeys(repoId, [...changed, ...removed]);
-  return async () => {
-    await store.pushFileBundles(repoId, bundles, removed, existing, beforeRequest);
-
-    return {
+  // At most 96 receipt mutations. Preserve explicit request packing and
+  // fault injection for callers exercising the streaming protocol.
+  const inline = !count || (count <= 32 && !defRows && !refRows &&
+    existing?.defKeys.size === 0 && existing.refKeys.size === 0 &&
+    !process.env.SPANNERCG_REGISTRY_GROUPS && process.env.SPANNERCG_TEST_REGISTRY_FAIL_AFTER === undefined);
+  return {
+    receipts: inline ? { upserts: expected, removed } : undefined,
+    write: async () => {
+      if (count) await store.pushFileBundles(repoId, bundles, removed, existing, beforeRequest);
+    },
+    result: (): RegistryPushResult => ({
       filesPushed: changed.length,
       filesRemoved: removed.length,
       defRows,
@@ -145,6 +157,6 @@ export async function prepareRegistryPush(opts: RegistryPushOptions): Promise<()
       unchanged,
       durationMs: Date.now() - tPush,
       ...(skippedNodeIds > 0 ? { skippedNodeIds } : {}),
-    };
+    }),
   };
 }

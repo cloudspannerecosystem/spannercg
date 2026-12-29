@@ -1459,7 +1459,7 @@ export class ExtractionOrchestrator {
   git?: GitSource;
   private forced?: ReadonlySet<string>;
 
-  private gitFiles(paths?: readonly string[]) {
+  gitFiles(paths?: readonly string[]) {
     const source = this.git!;
     const {extensions, include, exclude} = source.config;
     const scope = new ScopeIgnore(defaultsOnlyIgnore().add(source.readFile('.gitignore') ?? ''),

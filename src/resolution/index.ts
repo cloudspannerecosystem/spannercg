@@ -256,13 +256,19 @@ export class ReferenceResolver {
   }
 
   typeScriptImports(): Iterable<[string,string]> {
-    return this.tsOptions ? this.compiler().importPairs() : [];
+    if (!this.tsOptions) return [];
+    const compiler = this.compiler();
+    this.queries.setMetadata('typescript_ambient', compiler.ambientKey());
+    return compiler.importPairs();
   }
 
-  typeScriptDependents(changed: readonly string[]): string[] {
-    if (!this.tsOptions || !changed.length) return [];
-    const roots = this.git ? changed.filter(p => this.git!.fileExists(p)) : changed;
-    return this.compiler(roots).dependents(changed);
+  typeScriptDependents(changed: readonly string[], roots: readonly string[] = changed): string[] {
+    if (!this.tsOptions) return [];
+    const compiler = this.compiler(roots);
+    if (this.git && this.queries.getMetadata('typescript_ambient') !== compiler.ambientKey()) {
+      return this.context.getAllFiles().filter(p => /\.[cm]?tsx?$/i.test(p));
+    }
+    return compiler.dependents(changed);
   }
 
   // Chained static-factory/fluent call refs the first pass couldn't resolve,

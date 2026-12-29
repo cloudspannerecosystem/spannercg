@@ -188,3 +188,53 @@ it('rejects invalid versions, ambiguous runs and malformed anchors', () => {
   expect(() => parseRuns('{"v":2,"runs":[]}')).toThrow();
   expect(() => decode({line: start + 1}, [[start, 2, 0]], 'line', 'col')).toThrow();
 });
+
+integration('reads multiple shifted owners and both sides of a frontier with one query each',
+  () => withStore(async (store, opts) => {
+    const a = fixture('a'), b = fixture('b'), target = fixture('target');
+    await store.storeFileBundles([a, b, target]);
+    await patch(store, fixture('a', 20, 3), a);
+    await patch(store, fixture('b', 80, 5), b);
+    await patch(store, fixture('target', 12, 2), target);
+    vi.stubEnv('SPANNERCG_POSITION_MAPS', '0');
+    const reader = SpannerStore.open(opts);
+    try {
+      const run = vi.spyOn(reader['db'], 'run');
+      const first = await reader.getIncomingEdges('target');
+      expect(first.filter(e => e.line).map(e => [e.source, e.line, e.column])).toEqual([
+        ['a', 24, 3], ['a', 38, 7], ['b', 84, 5], ['b', 98, 9],
+      ]);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(await reader.getIncomingEdges('target')).toEqual(first);
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(run.mock.calls[1]![0]).not.toHaveProperty('sql', expect.stringContaining('position_map'));
+      const frontier = await reader.getEdgesAndNeighbors(['a', 'b'], 'outgoing');
+      expect(frontier.nodes.get('target')).toMatchObject({startLine: 13, startColumn: 2});
+      expect(frontier.edges).toEqual(first);
+      expect(run).toHaveBeenCalledTimes(3);
+      expect((await reader.getUnresolvedRefs()).map(r => r.line).sort()).toEqual([36, 36, 96, 96]);
+      expect(run).toHaveBeenCalledTimes(4);
+    } finally { await reader.close(); }
+  }), 60000
+);
+
+integration('falls back once on a legacy schema and rejects missing receipts on tagged rows',
+  () => withStore(async (store, opts) => {
+    await store.storeFileBundles([fixture('a'), fixture('target')]);
+    const db = store['db'];
+    await db.runTransactionAsync(async txn => {
+      txn.deleteRows('pool_files', [[opts.repoId!, 'a.ts']]);
+      await txn.commit();
+    });
+    await expect(store.getOutgoingEdges('a')).rejects.toThrow(/position map/i);
+    await store.deleteFiles(['a.ts', 'target.ts']);
+    vi.stubEnv('SPANNERCG_POSITION_MAPS', '0');
+    await store.storeFileBundles([fixture('a'), fixture('target')]);
+    const [drop] = await db.updateSchema('ALTER TABLE pool_files DROP COLUMN position_map');
+    await drop.promise();
+    const run = vi.spyOn(db, 'run');
+    expect(await store.getOutgoingEdges('a')).toHaveLength(3);
+    expect(await store.getIncomingEdges('target')).toHaveLength(3);
+    expect(run).toHaveBeenCalledTimes(3);
+  }), 60000
+);

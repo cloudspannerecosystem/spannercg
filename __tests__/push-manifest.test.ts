@@ -13,7 +13,7 @@ import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { clearPublishedDirtySet, computeFingerprint, computePushDiff, extractorVersion, publishPushMetadata, pushGraphToSpanner } from '../src/db/spanner-push';
 import type { SpannerStore } from '../src/db/spanner-store';
-import { pushRegistry } from '../src/registry/registry-push';
+import { prepareRegistryPush, pushRegistry } from '../src/registry/registry-push';
 import { JobLedger } from '../src/registry/job-ledger';
 import type { RegistryStore } from '../src/registry/registry-store';
 
@@ -395,7 +395,6 @@ it('never publishes a late Git image after takeover or a broken base', async () 
 });
 
 it('prefetches registry keys without issuing a write before the transition and fence', async () => {
-  const {prepareRegistryPush} = await import('../src/registry/registry-push');
   const graph = {getAllFiles: async () => []} as unknown as SpannerStore;
   const diff = await computePushDiff(db, queries, graph);
   const trace: string[] = [];
@@ -404,11 +403,42 @@ it('prefetches registry keys without issuing a write before the transition and f
     getExistingSymbolKeys: async () => { trace.push('read'); },
     pushFileBundles: async (...args: any[]) => { await args.at(-1)(); trace.push('write'); },
   } as unknown as RegistryStore;
-  const write = await prepareRegistryPush({raw:db, queries, diff, store, repoId:'org/repo', graphDatabase:'a',
+  const {write} = await prepareRegistryPush({raw:db, queries, diff, store, repoId:'org/repo', graphDatabase:'a',
     beforeRequest: async () => { throw Error('fenced'); }});
   expect(trace).toEqual(['read']);
   await expect(write()).rejects.toThrow('fenced');
   expect(trace).toEqual(['read']);
+});
+
+it('only folds bounded receipts when neither side has symbols, including removals', async () => {
+  const graph = {getAllFiles: async () => []} as unknown as SpannerStore;
+  const diff = await computePushDiff(db, queries, graph);
+  const keys = { defKeys: new Map(), refKeys: new Map() };
+  const receipts = new Map([['removed', 'old']]);
+  const store = {
+    getRegistryFiles: async () => receipts,
+    getExistingSymbolKeys: async () => keys,
+    pushFileBundles: vi.fn(),
+  } as unknown as RegistryStore;
+  const plan = () => prepareRegistryPush({ raw: db, queries, diff, store, repoId: 'r', graphDatabase: 'g' });
+  const inline = (await plan()).receipts!;
+  expect(inline.removed).toEqual(['removed']);
+  expect(inline.upserts.size).toBe(diff.localByPath.size);
+  expect(store.pushFileBundles).not.toHaveBeenCalled();
+
+  keys.refKeys.set('removed', [{ hash: Buffer.alloc(32), edgeKind: 'calls' }]);
+  expect((await plan()).receipts).toBeUndefined();
+  keys.refKeys.clear();
+  keys.defKeys.set('old', [Buffer.alloc(32)]);
+  expect((await plan()).receipts).toBeUndefined();
+  keys.defKeys.clear();
+  for (let i = 0; i < 33; i++) receipts.set(String(i), 'old');
+  expect((await plan()).receipts).toBeUndefined();
+  receipts.clear();
+  vi.spyOn(queries, 'getScipDefsByFile').mockReturnValue([{
+    nodeId: 'def', symbolFull: 'scip-go gomod mod v1 pkg/Sym#', kind: 'function',
+  }]);
+  expect((await plan()).receipts).toBeUndefined();
 });
 
 it('bounds a Git update before reading bundles and stages every owner only after acceptance', async () => {

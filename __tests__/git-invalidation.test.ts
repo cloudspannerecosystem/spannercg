@@ -6,7 +6,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { TypeScriptCalls } from '../src/resolution/typescript';
 import { CodeGraph, getDatabasePath, loadGrammarsForLanguages } from '../src';
 import { createDatabase } from '../src/db/sqlite-adapter';
 
@@ -88,5 +89,56 @@ it.each([false,true])('matches clean indexes across edits, retargeting, removal 
   } finally {
     graph?.close();
     rmSync(dir, {recursive: true, force: true});
+  }
+}, 60000);
+
+it('reuses sealed calls and misses across reopen, then invalidates inference and global augmentation', async () => {
+  await loadGrammarsForLanguages(['typescript']);
+  const base = {
+    'tsconfig.json': '{"compilerOptions":{"noLib":true,"module":"NodeNext","strict":true}}',
+    '.gitignore': 'ignored.ts\n',
+    'lib.ts': 'export class Device { id: number; constructor() { this.id = 1; } }',
+    'types.ts': 'export class A { save() {} }\nexport class B { save() {} }',
+    'client.ts': 'import "./lib"; import {A} from "./types"; export function invoke(x:A,y:any){ x.save(); y.missing(); }',
+  };
+  const privateEdit = { ...base,
+    'lib.ts': 'export class Device { id: number; constructor() {\n this.id = 2;\n } }',
+    'extra.ts': 'export function missing() {}',
+    'ignored.ts': 'declare global { var ignored: string; } export {};',
+  };
+  const infer = { ...privateEdit,
+    'lib.ts': 'import {A,B} from "./types"; export class Device { value; constructor() { this.value = new A(); } }',
+    'client.ts': 'import {Device} from "./lib"; export function invoke(x:Device){ x.value.save(); service.save(); }',
+  };
+  const switched = { ...infer, 'lib.ts': infer['lib.ts'].replace('new A()', 'new B()') };
+  const augmented = { ...switched, 'global.ts': 'import {A} from "./types"; declare global { var service: A; }' };
+  const history = [base, privateEdit, infer, switched, augmented, switched];
+  const dir = mkdtempSync(join(tmpdir(), 'git-ts-cache-')), warm = join(dir, 'warm'), clean = join(dir, 'clean');
+  const lookup = vi.spyOn(TypeScriptCalls.prototype, 'resolve');
+  try {
+    fixture(warm, history);
+    fixture(clean, history);
+    for (let i=0; i<history.length; i++) {
+      const options = {git:{revision:'v'+i},typeScript:{}};
+      const cg = i ? await CodeGraph.open(warm) : await CodeGraph.init(warm, {index:false});
+      try {
+        lookup.mockClear();
+        if (!i) expect((await cg.indexAll(options)).success).toBe(true);
+        else await cg.sync(options);
+        const calls = lookup.mock.calls.filter(([ref]) => ref.filePath === 'client.ts');
+        if (i === 1) expect(calls).toHaveLength(0);
+        else expect(calls.length).toBeGreaterThan(0);
+      } finally { cg.close(); }
+      const oracle = i ? await CodeGraph.recreate(clean) : await CodeGraph.init(clean, {index:false});
+      try {
+        expect((await oracle.indexAll(options)).success).toBe(true);
+        const actual = rows(warm);
+        expect(actual, 'revision '+i).toEqual(rows(clean));
+        expect(actual.calls, 'targets at '+i).toHaveLength(i === 4 ? 2 : 1);
+      } finally { oracle.close(); }
+    }
+  } finally {
+    lookup.mockRestore();
+    rmSync(dir, {recursive:true,force:true});
   }
 }, 60000);

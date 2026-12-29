@@ -68,9 +68,12 @@ it('skips only verified typed body edits and reads prior blobs only for dependen
   files['api.ts'] = 'export function f(): number { return 22 }';
   expect(callers('api.ts','other.ts')).toEqual([]);
   expect(previousFile.mock.calls).toEqual([['api.ts']]);
-  const compiler = vi.fn(() => ['user.ts']);
+  // A typed body edit contributes no dependency seeds. The compiler still
+  // checks ambient inputs because an import can introduce an augmentation.
+  const compiler = vi.fn((seeds: string[]) => seeds.length ? ['user.ts'] : []);
   expect(affectedFiles(db, root, ['api.ts'], source, compiler)).toEqual([]);
-  expect(compiler).not.toHaveBeenCalled();
+  expect(compiler.mock.calls).toEqual([[[]]]);
+  expect(affectedFiles(db, root, ['api.ts'], source, () => ['user.ts'])).toEqual(['user.ts']);
   files['api.ts'] = 'export function f() { return "new type" }';
   expect(callers('api.ts')).toEqual(['user.ts']);
   files['api.ts'] = 'export function f(): number { return ';

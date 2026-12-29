@@ -502,6 +502,7 @@ export class SpannerStore implements GraphStore {
 
   private dropSearchShim(): void {
     this.positions.clear();
+    this.covered.clear();
     const p = this.searchShimPromise;
     this.searchShimPromise = null;
     p?.then((s) => s?.close()).catch(() => undefined);
@@ -707,8 +708,16 @@ export class SpannerStore implements GraphStore {
   // older writers never require a map probe. Fetch misses by owner, not site.
   private readonly positions = new Map<string, Runs>();
 
+  // Remember only which selectors have all their owners cached, never their
+  // results. Any eviction invalidates that proof. Bulk reads still batch maps.
+  private readonly covered = new Set<string>();
+  private legacyFiles = false;
+
   private cachePositions(path: string, runs: Runs) {
-    if (this.positions.size >= 4096) this.positions.delete(this.positions.keys().next().value!);
+    if (this.positions.size >= 4096) {
+      this.covered.clear();
+      this.positions.delete(this.positions.keys().next().value!);
+    }
     this.positions.set(path, runs);
   }
 
@@ -733,18 +742,57 @@ export class SpannerStore implements GraphStore {
     return maps;
   }
 
-  private async physicalRows<T>(rows: T[]): Promise<T[]> {
+  // Fetch the map at the same read timestamp as the first adjacency,
+  // point lookup or queue page. LEFT JOIN keeps dangling edges and makes
+  // missing receipts detectable. Both tables go through sharedQuery.
+  private async located<T>(columns: string, from: string, where: string,
+    params?: Record<string, unknown>, owner: 'file_path' | 'source_file_path' | 'e.source_file_path' = 'file_path', key?: string): Promise<T[]> {
+    const plain = () => this.q<T>(`SELECT ${columns} FROM ${from} ${where}`, params);
+    if (this.legacyFiles || (key && this.covered.has(key))) return plain();
+    const neighbor = owner === 'e.source_file_path';
+    const receipt = '(SELECT path, position_map FROM files)';
+    let rows: T[];
+    try {
+      rows = await this.rawQuery<T>(
+        `SELECT ${columns}, f.position_map AS owner_map` + (neighbor ? ', g.position_map AS neighbor_map' : '') +
+        ` FROM ${from} LEFT JOIN ${receipt} f ON f.path = ${owner} ` +
+        (neighbor ? `LEFT JOIN ${receipt} g ON g.path = n.file_path ` : '') + where, params);
+    } catch (e) {
+      // An old literal-only database has no position_map column.
+      if (!(e instanceof SpannerBackendError) || ![3, 5].includes(e.grpcCode ?? -1) ||
+          !/position_map/i.test(e.message)) throw e;
+      this.legacyFiles = true;
+      return plain();
+    }
+    const result = await this.physicalRows(rows, true);
+    if (key && this.positions.size < 4096) {
+      if (this.covered.size >= 4096) this.covered.clear();
+      this.covered.add(key);
+    }
+    return result;
+  }
+
+  private async physicalRows<T>(rows: T[], joined = false): Promise<T[]> {
     const data = rows as Record<string, unknown>[];
     const first = data[0];
     if (!first || !('start_line' in first || 'line' in first || 'handler_line' in first)) return rows;
     const paths = new Set<string>();
+    const inline = new Map<string, Runs>();
+    const need = (path: string, value: unknown) => {
+      if (joined && !paths.has(path)) {
+        const runs = parseRuns(value);
+        inline.set(path, runs);
+        this.cachePositions(path, runs);
+      }
+      paths.add(path);
+    };
     for (const r of data) {
-      if (anchored(r.start_line) || anchored(r.line)) paths.add((r.source_file_path ?? r.file_path) as string);
-      if (anchored(r.n_start_line)) paths.add(r.n_file_path as string);
+      if (anchored(r.start_line) || anchored(r.line)) need((r.source_file_path ?? r.file_path) as string, r.owner_map);
+      if (anchored(r.n_start_line)) need(r.n_file_path as string, r.neighbor_map);
       if (anchored(r.handler_line)) paths.add(r.handler_file as string);
     }
     if (!paths.size) return rows;
-    const maps = await this.positionRuns(paths);
+    const maps = joined ? inline : await this.positionRuns(paths);
     for (const r of data) {
       if (anchored(r.start_line)) {
         const map = maps.get(r.file_path as string)!;
@@ -903,9 +951,8 @@ export class SpannerStore implements GraphStore {
   // --- node lookups ---
 
   async getNodeById(id: string): Promise<Node | null> {
-    const rows = await this.q<SpannerNodeRow>(
-      `SELECT ${NODE_COLS} FROM nodes WHERE id = @id`,
-      { id }
+    const rows = await this.located<SpannerNodeRow>(
+      NODE_COLS, 'nodes', 'WHERE id = @id', { id }, 'file_path', 'node:' + id
     );
     return rows[0] ? rowToNode(rows[0]) : null;
   }
@@ -913,9 +960,8 @@ export class SpannerStore implements GraphStore {
   async getNodesByIds(ids: readonly string[]): Promise<Map<string, Node>> {
     const out = new Map<string, Node>();
     if (ids.length === 0) return out;
-    const rows = await this.q<SpannerNodeRow>(
-      `SELECT ${NODE_COLS} FROM nodes WHERE id IN UNNEST(@ids)`,
-      { ids: [...new Set(ids)] }
+    const rows = await this.located<SpannerNodeRow>(
+      NODE_COLS, 'nodes', 'WHERE id IN UNNEST(@ids)', { ids: [...new Set(ids)] }
     );
     const byId = new Map<string, Node>();
     for (const row of rows) byId.set(row.id, rowToNode(row));
@@ -1022,7 +1068,7 @@ export class SpannerStore implements GraphStore {
   // --- edge lookups ---
 
   async getOutgoingEdges(sourceId: string, kinds?: EdgeKind[], provenance?: string): Promise<Edge[]> {
-    let sql = `SELECT ${EDGE_COLS} FROM edges WHERE id = @src`;
+    let sql = 'WHERE id = @src';
     const params: Record<string, unknown> = { src: sourceId };
     if (kinds && kinds.length > 0) {
       sql += ' AND kind IN UNNEST(@kinds)';
@@ -1033,19 +1079,21 @@ export class SpannerStore implements GraphStore {
       params.prov = provenance;
     }
     sql += ' ORDER BY kind, target, line_key, col_key';
-    const rows = await this.q<SpannerEdgeRow>(sql, params);
+    const rows = await this.located<SpannerEdgeRow>(EDGE_COLS, 'edges', sql, params,
+      'source_file_path', kinds?.length || provenance ? undefined : 'out:' + sourceId);
     return rows.map(rowToEdge);
   }
 
   async getIncomingEdges(targetId: string, kinds?: EdgeKind[]): Promise<Edge[]> {
-    let sql = `SELECT ${EDGE_COLS} FROM edges WHERE target = @tgt`;
+    let sql = 'WHERE target = @tgt';
     const params: Record<string, unknown> = { tgt: targetId };
     if (kinds && kinds.length > 0) {
       sql += ' AND kind IN UNNEST(@kinds)';
       params.kinds = kinds;
     }
     sql += ' ORDER BY kind, id, line_key, col_key';
-    const rows = await this.q<SpannerEdgeRow>(sql, params);
+    const rows = await this.located<SpannerEdgeRow>(EDGE_COLS, 'edges', sql, params,
+      'source_file_path', kinds?.length ? undefined : 'in:' + targetId);
     return rows.map(rowToEdge);
   }
 
@@ -1064,18 +1112,18 @@ export class SpannerStore implements GraphStore {
 
     const out: Edge[] = [];
     if (direction === 'outgoing' || direction === 'both') {
-      const rows = await this.q<SpannerEdgeRow>(
-        `SELECT ${EDGE_COLS} FROM edges WHERE id IN UNNEST(@ids)${kindFilter} ` +
+      const rows = await this.located<SpannerEdgeRow>(
+        EDGE_COLS, 'edges', `WHERE id IN UNNEST(@ids)${kindFilter} ` +
           'ORDER BY id, kind, target, line_key, col_key',
-        params
+        params, 'source_file_path'
       );
       for (const row of rows) out.push(rowToEdge(row));
     }
     if (direction === 'incoming' || direction === 'both') {
-      const rows = await this.q<SpannerEdgeRow>(
-        `SELECT ${EDGE_COLS} FROM edges WHERE target IN UNNEST(@ids)${kindFilter} ` +
+      const rows = await this.located<SpannerEdgeRow>(
+        EDGE_COLS, 'edges', `WHERE target IN UNNEST(@ids)${kindFilter} ` +
           'ORDER BY target, kind, id, line_key, col_key',
-        params
+        params, 'source_file_path'
       );
       for (const row of rows) out.push(rowToEdge(row));
     }
@@ -1136,10 +1184,10 @@ export class SpannerStore implements GraphStore {
       // left by a deletion) must still be returned — `getEdgesForNodes`
       // returns it, and the traverser relies on seeing the edge even when it
       // cannot follow it. An inner join would silently drop those.
-      return this.q<Record<string, unknown>>(
-        `SELECT ${edgeCols}, ${nodeCols} FROM edges e LEFT JOIN nodes n ON n.id = ${join} ` +
-          `WHERE ${anchor} IN UNNEST(@ids)${kindFilter} ORDER BY ${order}`,
-        params
+      return this.located<Record<string, unknown>>(
+        `${edgeCols}, ${nodeCols}`, `edges e LEFT JOIN nodes n ON n.id = ${join}`,
+        `WHERE ${anchor} IN UNNEST(@ids)${kindFilter} ORDER BY ${order}`,
+        params, 'e.source_file_path'
       );
     };
 
@@ -1160,16 +1208,14 @@ export class SpannerStore implements GraphStore {
 
   async findEdgesBetweenNodes(nodeIds: string[], kinds?: EdgeKind[]): Promise<Edge[]> {
     if (nodeIds.length === 0) return [];
-    let sql =
-      `SELECT ${EDGE_COLS} FROM edges ` +
-      'WHERE id IN UNNEST(@ids) AND target IN UNNEST(@ids)';
+    let sql = 'WHERE id IN UNNEST(@ids) AND target IN UNNEST(@ids)';
     const params: Record<string, unknown> = { ids: nodeIds };
     if (kinds && kinds.length > 0) {
       sql += ' AND kind IN UNNEST(@kinds)';
       params.kinds = kinds;
     }
     sql += ' ORDER BY id, kind, target, line_key, col_key';
-    const rows = await this.q<SpannerEdgeRow>(sql, params);
+    const rows = await this.located<SpannerEdgeRow>(EDGE_COLS, 'edges', sql, params, 'source_file_path');
     return rows.map(rowToEdge);
   }
 
@@ -3233,6 +3279,7 @@ export class SpannerStore implements GraphStore {
    */
   async insertEdges(edges: Edge[], options?: { completeGroups: true }): Promise<number> {
     if (!edges.length) return 0;
+    this.covered.clear();
     // A standalone append can insert a site before slot zero. Merge with
     // existing siblings and renumber atomically so retries cannot lose one.
     // Complete fan-in restores need only the source files’ maps.
@@ -3295,7 +3342,7 @@ export class SpannerStore implements GraphStore {
       afterRefId !== undefined
         ? `(seq > ${intLit(afterSeq)} OR (seq = ${intLit(afterSeq)} AND ref_id > @afterRefId))`
         : `seq > ${intLit(afterSeq)}`;
-    const rows = await this.q<{
+    const rows = await this.located<{
       ref_id: string;
       seq: number;
       from_node_id: string;
@@ -3307,12 +3354,12 @@ export class SpannerStore implements GraphStore {
       file_path: string;
       language: string;
     }>(
-      `SELECT ref_id, seq, from_node_id, reference_name, reference_kind, line, col,
-              candidates, file_path, language
-       FROM unresolved_refs
-       WHERE status = 'pending' AND ${cursorPred}
+      `ref_id, seq, from_node_id, reference_name, reference_kind, line, col,
+              candidates, file_path, language`, 'unresolved_refs',
+      `WHERE status = 'pending' AND ${cursorPred}
        ORDER BY seq, ref_id LIMIT ${intLit(limit)}`,
-      afterRefId !== undefined ? { afterRefId } : undefined
+      afterRefId !== undefined ? { afterRefId } : undefined, 'file_path',
+      afterRefId === undefined ? `refs:${afterSeq}:${limit}` : undefined
     );
     return rows.map((r) => ({
       refId: r.ref_id,

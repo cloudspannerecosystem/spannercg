@@ -2747,8 +2747,12 @@ export class QueryBuilder {
    * rationale as resolution's AMBIGUOUS_NAME_CEILING (#999) — and retrying an
    * arbitrary subset would be both wasted work and incoherent coverage.
    */
-  getRetryableFailedReferences(names: string[], perNameCeiling: number = 500): UnresolvedReference[] {
+  getRetryableFailedReferences(names: string[], perNameCeiling: number = 500, compilerCalls = false): UnresolvedReference[] {
     if (names.length === 0) return [];
+
+    // Compiler calls have already been invalidated by dependency, never by
+    // name alone. Leave their persisted misses parked without loading them.
+    const retry = compilerCalls ? " AND (reference_kind = 'calls' AND language IN ('typescript','tsx')) IS NOT TRUE" : '';
 
     // Pass 1: per-tail counts, chunked under the SQLite parameter limit.
     const retryNames: string[] = [];
@@ -2757,7 +2761,7 @@ export class QueryBuilder {
       const placeholders = chunk.map(() => '?').join(',');
       const counts = this.db
         .prepare(
-          `SELECT name_tail, COUNT(*) as count FROM unresolved_refs WHERE status = 'failed' AND name_tail IN (${placeholders}) GROUP BY name_tail`
+          `SELECT name_tail, COUNT(*) as count FROM unresolved_refs WHERE status = 'failed'${retry} AND name_tail IN (${placeholders}) GROUP BY name_tail`
         )
         .all(...chunk) as Array<{ name_tail: string; count: number }>;
       for (const row of counts) {
@@ -2772,7 +2776,7 @@ export class QueryBuilder {
       const chunk = retryNames.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(',');
       const chunkRows = this.db
-        .prepare(`SELECT * FROM unresolved_refs WHERE status = 'failed' AND name_tail IN (${placeholders})`)
+        .prepare(`SELECT * FROM unresolved_refs WHERE status = 'failed'${retry} AND name_tail IN (${placeholders})`)
         .all(...chunk) as UnresolvedRefRow[];
       rows.push(...chunkRows);
     }

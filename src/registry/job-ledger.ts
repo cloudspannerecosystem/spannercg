@@ -24,6 +24,7 @@ import { releaseTransaction } from '../db/spanner-client';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 import type { RegistryStore } from './registry-store';
+import type { RegistryReceipts } from './registry-push';
 import type { SpannerRwTransaction } from '../db/spanner-store';
 
 export interface JobHandle {
@@ -248,6 +249,10 @@ export class JobLedger {
 
   private recordTransition(txn: SpannerRwTransaction, handle: JobHandle, seq: number, from: string, to: string, detail?: string): void {
     txn.update('index_jobs', { repo_id: handle.repoId, job_id: handle.jobId, state: to });
+    this.recordEvent(txn, handle, seq, from, to, detail);
+  }
+
+  private recordEvent(txn: SpannerRwTransaction, handle: JobHandle, seq: number, from: string, to: string, detail?: string): void {
     txn.insert('job_events', {
       repo_id: handle.repoId, job_id: handle.jobId, seq,
       at_time: 'spanner.commit_timestamp()', from_state: from, to_state: to, detail: detail ?? null,
@@ -322,8 +327,20 @@ export class JobLedger {
    * transaction, then advance head_sha, self-configure artifact_policy on
    * the first artifact-carrying DONE, clear active_job_id, flip DONE.
    */
-  async commitPoint(handle: JobHandle, opts: { targetSha: string | null; artifactCarried: boolean; summary?: string }): Promise<boolean> {
-    return this.predicated(handle, 'PUSH_REGISTRY', (txn, current, seq, policy) => {
+  async commitPoint(handle: JobHandle, opts: {
+    targetSha: string | null; artifactCarried: boolean; summary?: string; receipts?: RegistryReceipts;
+  }): Promise<boolean> {
+    // A bounded, symbol-free diff needs no separate registry write phase.
+    // Guard its receipts and both events with the same predicate as DONE.
+    const { receipts } = opts;
+    return this.predicated(handle, receipts ? 'PUSH_GRAPH' : 'PUSH_REGISTRY', (txn, current, seq, policy) => {
+      if (receipts) {
+        const repo_id = handle.repoId;
+        if (receipts.upserts.size) txn.upsert('registry_files', Array.from(receipts.upserts,
+          ([file_path, fingerprint]) => ({ repo_id, file_path, fingerprint })));
+        if (receipts.removed.length) txn.deleteRows('registry_files', receipts.removed.map(p => [repo_id, p]));
+        this.recordEvent(txn, handle, seq++, current, 'PUSH_REGISTRY');
+      }
       const repoUpdate: Record<string, unknown> = {
         repo_id: handle.repoId, active_job_id: null, updated_at: 'spanner.commit_timestamp()',
       };
@@ -338,12 +355,7 @@ export class JobLedger {
         repo_id: handle.repoId, job_id: handle.jobId, state: 'DONE',
         finished_at: 'spanner.commit_timestamp()',
       });
-      txn.insert('job_events', {
-        repo_id: handle.repoId, job_id: handle.jobId,
-        seq,
-        at_time: 'spanner.commit_timestamp()', from_state: current, to_state: 'DONE',
-        detail: opts.targetSha ?? null,
-      });
+      this.recordEvent(txn, handle, seq, 'PUSH_REGISTRY', 'DONE', opts.targetSha ?? undefined);
     });
   }
 }

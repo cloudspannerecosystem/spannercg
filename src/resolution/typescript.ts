@@ -6,6 +6,7 @@
  * https://opensource.org/licenses/MIT.
  */
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import type * as TS from 'typescript';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 
@@ -59,7 +60,7 @@ export class TypeScriptCalls {
       }),
     };
     const system = { ...ts.sys, ...reads };
-    const roots = [...new Set([...context.getAllFiles(), ...changed])]
+    const roots = [...new Set([...context.getAllFiles(), ...changed])].sort()
       .filter(f => /\.[cm]?tsx?$/i.test(f)).map(f => path.resolve(root, f)).filter(system.fileExists);
     const dirty = new Set(modified);
     let old = previous?.program;
@@ -112,6 +113,35 @@ export class TypeScriptCalls {
 
   *importPairs(): Iterable<[string,string]> {
     for (const [target, callers] of this.imports) for (const file of callers) yield [file, target];
+  }
+
+  private ambient?: string;
+
+  // Scripts, ambient modules and augmentations affect callers without an
+  // import edge. Include their transitive inputs, in compiler merge order.
+  ambientKey(): string {
+    if (this.ambient) return this.ambient;
+    const {ts, program} = this;
+    const files = program.getSourceFiles();
+    const ambient = new Set<string>(), deps = new Map<string, string[]>();
+    for (const [owner, target] of this.importPairs()) {
+      if (!deps.has(owner)) deps.set(owner, []);
+      deps.get(owner)!.push(target);
+    }
+    for (const file of files) {
+      if (!ts.isExternalModule(file) || file.isDeclarationFile ||
+          file.statements.some(s => ts.isModuleDeclaration(s) &&
+            (ts.isStringLiteral(s.name) || s.flags & ts.NodeFlags.GlobalAugmentation))) {
+        ambient.add(this.relative(file.fileName));
+      }
+    }
+    for (const file of ambient) for (const dep of deps.get(file) ?? []) ambient.add(dep);
+    const hash = createHash('sha256');
+    for (const file of files) {
+      const name = this.relative(file.fileName);
+      if (ambient.has(name)) hash.update(JSON.stringify([name, file.text]));
+    }
+    return this.ambient = hash.digest('hex');
   }
 
   /** Follow actual module imports through barrels, including cycles. */

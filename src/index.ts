@@ -1125,7 +1125,7 @@ export class CodeGraph {
         }
         const changed = source?.changed ?? options.paths;
         const affected = new Set(source ? affectedFiles(this.db.getDb(), this.projectRoot, source.changed, source,
-          options.typeScript ? paths => this.resolver.typeScriptDependents(paths) : undefined) : []);
+          options.typeScript ? paths => this.resolver.typeScriptDependents(paths, this.orchestrator.gitFiles(source.changed)) : undefined) : []);
         if (!source && options.typeScript && changed) {
           for (const p of this.resolver.typeScriptDependents(changed)) affected.add(p);
         }
@@ -1243,9 +1243,11 @@ export class CodeGraph {
             // and re-resolve just that set. On a sync where no failed ref
             // matches, this is one indexed lookup.
             const tRetry = Date.now();
+            // For sealed Git snapshots the dependency pass already refreshed
+            // TypeScript call edges and parked misses, including across reopen.
             const retryable = this.queries.getRetryableFailedReferences(
               this.queries.getNodeNamesByFiles(result.changedFilePaths),
-              incremental ? Infinity : undefined
+              incremental ? Infinity : undefined, Boolean(source && options.typeScript)
             );
             if (retryable.length > 0) {
               options.onProgress?.({
@@ -2669,7 +2671,7 @@ export class CodeGraph {
         await this.spannerStore.deleteFiles(orphans);
       }
 
-      // Only reads overlap. Registry writes still require PUSH_REGISTRY.
+      // Only reads overlap. Registry writes still require the ledger predicate.
       // Keep large full reconciliations streamed after the graph phase.
       const receiptsPromise = regStore.getRegistryFiles(regCfg.repoId, diff.paths);
       const registry = () => prepareRegistryPush({
@@ -2696,9 +2698,13 @@ export class CodeGraph {
 
       await testSeam('between-pushes', this.projectRoot);
       stage = 'PUSH_REGISTRY';
-      if (!(await ledger.transition(handle, 'PUSH_GRAPH', 'PUSH_REGISTRY'))) throw new Error('fenced before PUSH_REGISTRY');
-      const writeRegistry = await (prepared ?? registry());
-      result.registry = await writeRegistry();
+      const registryPlan = await (prepared ?? registry());
+      if (!registryPlan.receipts) {
+        if (!(await ledger.transition(handle, 'PUSH_GRAPH', 'PUSH_REGISTRY'))) throw new Error('fenced before PUSH_REGISTRY');
+        await registryPlan.write();
+      } else if (registryPlan.receipts.upserts.size || registryPlan.receipts.removed.length) {
+        await testSeam('registry-request', this.projectRoot);
+      }
 
       // Publish only while we still own the graph. A crash before the ledger
       // commit leaves no matching local checkpoint and forces a full diff.
@@ -2708,9 +2714,12 @@ export class CodeGraph {
 
       await testSeam('before-commit', this.projectRoot);
       const tCommit = Date.now();
-      const committed = await ledger.commitPoint(handle, { targetSha, artifactCarried: carriedScip, summary });
+      const committed = await ledger.commitPoint(handle, {
+        targetSha, artifactCarried: carriedScip, summary, receipts: registryPlan.receipts,
+      });
       tlog(`[push-timing] registry commit point: ${Date.now() - tCommit}ms`);
       if (!committed) throw new Error('fenced before registry commit');
+      result.registry = registryPlan.result();
       clearPublishedDirtySet(raw, diff);
       manifest.commit?.();
       hb.stop();
