@@ -36,7 +36,7 @@ export interface JobHandle {
 }
 
 export type ClaimResult =
-  | { claimed: true; handle: JobHandle; adopted: boolean; plannedHeal: string[] }
+  | { claimed: true; handle: JobHandle; adopted: boolean; plannedHeal: string[]; planned?: boolean }
   | { claimed: false; reason: 'writer-active' | 'artifact-required' };
 
 // Reserved non-UUID marker. A shared purge spans multiple transactions.
@@ -70,6 +70,8 @@ export class JobLedger {
     targetSha: string | null;
     artifactCarried: boolean;
     expected?: { database: string; head: string | null };
+    /** Complete recovery plan for a specific next epoch, subject to graph-side validation. */
+    plan?: { epoch: number; paths: string[] };
     artifactUri?: string;
     corpusHash?: string;
   }): Promise<ClaimResult> {
@@ -156,24 +158,29 @@ export class JobLedger {
       }
 
       const epoch = Number(repo.writer_epoch) + 1;
+      const handle = { repoId, jobId, epoch, ttlMs, supportsSummary };
+      // A takeover or intervening claim invalidates the precomputed plan.
+      const paths = !repo.active_job_id && opts.plan?.epoch === epoch && opts.plan.paths.length <= 1_000
+        ? opts.plan.paths : undefined;
       txn.insert('index_jobs', {
         repo_id: repoId, job_id: jobId, epoch, kind,
         target_sha: targetSha ?? '', corpus_hash: corpusHash ?? null,
-        state: 'PENDING', artifact_uri: artifactUri ?? null,
+        state: paths ? 'PUSH_GRAPH' : 'PENDING', artifact_uri: artifactUri ?? null,
         worker: `${os.hostname()}:pid${process.pid}`,
         heartbeat_at: 'spanner.commit_timestamp()', // NEVER null (§4.1: F14)
         created_at: 'spanner.commit_timestamp()',
       });
-      txn.insert('job_events', {
-        repo_id: repoId, job_id: jobId, seq: 1,
-        at_time: 'spanner.commit_timestamp()', from_state: null, to_state: 'PENDING', detail: kind,
-      });
+      this.recordEvent(txn, handle, 1, null, 'PENDING', kind);
+      if (paths) {
+        this.writePlan(txn, handle, paths, 0);
+        this.recordEvent(txn, handle, 2, 'PENDING', 'PUSH_GRAPH', `planned ${paths.length}`);
+      }
       txn.update('repos', {
         repo_id: repoId, writer_epoch: epoch, active_job_id: jobId,
         updated_at: 'spanner.commit_timestamp()',
       });
       await txn.commit();
-      return { claimed: true, adopted: false, plannedHeal, handle: { repoId, jobId, epoch, ttlMs, supportsSummary } };
+      return { claimed: true, adopted: false, plannedHeal, handle, planned: !!paths };
     });
   }
 
@@ -252,7 +259,7 @@ export class JobLedger {
     this.recordEvent(txn, handle, seq, from, to, detail);
   }
 
-  private recordEvent(txn: SpannerRwTransaction, handle: JobHandle, seq: number, from: string, to: string, detail?: string): void {
+  private recordEvent(txn: SpannerRwTransaction, handle: JobHandle, seq: number, from: string | null, to: string, detail?: string): void {
     txn.insert('job_events', {
       repo_id: handle.repoId, job_id: handle.jobId, seq,
       at_time: 'spanner.commit_timestamp()', from_state: from, to_state: to, detail: detail ?? null,
@@ -278,15 +285,19 @@ export class JobLedger {
     );
   }
 
+  private writePlan(txn: SpannerRwTransaction, handle: JobHandle, paths: string[], offset: number): void {
+    if (paths.length) txn.upsert('job_planned_files', paths.map((file_path, k) => ({
+      repo_id: handle.repoId, job_id: handle.jobId, seq: offset + k, file_path,
+    })));
+  }
+
   /** Earlier chunks commit in PENDING. Atomically publishing the final
    *  chunk and PUSH_GRAPH keeps a partial plan invisible to graph writers. */
   async persistPlannedFiles(handle: JobHandle, paths: string[], startGraph = false): Promise<boolean> {
     for (let i = 0; i < paths.length || (startGraph && i === 0); i += 2000) {
       const chunk = paths.slice(i, i + 2000);
       const ok = await this.predicated(handle, 'PENDING', (txn, current, seq) => {
-        if (chunk.length) txn.upsert('job_planned_files', chunk.map((file_path, k) => ({
-          repo_id: handle.repoId, job_id: handle.jobId, seq: i + k, file_path,
-        })));
+        this.writePlan(txn, handle, chunk, i);
         if (startGraph && i + chunk.length === paths.length) {
           this.recordTransition(txn, handle, seq, current, 'PUSH_GRAPH', `planned ${paths.length}`);
         }

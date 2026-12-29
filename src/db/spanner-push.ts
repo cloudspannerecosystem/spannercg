@@ -38,7 +38,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Node, Edge, FileRecord, type GraphStats } from '../types';
 import type { QueryBuilder } from './queries';
-import { SpannerStore, type PatchStats } from './spanner-store';
+import { SpannerStore, type CommitPatch, type PatchStats } from './spanner-store';
 import { positionMaps, symbolIdentity } from '../extraction/extraction-version';
 import { shouldStoreSource, type SpannerBackendConfig } from './spanner-config';
 import { chunkByBudget } from './batch-budget';
@@ -256,6 +256,8 @@ export async function pushGraphToSpanner(opts: {
   beforeDelete?: () => Promise<void>;
   /** The claimed writer publishes these entries together under its fence. */
   pendingMetadata?: Record<string, string>;
+  /** Only a single part that fits a single atomic group can publish its checkpoint. */
+  commitPatch?: CommitPatch;
 }): Promise<PushResult> {
   const { raw, queries, store, projectRoot, shard, beforeSlab, storeSource } = opts;
   const leader = !shard || shard.index === 0;
@@ -320,7 +322,8 @@ export async function pushGraphToSpanner(opts: {
         ? readBodies(projectRoot, bodyPaths, diff.localByPath, opts.git) : [];
       if (patch && !prior) patch.base = 'remote';
       if (!await store.patchBundles(bundles, bodies, beforeSlab ?? opts.beforeDelete,
-        patch && {prior, removed, bodyPaths, stats: patch, receipts: remoteByPath})) {
+        patch && {prior, removed, bodyPaths, stats: patch, receipts: remoteByPath,
+          commit: parts.length === 1 ? opts.commitPatch : undefined})) {
         complete = false;
         break;
       }
@@ -775,6 +778,12 @@ export async function restoreIncomingEdges(
   return incoming.length > 0 ? await store.insertEdges(incoming, { completeGroups: true }) : 0;
 }
 
+export function boundedMetadata(entries: Record<string, string>): boolean {
+  const rows = Object.entries(entries);
+  return rows.length <= 1_000 && rows.reduce((n, [k, v]) =>
+    n + Buffer.byteLength(k) + Buffer.byteLength(v) + 256, 0) <= 4 * 1024 * 1024;
+}
+
 /**
  * Publish lifecycle metadata, aggregates and the checkpoint in one fenced
  * transaction. Exceptionally large stamps use the original per-value writes
@@ -784,12 +793,10 @@ export async function publishPushMetadata(
   store: SpannerStore, entries: Record<string, string>, jobId: string, fenceKey: string, epoch: number
 ): Promise<boolean> {
   const guard = { key: fenceKey, expect: (cur: string | null) => cur === String(epoch) };
-  const rows = Object.entries(entries);
-  const bytes = rows.reduce((n, [k, v]) => n + Buffer.byteLength(k) + Buffer.byteLength(v) + 256, 0);
-  if (rows.length <= 1_000 && bytes <= 4 * 1024 * 1024) {
+  if (boundedMetadata(entries)) {
     return store.stampMetadataAtomic({ ...entries, push_manifest_job: jobId }, guard);
   }
-  for (const [key, value] of rows) {
+  for (const [key, value] of Object.entries(entries)) {
     try {
       if (!await store.stampMetadataAtomic({ [key]: value }, guard)) return false;
     } catch (err) {

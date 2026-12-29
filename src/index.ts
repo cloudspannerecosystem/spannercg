@@ -2506,9 +2506,9 @@ export class CodeGraph {
     const { RegistryStore } = await import('./registry/registry-store');
     const { prepareRegistryPush } = await import('./registry/registry-push');
     const { JobLedger, HeartbeatRunner, newJobId } = await import('./registry/job-ledger');
-    const { gitHead, computePushDiff, clearPublishedDirtySet, publishPushMetadata } = await import('./db/spanner-push');
+    const { gitHead, computePushDiff, clearPublishedDirtySet, publishPushMetadata, boundedMetadata } = await import('./db/spanner-push');
     const { testSeam } = await import('./registry/test-seams');
-    const { beginPushManifest } = await import('./db/push-manifest');
+    const { beginPushManifest, checkpointJob } = await import('./db/push-manifest');
 
     const tRegOpen = Date.now();
     // Keep only the transport warm. Placement, ancestry, policy and epoch are
@@ -2562,13 +2562,31 @@ export class CodeGraph {
         }
       }
       tlog(`[push-timing] head-sha + ancestry check: ${Date.now() - tAncestry}ms`);
+      // A sealed Git writer holds the local lock through publication. Prepare
+      // the plan optimistically, then validate each database's version in
+      // its own write transaction. No remote writes precede the claim.
+      const jobId = newJobId();
+      const journal = (epoch: number, priorJob: string | null, priorSha: string | null) => beginPushManifest(raw, {
+        target: JSON.stringify([placement, regCfg, this.snapshot ? this.queries.getMetadata('git_inputs') : null,
+          storeSource, process.env.SPANNERCG_MAX_STORED_CONTENT_BYTES]),
+        git: !!this.snapshot, jobId, epoch, targetSha, priorJob, priorSha,
+      });
+      const epoch = Number(registered?.writer_epoch) + 1;
+      const expectedJob = this.snapshot && checkpointSha && registered && !registered.active_job_id
+        ? checkpointJob(raw) : null;
+      const early = expectedJob ? journal(epoch, expectedJob, checkpointSha) : undefined;
+      const tPreview = Date.now();
+      const preview = early?.paths
+        ? await computePushDiff(raw, this.queries, this.spannerStore, early.paths, early.owners) : undefined;
+      const previewMs = Date.now() - tPreview;
       const tClaim = Date.now();
       // `--no-scip-guard` acts as a one-run override of `artifact_policy =
       // 'required'` at claim time; commitPoint receives `carriedScip`,
       // so the repo's policy stays `'required'` for future runs and only flips
       // `'optional' -> 'required'` when a real `--scip` artifact was supplied.
       const claim = await ledger.claim({
-        repoId: regCfg.repoId, jobId: newJobId(),
+        repoId: regCfg.repoId, jobId,
+        plan: preview?.paths ? {epoch, paths: [...preview.allChanged, ...preview.removed]} : undefined,
         kind: 'index',
         expected: { database: cfg.database, head: priorSha },
         targetSha, artifactCarried: carriedScip || Boolean(opts?.noScip),
@@ -2588,17 +2606,19 @@ export class CodeGraph {
         );
       }
       handle = claim.handle;
+      if (claim.adopted && preview?.paths) throw new Error('Ambiguous plan claim. Retry the push to reconcile.');
       let myEpoch = handle.epoch;
 
-      // Fence the GRAPH database at claim time (§4.1 step 3): per-repo key.
+      // A preplanned writer takes the graph fence in its first write.
+      // All other writers fence before discovering what needs recovery.
       const tFence = Date.now();
       const fenceKey = `writer_epoch:${regCfg.repoId}`;
       let priorJob: string | null = null;
-      let fenced = await this.spannerStore.casMetadata(fenceKey, String(myEpoch), (cur, job) => {
+      let fenced = !claim.planned && await this.spannerStore.casMetadata(fenceKey, String(myEpoch), (cur, job) => {
         priorJob = job;
         return cur === null || Number(cur) < myEpoch;
       }, 'push_manifest_job');
-      if (!fenced) {
+      if (!claim.planned && !fenced) {
         checkpointSha = null;
         // A stored fence ABOVE our fresh claim is the epoch-chain-reset
         // state (registry purged/rebuilt while the graph survived — e.g. a
@@ -2615,14 +2635,25 @@ export class CodeGraph {
           if (fenced) tlog(`[push-timing] graph fence: epoch fast-forwarded to ${myEpoch} over a stale fence`);
         }
       }
-      if (!fenced) throw new Error('Stopped safely: a newer indexing run has taken over this repo — nothing from this run was applied.');
-      tlog(`[push-timing] graph fence: ${Date.now() - tFence}ms`);
+      if (!claim.planned && !fenced) throw new Error('Stopped safely: a newer indexing run has taken over this repo — nothing from this run was applied.');
+      if (fenced) tlog(`[push-timing] graph fence: ${Date.now() - tFence}ms`);
 
       await testSeam('after-claim', this.projectRoot);
       hb = new HeartbeatRunner(ledger, handle);
       hb.start();
+      const takeFence = async (publication?: Parameters<SpannerStore['casMetadata']>[4]) => {
+        fenced = await this.spannerStore!.casMetadata(fenceKey, String(myEpoch), (cur, job) => {
+          hb!.assertLive(); // Also on an SDK retry.
+          return cur === String(myEpoch - 1) && job === expectedJob;
+        }, 'push_manifest_job', publication);
+        if (!fenced) throw new Error('Graph checkpoint changed before publication. Retry the push.');
+      };
+      // Concurrent first chunks share the acquisition. Later attempts,
+      // including retries, must still re-read the live fence.
+      let firstFence: Promise<void> | undefined;
       const fenceCheck = async (): Promise<void> => {
         hb!.assertLive();
+        if (!fenced) return firstFence ??= takeFence();
         const cur = await this.spannerStore!.getMetadata(fenceKey);
         if (cur !== String(myEpoch)) throw new Error('Stopped: a newer indexing run has taken over this repo — its results win, and this run backed off safely.');
       };
@@ -2638,20 +2669,15 @@ export class CodeGraph {
       // The final plan chunk commits together with PUSH_GRAPH. Until then
       // the job is PENDING and no graph data can have been written.
       stage = 'PUSH_GRAPH';
-      const tDiff = Date.now();
-      const manifest = beginPushManifest(raw, {
-        target: JSON.stringify([placement, regCfg, this.snapshot ? this.queries.getMetadata('git_inputs') : null,
-          storeSource, process.env.SPANNERCG_MAX_STORED_CONTENT_BYTES]),
-        git: !!this.snapshot, jobId: handle.jobId, epoch: myEpoch, targetSha, priorJob,
-        priorSha: claim.adopted || claim.plannedHeal.length || Number(registered?.writer_epoch) !== myEpoch - 1
-          ? null : checkpointSha,
-      });
+      const tDiff = Date.now() - (claim.planned ? previewMs : 0);
+      const manifest = claim.planned ? early! : journal(myEpoch, priorJob,
+        claim.adopted || claim.plannedHeal.length || epoch !== myEpoch ? null : checkpointSha);
       const pendingMetadata: Record<string, string> = {};
       // A crash can leave matching old receipts after partial deletions.
       // Force recovery through the normal graph diff and incoming-edge pass.
       const recover = !manifest.paths && myEpoch > 1
         ? await regStore.interruptedGraphFiles(regCfg.repoId) : claim.plannedHeal;
-      const diff = await computePushDiff(raw, this.queries, this.spannerStore, manifest.paths,
+      const diff = claim.planned ? preview! : await computePushDiff(raw, this.queries, this.spannerStore, manifest.paths,
         [...(this.snapshot && !manifest.paths ? this.queries.getAllFilePaths() : manifest.owners ?? []), ...recover]);
       diff.fanIn = manifest.fanIn;
       manifest.bind?.(diff);
@@ -2661,7 +2687,7 @@ export class CodeGraph {
       // when the successor no longer has that file in its checkout.
       const orphans = recover.filter(p => !diff.remoteByPath.has(p));
       const plan = [...new Set([...diff.allChanged, ...diff.removed, ...orphans])];
-      if (!(await ledger.persistPlannedFiles(handle, plan, true))) {
+      if (!claim.planned && !(await ledger.persistPlannedFiles(handle, plan, true))) {
         throw new Error('fenced before PUSH_GRAPH');
       }
       tlog(`[push-timing] plan persist + transition: ${Date.now() - tPlan}ms (${plan.length} planned)`);
@@ -2682,19 +2708,28 @@ export class CodeGraph {
       const prepared = this.snapshot && diff.paths ? registry() : undefined;
       (prepared ?? receiptsPromise).catch(() => undefined);
 
-      // Reuse the diff computed for plan persistence above — recomputing it
-      // inside pushGraphToSpanner doubled the full remote inventory pull
-      // (the claim + fence guarantee nothing wrote in between).
+      // A multipart patch takes the fence in its first guard instead. Never
+      // stamp a partial graph or publish ahead of streamed registry writes.
+      let stamped = false;
+      const commitPatch = async (apply?: import('./db/spanner-store').GraphPatch) => {
+        if (fenced || !boundedMetadata(pendingMetadata) || !(await prepared)?.receipts) return false;
+        if (apply) await testSeam('graph-slab', this.projectRoot);
+        await takeFence({entries: {...pendingMetadata, push_manifest_job: jobId}, apply});
+        stamped = true;
+        return true;
+      };
       const { encodeStatusSummary } = await import('./registry/status-summary');
       let summary: string | undefined;
       const result = await pushGraphToSpanner({
-        pendingMetadata, beforeDelete: fenceCheck,
+        pendingMetadata, beforeDelete: fenceCheck, commitPatch: claim.planned ? commitPatch : undefined,
         raw, queries: this.queries, store: this.spannerStore, projectRoot: this.projectRoot,
         beforeSlab: guard, diff, storeSource, git: this.snapshot,
         onStats: handle.supportsSummary ? (stats) => {
           summary = encodeStatusSummary(raw, stats, myEpoch, targetSha, cfg.database, regCfg.repoId);
         } : undefined,
       });
+      // Metadata-only revisions never reached a slab guard.
+      if (!fenced && !await commitPatch()) await takeFence();
 
       await testSeam('between-pushes', this.projectRoot);
       stage = 'PUSH_REGISTRY';
@@ -2709,7 +2744,7 @@ export class CodeGraph {
       // Publish only while we still own the graph. A crash before the ledger
       // commit leaves no matching local checkpoint and forces a full diff.
       hb.assertLive();
-      const published = await publishPushMetadata(this.spannerStore, pendingMetadata, handle.jobId, fenceKey, myEpoch);
+      const published = stamped || await publishPushMetadata(this.spannerStore, pendingMetadata, handle.jobId, fenceKey, myEpoch);
       if (!published) throw new Error('fenced before graph metadata publication');
 
       await testSeam('before-commit', this.projectRoot);

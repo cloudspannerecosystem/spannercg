@@ -338,6 +338,9 @@ export interface PatchStats {
   fallback?: string;
 }
 
+export type GraphPatch = (group: SpannerMutationGroup) => void;
+export type CommitPatch = (apply: GraphPatch) => Promise<boolean>;
+
 // Disjoint from legacy nonnegative columns and the -1 NULL sentinel.
 const OCCURRENCE_TAG = -2;
 const relationship = (e: Edge) => JSON.stringify([e.source, e.target, e.kind]);
@@ -2445,7 +2448,8 @@ export class SpannerStore implements GraphStore {
     key: string,
     next: string,
     allow: (current: string | null, observed: string | null) => boolean,
-    observeKey = key
+    observeKey = key,
+    publication?: { entries: Record<string, string>; apply?: GraphPatch }
   ): Promise<boolean> {
     await this.ensureReady();
     try {
@@ -2459,6 +2463,14 @@ export class SpannerStore implements GraphStore {
         if (!allow(values.get(key) ?? null, values.get(observeKey) ?? null)) {
           await releaseTransaction(txn);
           return false;
+        }
+        // Use the same scoped serializer as BatchWrite. The predicate,
+        // patch, checkpoint and new fence all share one commit or abort.
+        if (publication) {
+          publication.apply?.(this.repoId ? sharedMutations(this.repoId, txn) : txn);
+          const now = Date.now();
+          txn.upsert(this.metadataTable, Object.entries(publication.entries)
+            .map(([k, v]) => this.metadataRow(k, v, now)));
         }
         txn.upsert(this.metadataTable, this.metadataRow(key, next));
         await txn.commit();
@@ -2936,7 +2948,7 @@ export class SpannerStore implements GraphStore {
     bodies: Array<{path: string; content: string; contentHash: string}>,
     guard?: () => Promise<void>,
     plan?: { prior?: Parameters<SpannerStore['storeFileBundles']>[0]; removed: string[];
-      bodyPaths: string[]; stats: PatchStats; receipts?: Map<string, FileRecord> }
+      bodyPaths: string[]; stats: PatchStats; receipts?: Map<string, FileRecord>; commit?: CommitPatch }
   ): Promise<boolean> {
     type Row = Record<string, unknown>;
     const stats = plan?.stats;
@@ -3057,13 +3069,14 @@ export class SpannerStore implements GraphStore {
     if (!upserts && !relocations && !deletes && !auxiliary) return true;
 
     const stages: SpannerMutationGroup[][] = [];
+    let atomic: {apply: GraphPatch; commit: CommitPatch} | undefined;
     const cost = 32 * (upserts + relocations + deletes + auxiliary) + 96 * (nodes.upsert.length + nodes.moved.length + dead.length);
     if (cost <= 60_000) {
       // Count every cascaded edge against the budget, but let Spanner
       // remove it with the source. No delete ever targets a retained node.
       const doomed = new Set(dead);
       const stale = edges.missing.filter(e => !doomed.has(e.id as string)).map(edgeKey);
-      const group = this.group(g => {
+      const apply: GraphPatch = g => {
         if (stale.length) g.deleteRows('edges', stale);
         if (dead.length) g.deleteRows('nodes', dead);
         if (obsolete.length) g.deleteRows('unresolved_refs', obsolete);
@@ -3076,10 +3089,25 @@ export class SpannerStore implements GraphStore {
         if (files.length) g.upsert('files', files);
         if (content.length) g.upsert('file_contents', content);
         if (absent.length) g.deleteRows('file_contents', absent);
-      });
-      if ((this.groupBytes.get(group) ?? Infinity) <= Math.min(resolveByteBudget(), 4 * 1024 * 1024)) stages.push([group]);
+      };
+      const limit = Math.min(resolveByteBudget(), 4 * 1024 * 1024);
+      if (plan?.commit) {
+        // Meter scoped keys without encoding a throwaway BatchWrite proto.
+        let bytes = 0;
+        const skip = () => {};
+        const meter = withByteMeter({insert: skip, update: skip, upsert: skip, deleteRows: skip}, n => bytes += n);
+        apply(this.repoId ? sharedMutations(this.repoId, meter) : meter);
+        if (bytes <= limit) {
+          atomic = {apply, commit: plan.commit};
+          plan.stats.groups++;
+          plan.stats.estimatedBytes += bytes;
+        }
+      } else {
+        const group = this.group(apply);
+        if ((this.groupBytes.get(group) ?? Infinity) <= limit) stages.push([group]);
+      }
     }
-    if (!stages.length) {
+    if (!atomic && !stages.length) {
       if (!plan) return false;
       // Each stage may replay in arbitrary order. Drain outgoing edges
       // before packing node deletes so cascades cannot exceed the budget.
@@ -3102,6 +3130,14 @@ export class SpannerStore implements GraphStore {
 
     this.namesCache = this.statsCache = this.dominantCache = null;
     this.dropSearchShim();
+    if (atomic) {
+      try {
+        if (!await atomic.commit(atomic.apply)) await this.batchWrite([this.group(atomic.apply)], Infinity, guard);
+      } catch (err) {
+        if (SpannerStore.missingContentTable(err)) return fallback('content-schema');
+        throw err;
+      }
+    }
     for (const groups of stages) {
       if (stats) {
         stats.groups += groups.length;

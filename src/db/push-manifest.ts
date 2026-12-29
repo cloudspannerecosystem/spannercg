@@ -27,6 +27,16 @@ interface Publication {
   git?: boolean;
 }
 
+/** Speculation only. beginPushManifest must match the entire token and
+ * the graph transaction must independently verify the job and epoch. */
+export function checkpointJob(db: SqliteDatabase): string | null {
+  try {
+    const token = db.prepare("SELECT token FROM push_manifest WHERE path=''").get()?.token;
+    const checkpoint = token && JSON.parse(token);
+    return Array.isArray(checkpoint) && typeof checkpoint[4] === 'string' ? checkpoint[4] : null;
+  } catch { return null; } // New, rotated or damaged journal.
+}
+
 /**
  * Journal SQLite changes. Sync can edit the same HEAD, omit
  * ignored files, or replace just a SCIP document. A missing checkpoint,

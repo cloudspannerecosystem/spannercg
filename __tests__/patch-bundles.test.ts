@@ -107,7 +107,9 @@ it('drains outgoing edges before packed node deletes and fences each stage befor
   a.edges = a.nodes.map(n => ({source: n.id, target: '0', kind: 'calls'}));
   const guard = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
     .mockRejectedValueOnce(new Error('lost lease'));
-  await expect(store.patchBundles([], [], guard, plan([a], ['a.ts']))).rejects.toThrow('lost lease');
+  const commit = vi.fn();
+  await expect(store.patchBundles([], [], guard, {...plan([a], ['a.ts']), commit})).rejects.toThrow('lost lease');
+  expect(commit).not.toHaveBeenCalled();
   expect(write.mock.calls.map(([groups]) => groups.flatMap(g =>
     g.deleteRows.mock.calls.map(([table, keys]) => [table, keys.length]))))
     .toEqual([[['edges',550]], [['nodes',400],['nodes',150]]]);

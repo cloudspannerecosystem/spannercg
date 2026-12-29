@@ -6,11 +6,39 @@
  * https://opensource.org/licenses/MIT.
  */
 
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { SpannerStore } from '../src/db/spanner-store';
 import { JobLedger, newJobId } from '../src/registry/job-ledger';
 import { RegistryStore } from '../src/registry/registry-store';
 
 const handle = { repoId: 'org/repo', jobId: 'job', epoch: 2, ttlMs: 10000 };
+
+it.each([
+  [2, 0, true], [2, 1000, true], [2, 1001, false], [3, 1, false],
+] as const)('claims epoch 2 with a plan for epoch %i and %i files', async (epoch, count, planned) => {
+  const txn = {
+    run: async () => [[{ writer_epoch: 1, active_job_id: null }]],
+    commit: vi.fn(), insert: vi.fn(), upsert: vi.fn(), update: vi.fn(),
+  };
+  const ledger = new JobLedger({
+    runTransaction: (fn: (t: typeof txn) => Promise<unknown>) => fn(txn),
+  } as unknown as RegistryStore);
+  const paths = Array.from({ length: count }, (_, i) => String(i));
+  const result = await ledger.claim({
+    repoId: handle.repoId, jobId: handle.jobId, kind: 'sync', targetSha: 'sha', artifactCarried: false,
+    plan: { epoch, paths },
+  });
+  expect(result).toMatchObject({ claimed: true, adopted: false, planned });
+  expect(txn.commit).toHaveBeenCalledTimes(1);
+  expect(txn.insert).toHaveBeenCalledWith('index_jobs', expect.objectContaining({ state: planned ? 'PUSH_GRAPH' : 'PENDING' }));
+  expect(txn.insert.mock.calls.slice(1).map(([, e]) => e.to_state)).toEqual(planned ? ['PENDING', 'PUSH_GRAPH'] : ['PENDING']);
+  expect(txn.upsert.mock.calls.flatMap(([, rows]) => rows.map((r: { file_path: string }) => r.file_path)))
+    .toEqual(planned ? paths : []);
+});
 
 it.each([0, 1, 2000, 2001])('activates only the final transaction for a %i-file plan', async count => {
   const paths = Array.from({ length: count }, (_, i) => String(i));
@@ -109,8 +137,15 @@ it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('preserves even
       [1, 'PENDING'], [2, 'PENDING'], [3, 'PUSH_GRAPH'], [4, 'PUSH_REGISTRY'], [5, 'DONE'],
     ]);
 
-    const next = await claim();
-    await ledger.persistPlannedFiles(next, ['file', 'new'], true);
+    const opts = { repoId: repo, jobId: newJobId(), kind: 'index' as const, targetSha: 'b', artifactCarried: true,
+      plan: { epoch: h.epoch + 1, paths: ['file', 'new'] } };
+    const result = await ledger.claim(opts);
+    if (!result.claimed || !result.planned) throw new Error('expected an atomic plan');
+    const next = result.handle;
+    const retry = await ledger.claim(opts);
+    expect(retry).toMatchObject({ claimed: true, adopted: true });
+    expect(retry.claimed && retry.planned).toBeFalsy();
+    expect(await ledger.persistPlannedFiles(next, ['forged'], true)).toBe(false);
     const receipts = { upserts: new Map([['new', 'abc']]), removed: ['file'] };
     expect(await ledger.commitPoint(h, { targetSha: 'stale', artifactCarried: true, receipts })).toBe(false);
     expect((await store.getRegistryFiles(repo)).has('new')).toBe(false);
@@ -118,7 +153,115 @@ it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('preserves even
     expect(await store.getRegistryFiles(repo, ['file', 'new'])).toEqual(new Map([['new', 'abc']]));
     expect((await store.getJobEvents(repo, next.jobId)).map(e => e.to_state))
       .toEqual(['PENDING', 'PUSH_GRAPH', 'PUSH_REGISTRY', 'DONE']);
+
+    const abandoned = await ledger.claim({ ...opts, jobId: newJobId(), plan: { epoch: next.epoch + 1, paths: ['recover'] } });
+    if (!abandoned.claimed || !abandoned.planned) throw new Error('expected a durable recovery plan');
+    const takeover = await new JobLedger(store, 0).claim({
+      ...opts, jobId: newJobId(), plan: { epoch: next.epoch + 2, paths: ['unsafe'] },
+    });
+    expect(takeover).toMatchObject({ claimed: true, planned: false, plannedHeal: ['recover'] });
+    expect(await ledger.commitPoint(abandoned.handle, { targetSha: 'stale', artifactCarried: true, receipts })).toBe(false);
   } finally {
     await store.close();
   }
 }, 30000);
+
+it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('recovers sealed Git updates interrupted before and after the graph commit', async () => {
+  const { CodeGraph } = await import('../src');
+  const cfg = { backend: 'cloud' as const, instance: process.env.SPANNERCG_SPANNER_TEST_INSTANCE!,
+    gcpProjectId: process.env.SPANNERCG_SPANNER_TEST_PROJECT };
+  const id = Date.now().toString(36), repoId = handle.repoId, file = 'a.ts';
+  const database = 'shared:pool-' + id, catalog = 'catalog-' + id;
+  const graph = await SpannerStore.create({ ...cfg, database, repoId });
+  const registry = await RegistryStore.create({ ...cfg, database: catalog });
+  const root = mkdtempSync(join(tmpdir(), 'cg-publish-'));
+  const git = (...args: string[]) => execFileSync('git',
+    ['-C', root, '-c', 'user.name=test', '-c', 'user.email=t@example.org', ...args], { encoding: 'utf8' }).trim();
+  const commit = (name: string, source = `export function ${name}() {}\n`) => {
+    writeFileSync(join(root, file), source);
+    git('add', file);
+    git('commit', '-qm', name);
+    return git('rev-parse', 'HEAD');
+  };
+  let writer: ReturnType<typeof CodeGraph.initSync> | undefined;
+  try {
+    vi.stubEnv('SPANNERCG_SPANNER_BACKEND', cfg.backend);
+    vi.stubEnv('SPANNERCG_SPANNER_INSTANCE', cfg.instance);
+    vi.stubEnv('SPANNERCG_SPANNER_PROJECT', cfg.gcpProjectId);
+    vi.stubEnv('SPANNERCG_SPANNER_DATABASE', database);
+    vi.stubEnv('SPANNERCG_REGISTRY_DATABASE', catalog);
+    vi.stubEnv('SPANNERCG_REGISTRY_REPO_ID', repoId);
+    vi.stubEnv('SPANNERCG_STABLE_IDS', '1');
+    vi.stubEnv('SPANNERCG_POSITION_MAPS', '1');
+    git('init', '-q');
+    const first = commit('first');
+    writer = CodeGraph.initSync(root);
+    const push = () => writer!.pushToSpanner({ storeSource: true });
+    expect((await writer.indexAll({ git: { revision: first } })).success).toBe(true);
+    await push();
+
+    const second = commit('second');
+    await writer.sync({ git: { revision: second } });
+    const cas = SpannerStore.prototype.casMetadata;
+    const fence = vi.spyOn(SpannerStore.prototype, 'casMetadata').mockImplementationOnce(async function(this: SpannerStore, ...args) {
+      await graph.setMetadata('push_manifest_job', 'foreign');
+      return cas.call(this, ...args);
+    });
+    await expect(push()).rejects.toThrow(/Graph checkpoint changed/);
+    expect(fence.mock.calls[0]?.[4]?.apply).toBeTypeOf('function');
+    expect(await graph.getMetadata('push_manifest_job')).toBe('foreign');
+    expect(await graph.getMetadata('writer_epoch:' + repoId)).toBe('1');
+    expect(await graph.getNodesByName('first')).toHaveLength(1);
+    expect(await graph.getNodesByName('second')).toHaveLength(0);
+    expect((await graph.getFileContents([file])).get(file)).toContain('first');
+    expect(await registry.getRepo(repoId)).toMatchObject({ head_sha: first, active_job_id: null });
+    const inventory = vi.spyOn(SpannerStore.prototype, 'getAllFiles');
+    await push();
+    expect(inventory).toHaveBeenCalledOnce();
+    expect(await graph.getNodesByName('second')).toHaveLength(1);
+
+    const third = commit('third');
+    await writer.sync({ git: { revision: third } });
+    vi.spyOn(JobLedger.prototype, 'commitPoint').mockRejectedValueOnce(Error('lost registry commit'));
+    await expect(push()).rejects.toThrow('lost registry commit');
+    expect(fence.mock.calls.at(-1)?.[4]?.apply).toBeTypeOf('function');
+    expect(await graph.getMetadata('indexed_commit_sha')).toBe(third);
+    expect((await graph.getFileContents([file])).get(file)).toContain('third');
+    expect(await registry.getRepo(repoId)).toMatchObject({ head_sha: second, active_job_id: null });
+    await push();
+    expect(inventory).toHaveBeenCalledTimes(2);
+    expect(await registry.getRepo(repoId)).toMatchObject({ head_sha: third, active_job_id: null });
+    expect(await graph.getNodesByName('third')).toHaveLength(1);
+
+    // Even a no-op must advance the graph marker under the exact old
+    // epoch. A newer fence with an unchanged job must reject the stamp.
+    const priorJob = await graph.getMetadata('push_manifest_job');
+    await graph.setMetadata('writer_epoch:' + repoId, '999');
+    await expect(push()).rejects.toThrow(/Graph checkpoint changed/);
+    expect(await graph.getMetadata('push_manifest_job')).toBe(priorJob);
+    expect(await graph.getMetadata('writer_epoch:' + repoId)).toBe('999');
+    await push();
+    expect(await graph.getMetadata('writer_epoch:' + repoId)).toBe('1000');
+    const noop = await push();
+    expect(noop.filesPushed).toBe(0);
+    expect(fence.mock.calls.at(-1)?.[4]?.entries.indexed_commit_sha).toBe(third);
+    expect(await graph.getMetadata('writer_epoch:' + repoId)).toBe('1001');
+
+    // Parallel first batches must acquire the same fence exactly once.
+    vi.stubEnv('SPANNERCG_BATCHWRITE_CONCURRENCY', '2');
+    vi.stubEnv('SPANNERCG_BATCHWRITE_MAX_BYTES', '4096');
+    const large = commit('parallel', Array.from({length: 40}, (_, i) => `export function f${i}() {}`).join('\n'));
+    await writer.sync({git: {revision: large}});
+    fence.mockClear();
+    expect((await push()).patch!.groups).toBeGreaterThan(2);
+    expect(fence).toHaveBeenCalledOnce();
+    expect(await graph.getNodesByName('f39')).toHaveLength(1);
+    expect(await registry.getRepo(repoId)).toMatchObject({head_sha: large, active_job_id: null});
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    writer?.close();
+    await Promise.all([graph.close(), registry.close()]);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);

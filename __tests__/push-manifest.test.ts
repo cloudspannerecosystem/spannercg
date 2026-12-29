@@ -8,7 +8,7 @@
 
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { beginPushManifest } from '../src/db/push-manifest';
+import { beginPushManifest, checkpointJob } from '../src/db/push-manifest';
 import { QueryBuilder } from '../src/db/queries';
 import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { clearPublishedDirtySet, computeFingerprint, computePushDiff, extractorVersion, publishPushMetadata, pushGraphToSpanner } from '../src/db/spanner-push';
@@ -49,7 +49,9 @@ it('agrees with a full reconcile, including a rename, deletion, dirty owner and 
     UPDATE files SET scip_doc_hash=NULL WHERE path='untouched';
   `);
   queries.setMetadata('push_dirty_files', '["dirty"]');
+  expect(checkpointJob(db)).toBe('one');
   const { paths } = beginPushManifest(db, next);
+  expect(checkpointJob(db)).toBeNull(); // A rotated but uncommitted journal cannot authorize a plan.
   const localScan = vi.spyOn(queries, 'getAllFiles');
   const diff = await computePushDiff(db, queries, graph as unknown as SpannerStore, paths);
   expect(diff.paths).toEqual(['changed', 'deleted', 'dirty', 'new', 'old', 'scip']);
