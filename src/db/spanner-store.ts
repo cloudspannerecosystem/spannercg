@@ -592,6 +592,20 @@ export class SpannerStore implements GraphStore {
     return new SpannerStore(mod, client, db, profile, repoId);
   }
 
+  private async hasSegmentTable(): Promise<boolean> {
+    const [rows] = await this.db.run({
+      sql: 'SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = @name',
+      params: {name: this.repoId ? 'pool_graph_segments' : 'graph_segments'},
+    });
+    return rows.length > 0;
+  }
+
+  /** Drop verification must also detect orphaned uploads with no committed root. */
+  async hasStoredSegments(): Promise<boolean> {
+    await this.ensureReady();
+    return await this.hasSegmentTable() && (await this.q('SELECT 1 AS one FROM graph_segments LIMIT 1')).length > 0;
+  }
+
   /** Idempotent, child-first purge. Invalidate the schema stamp first so
    * a retry after a partial failure cannot attach to half a graph. */
   async purgeSharedGraph(repoId: string): Promise<void> {
@@ -599,11 +613,8 @@ export class SpannerStore implements GraphStore {
     await this.ensureReady();
     if (!this.db.runPartitionedUpdate) throw new Error('Missing partitioned DML support');
     for (const table of graphTables) {
-      if (table === 'graph_segments') {
-        // Pools created before the opt-in format have no segment table.
-        const [rows] = await this.db.run({sql: "SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='pool_graph_segments'"});
-        if (!rows.length) continue;
-      }
+      // Pools created before the opt-in format have no segment table.
+      if (table === 'graph_segments' && !await this.hasSegmentTable()) continue;
       await this.db.runPartitionedUpdate({
         sql: `DELETE FROM pool_${table} WHERE repo_id = @repo`, params: { repo: repoId },
       });

@@ -75,10 +75,10 @@ CREATE TABLE pool_graph_segments (
 ) PRIMARY KEY (repo_id, digest);
 ```
 
-The writer rejects mixed committed formats. Older clients have no such check. Keep older writers away from segment scopes. Roll back by switching clients to a separate verified row scope. Never clear a live root to convert formats.
+Upgraded writers that claim a registry job reject mixed committed formats. Exclude older clients, direct graph writes, sharded writers and writers without a registry claim from segment scopes. Roll back by switching clients to a separate verified row scope. Never clear a live root to convert formats.
 
 **Limits.** This path accepts sealed Git snapshots without SCIP. The limit is 1,000 files and 1,000 changed registry receipts, 32 MiB of expanded object data, 8 MiB of encoded object data and a separate 4 MiB expanded manifest. Shared references count towards the data bounds for each use. A rejected update keeps its prior head. These are format limits, not a cap on peak process memory. File encoding and SQLite hydration also require temporary memory. Staging verifies the entire live object set, and each revision writes a complete manifest. Neither cost is constant with repository size.
 
-**Retention.** Historical and unreachable objects remain until the scope is purged. Disabling source storage omits bodies from the next manifest but leaves prior bytes in storage and open readers. Apply source-equivalent access controls and retention policies. There is no online garbage collector. Drain readers and writers before retiring an experimental scope with the existing repository deletion workflow.
+**Retention.** Historical and unreachable objects remain until the scope is purged. Disabling source storage omits bodies from the next manifest but leaves prior bytes in storage and open readers. Apply source-equivalent access controls and retention policies. There is no online garbage collector. Stop all readers and writers, including superseded workers, before retiring an experimental scope with the existing repository deletion workflow. A stale worker cannot commit its root but can upload unreachable data after a purge. The protocol provides no online hard-delete guarantee.
 
 The [codec tests](../__tests__/segment-codec.test.ts) cover tie ordering, relocation, duplicate retries and malformed inputs. The [emulator tests](../__tests__/segment-publication.test.ts) cover same-SHA policy changes, takeover, a lost commit, reader isolation, corruption and missing-object recovery.

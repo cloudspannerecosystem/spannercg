@@ -122,7 +122,7 @@ export async function prepareSegments(opts: {
   for (const f of inventory) if (old.get(f.path)?.contentHash !== f.contentHash) changed.add(f.path);
   const paths = [...changed].filter(path => local.has(path));
   const removed = [...old.keys()].filter(p => !local.has(p));
-  const bodies = new Map(storeSource ? readBodies(projectRoot, paths, local, git).map(b => [b.path, b.content]) : []);
+  const bodies = new Map(storeSource ? readBodies(projectRoot, paths, local, git, MAX_RAW).map(b => [b.path, b.content]) : []);
   const objects = new Map<string, string>();
   let raw = 0, wire = 0;
   const put = (value: unknown, max = MAX_RAW) => {

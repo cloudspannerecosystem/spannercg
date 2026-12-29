@@ -692,7 +692,17 @@ export async function pushFileContents(
   await store.putFileContents(readBodies(projectRoot, paths, localByPath, opts?.git));
 }
 
-export function readBodies(projectRoot: string, paths: string[], localByPath: Map<string, FileRecord>, git?: import('../git-source').GitSource) {
+export function readBodies(projectRoot: string, paths: string[], localByPath: Map<string, FileRecord>,
+  git?: import('../git-source').GitSource, budget?: number) {
+  // Git sizes are UTF-8 byte counts from extraction. Reject oversized
+  // snapshots before preloading the changed bodies into a second map.
+  if (budget !== undefined) {
+    for (const path of paths) {
+      const size = localByPath.get(path)?.size ?? 0;
+      if (MAX_STORED_CONTENT_BYTES && size > MAX_STORED_CONTENT_BYTES) continue;
+      if ((budget -= size) < 0) throw Error('Graph segment expansion budget exceeded');
+    }
+  }
   git?.preload(paths);
   const entries: Array<{ path: string; content: string; contentHash: string }> = [];
   for (const p of paths) {

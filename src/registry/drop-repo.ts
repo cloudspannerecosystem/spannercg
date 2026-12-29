@@ -192,7 +192,7 @@ export async function executeDropRepo(deps: {
     //      create-probe the name; if the repo's fence key answers, that is
     //      the old database back — drop it (a real drop now: the teardown
     //      state has cleared) and repeat. Once a create-probe comes back
-    //      verified-clean (0 nodes, null fence), close it WITHOUT dropping
+    //      verified-clean (0 nodes, no segments, null fence), close it WITHOUT dropping
     //      it again: on Spanner Omni, a final dropDatabase() here would arm
     //      another lazy background teardown that races with an immediate
     //      same-name `spannercg index` (deleting the database mid-push or
@@ -234,7 +234,8 @@ export async function executeDropRepo(deps: {
               residue = `stale writer fence, epoch ${fence}`;
             } else {
               const counts = await (probe as unknown as { getNodeAndEdgeCount(): Promise<{ nodes: number }> }).getNodeAndEdgeCount();
-              residue = counts.nodes > 0 ? `${counts.nodes} old graph rows` : null;
+              residue = counts.nodes > 0 ? `${counts.nodes} old graph rows`
+                : await probe.hasStoredSegments() ? 'old graph segments' : null;
             }
           } catch (err) {
             await probe.close().catch(() => undefined);

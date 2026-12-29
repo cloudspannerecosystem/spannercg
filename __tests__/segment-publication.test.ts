@@ -14,8 +14,34 @@ import { join } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 import { expect, it, vi } from 'vitest';
 import { SpannerStore } from '../src/db/spanner-store';
+import { readBodies } from '../src/db/spanner-push';
+import { executeDropRepo } from '../src/registry/drop-repo';
 import { JobLedger, newJobId } from '../src/registry/job-ledger';
 import { RegistryStore } from '../src/registry/registry-store';
+
+it('rejects excessive source bytes before loading Git blobs', () => {
+  const preload = vi.fn();
+  const files = new Map([['a', {size: 12}], ['b', {size: 9}]]) as Parameters<typeof readBodies>[2];
+  const git = {preload} as unknown as Parameters<typeof readBodies>[3];
+  expect(() => readBodies('.', ['a', 'b'], files, git, 20)).toThrow(/expansion budget/);
+  expect(preload).not.toHaveBeenCalled();
+});
+
+it('drops resurrected segment storage even without row nodes or a writer fence', async () => {
+  const dropDatabase = vi.fn(), close = async () => {};
+  const gone = {dropDatabase, close, getMetadata: async () => { throw Object.assign(Error('gone'), {code: 5}); }};
+  const probe = {dropDatabase, close, getMetadata: async () => null, getNodeAndEdgeCount: async () => ({nodes: 0}),
+    hasStoredSegments: vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false)};
+  await executeDropRepo({
+    plan: {repoId: 'org/a', graphDatabase: 'example', repoRowExists: false, headSha: null, liveWriter: null,
+      counts: {files: 0, defs: 0, refs: 0, jobs: 0}},
+    reg: {} as RegistryStore, unbindRoot: null,
+    openGraph: async () => gone as unknown as SpannerStore,
+    createGraph: async () => probe as unknown as SpannerStore,
+  });
+  expect(dropDatabase).toHaveBeenCalledTimes(2);
+  expect(probe.hasStoredSegments).toHaveBeenCalledTimes(2);
+});
 
 it('rejects an unupgraded catalog or a committed row graph before taking a segment lease', async () => {
   const rollback = vi.fn();
@@ -162,7 +188,9 @@ it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('pins committed
     expect((await manifest()).digest).toBe(restored.digest);
 
     // Retiring this experimental scope must leave the sibling intact.
+    expect(await graph.hasStoredSegments()).toBe(true);
     await graph.purgeSharedGraph(repoId);
+    expect(await graph.hasStoredSegments()).toBe(false);
     expect((await graph.readSegments([after.graph, initial.digest, restored.digest])).size).toBe(0);
     const sibling = SpannerStore.open({...graphCfg, repoId: repoId + '-other'});
     try {
