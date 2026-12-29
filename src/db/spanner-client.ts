@@ -99,8 +99,11 @@ export interface SpannerDatabase {
   }): NodeJS.ReadableStream & { destroy(error?: Error): void };
   table(name: string): {
     read(query: {
-      columns: string[]; ranges: Array<{ startOpen: string[]; endClosed: string[] }>;
-      limit: number; json: true; gaxOptions: { timeout: number };
+      columns: string[];
+      index?: string;
+      ranges?: Array<({ startOpen: string[] } | { startClosed: string[] }) & { endClosed: string[] }>;
+      all?: true;
+      limit?: number; json: true; gaxOptions: { timeout: number };
     }): Promise<[unknown[]]>;
     upsert(rows: Record<string, unknown> | Array<Record<string, unknown>>): Promise<unknown>;
     insert(rows: Record<string, unknown> | Array<Record<string, unknown>>): Promise<unknown>;

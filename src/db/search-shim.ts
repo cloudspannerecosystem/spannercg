@@ -114,6 +114,7 @@ export class SearchShim {
     const ordinal = new Map<string, number>();
     if (fileOrder) for (let i = 0; i < fileOrder.length; i++) ordinal.set(fileOrder[i]!, i);
     return [...rows].sort((a, b) => {
+      if (a.file_path === b.file_path) return a.file_seq - b.file_seq;
       if (ordinal.size > 0) {
         const oa = ordinal.get(a.file_path) ?? Number.MAX_SAFE_INTEGER;
         const ob = ordinal.get(b.file_path) ?? Number.MAX_SAFE_INTEGER;
@@ -197,9 +198,8 @@ export class SearchShim {
       'docstring', 'signature', 'visibility',
       'is_exported', 'is_async', 'is_static', 'is_abstract',
       'decorators', 'type_parameters', 'return_type', 'updated_at'];
-    // 400 rows x 21 params = 8,400 parameters — comfortably under SQLite's
-    // 32,766 host-parameter limit.
-    const CHUNK = 400;
+    // Keep the prepared statement small even on a partial last chunk.
+    const CHUNK = 64;
     const b = (v: boolean | number) => (v === true || v === 1 ? 1 : 0);
     const rowParams = (r: ShimNodeRow): unknown[] => [
       r.id, r.kind, r.name, r.qualified_name, r.file_path, r.language,
@@ -249,7 +249,8 @@ export class SearchShim {
     // bulk-load window). A full schema re-run is NOT idempotent — it inserts
     // a schema_versions row — so only these objects are replayed.
     for (const m of schemaSql.match(/^CREATE INDEX IF NOT EXISTS idx_nodes_[^;]+;/gm) ?? []) {
-      db.exec(m);
+      // The shim serves search and name lookups only. Neither uses file indexes.
+      if (!m.includes('idx_nodes_file_')) db.exec(m);
     }
     // Shim-only extra index: the search pipeline's exact-name lookups use
     // `name = ? COLLATE NOCASE`, which a binary-collation index cannot serve

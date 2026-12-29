@@ -14,6 +14,7 @@ import { createDatabase, type SqliteDatabase } from '../src/db/sqlite-adapter';
 import { clearPublishedDirtySet, computeFingerprint, computePushDiff, extractorVersion, publishPushMetadata, pushGraphToSpanner } from '../src/db/spanner-push';
 import type { SpannerStore } from '../src/db/spanner-store';
 import { pushRegistry } from '../src/registry/registry-push';
+import { JobLedger } from '../src/registry/job-ledger';
 import type { RegistryStore } from '../src/registry/registry-store';
 
 const target = 'writer';
@@ -185,4 +186,157 @@ it('publishes a single fenced stamp and never promotes an oversized stamp after 
   write.mockResolvedValueOnce(true).mockRejectedValueOnce(new Error('oversized advisory value'));
   expect(await publishPushMetadata(store, large, 'job', 'epoch', 1)).toBe(true);
   expect(write.mock.calls.at(-1)![0]).toEqual({ push_manifest_job: 'job' });
+});
+
+it('binds both repository keys and refuses a superseded plan or heartbeat', async () => {
+  const txn = {
+    run: vi.fn(async (_query: { sql: string; params: object }) =>
+      [[{ state: 'PENDING', epoch: 1, writer_epoch: 2 }]]),
+    rollback: vi.fn(), commit: vi.fn(), update: vi.fn(), upsert: vi.fn(),
+  };
+  const ledger = new JobLedger({
+    runTransaction: (fn: (t: typeof txn) => Promise<boolean>) => fn(txn),
+  } as unknown as RegistryStore);
+  const handle = { repoId: 'org/repo', jobId: 'job', epoch: 1, ttlMs: 1000 };
+  expect(await ledger.persistPlannedFiles(handle, ['a.ts'])).toBe(false);
+  expect(await ledger.heartbeat(handle)).toBe(false);
+  expect(txn.rollback).toHaveBeenCalledTimes(2);
+  expect(txn.commit).not.toHaveBeenCalled();
+  for (const [{ sql, params }] of txn.run.mock.calls) {
+    expect(sql).toContain('j.repo_id = @repo');
+    expect(sql).toContain('r.repo_id = @repo');
+    expect(params).toEqual({ repo: handle.repoId, job: handle.jobId });
+  }
+});
+
+it('keeps same-hash graph owners across an interrupted job and concurrent edits', async () => {
+  db.exec(`
+    INSERT INTO nodes (id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+    SELECT path,'function',path,path,path,'typescript',1,1,0,1,0 FROM files;
+    INSERT INTO edges(source,target,kind,line,col) VALUES('old','changed','calls',1,1);
+    INSERT INTO unresolved_refs(from_node_id,reference_name,reference_kind,line,col,file_path)
+    VALUES('dirty','callee','calls',1,0,'dirty');
+  `);
+  beginPushManifest(db, next).commit!();
+  db.exec(`
+    UPDATE edges SET metadata='{"refName":"new"}';
+    UPDATE unresolved_refs SET status='failed', name_tail='callee';
+    UPDATE nodes SET docstring='new' WHERE id='changed';
+  `);
+  const firstTry = beginPushManifest(db, third);
+  const owners = ['changed','dirty','old'];
+  expect(firstTry.owners).toEqual(owners);
+  const remote = queries.getAllFiles().map(f => ({ ...f, extractorVersion: extractorVersion() }));
+  const graph = { getFilesByPaths: async () => new Map(remote.map(f => [f.path, f])) };
+  const diff = await computePushDiff(db, queries, graph as unknown as SpannerStore, firstTry.paths, firstTry.owners);
+  expect(diff.allChanged).toEqual(owners);
+
+  const retry = beginPushManifest(db, { ...third, epoch: 4, jobId: 'four' });
+  expect(retry.paths).toBeUndefined();
+  expect(retry.owners).toEqual(owners);
+  firstTry.commit!();
+  db.exec("DELETE FROM nodes WHERE id='changed'"); // The surviving caller loses an incoming binding.
+  retry.commit!();
+  const last = beginPushManifest(db, { ...third, epoch: 5, jobId: 'five', priorJob: 'four', priorSha: 'c' });
+  expect(last.owners).toEqual(['changed','old']);
+  expect(last.paths).toEqual(last.owners);
+});
+
+it('cancels exact reattachments without cancelling payload changes or duplicate references', () => {
+  db.exec(`
+    INSERT INTO nodes (id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+    SELECT path,'function',path,path,path,'typescript',1,1,0,1,0 FROM files;
+    INSERT INTO edges(source,target,kind,line,col) VALUES('old','changed','calls',1,1);
+  `);
+  beginPushManifest(db, next).commit!();
+  db.exec(`
+    DELETE FROM edges;
+    INSERT INTO edges(source,target,kind,line,col) VALUES('old','changed','calls',1,1);
+    INSERT INTO unresolved_refs(from_node_id,reference_name,reference_kind,line,col,file_path)
+    VALUES('dirty','callee','calls',1,0,'dirty'),('dirty','callee','calls',1,0,'dirty');
+    DELETE FROM unresolved_refs WHERE id=(SELECT min(id) FROM unresolved_refs);
+  `);
+  const attempt = beginPushManifest(db, third);
+  expect(attempt.owners).toEqual(['dirty']);
+  db.exec("UPDATE edges SET metadata='{}'");
+  attempt.commit!();
+  expect(beginPushManifest(db, {...third,epoch:4,jobId:'four'}).owners).toEqual(['old']);
+});
+
+it('upgrades the old file triggers and retains metadata edits to owners still being published', () => {
+  db.exec(`
+    DROP TRIGGER push_update;
+    CREATE TRIGGER push_update AFTER UPDATE ON files BEGIN
+      INSERT INTO push_manifest(path) VALUES(OLD.path),(NEW.path) ON CONFLICT DO NOTHING;
+    END;
+    INSERT INTO nodes (id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+    SELECT path,'function',path,path,path,'typescript',1,1,0,1,0 FROM files WHERE path IN ('changed','scip','deleted','old');
+  `);
+  const job = beginPushManifest(db, next);
+  expect(job.owners).toEqual(['changed','deleted','old','scip']);
+  db.exec(`
+    UPDATE files SET content_hash='h2' WHERE path='changed';
+    UPDATE files SET scip_doc_hash='new' WHERE path='scip';
+    DELETE FROM files WHERE path='deleted';
+    UPDATE files SET path='new' WHERE path='old';
+  `);
+  job.commit!();
+  expect(beginPushManifest(db, third).paths).toEqual(['changed','deleted','new','old','scip']);
+  expect(job.paths).toBeUndefined();
+});
+
+it('replays an edge change reverted during a publication that could have read its intermediate value', () => {
+  db.exec(`
+    INSERT INTO nodes (id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+    SELECT path,'function',path,path,path,'typescript',1,1,0,1,0 FROM files;
+    INSERT INTO edges(source,target,kind,line,col) VALUES('old','changed','calls',1,1);
+  `);
+  const job = beginPushManifest(db, next);
+  db.exec("UPDATE edges SET line=2; UPDATE edges SET line=1");
+  job.commit!();
+  expect(beginPushManifest(db, third).owners).toEqual(['old']);
+});
+
+it('replays same-hash owners when graph tracking was interrupted and resumes scoped updates', () => {
+  db.exec('DROP TRIGGER push_net_nodes_UPDATE');
+  const repair = beginPushManifest(db, next);
+  expect(repair.paths).toBeUndefined();
+  expect(repair.owners).toEqual(['changed','deleted','dirty','old','scip','untouched']);
+  repair.commit!();
+  db.exec("UPDATE files SET language='javascript' WHERE path='changed'");
+  expect(beginPushManifest(db, third).owners).toEqual(['changed']);
+});
+
+it.each(['safe','dirty','mixed','receipt','positive','dangling','other','recovery'])('defers only provable structural fan-in repairs (%s)', async mode => {
+  db.exec(`
+    INSERT INTO nodes (id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+    SELECT path,'function',path,path,path,'typescript',1,1,0,1,0 FROM files;
+  `);
+  if (mode !== 'positive') db.exec("INSERT INTO edges(source,target,kind,line,col) VALUES('old','changed','calls',1,1)");
+  beginPushManifest(db, next).commit!();
+  const files = queries.getAllFiles().map(f => ({ ...f, extractorVersion: extractorVersion() }));
+  db.exec(`
+    DELETE FROM nodes WHERE id='changed';
+    INSERT INTO nodes (id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+      VALUES('replacement','function','a','a','changed','typescript',1,1,0,1,0);
+    INSERT INTO edges(source,target,kind,line,col,metadata) VALUES('old','replacement','calls',1,1,'{"confidence":1}');
+  `);
+  if (mode === 'dirty') queries.setMetadata('push_dirty_files', '["old"]');
+  if (mode === 'mixed') db.exec("INSERT INTO unresolved_refs(from_node_id,reference_name,reference_kind,line,col,file_path) VALUES('old','x','calls',1,1,'old')");
+  if (mode === 'receipt') files.find(f => f.path === 'old')!.contentHash = 'other';
+  const m = beginPushManifest(db, { ...third, priorJob: mode === 'recovery' ? null : 'two' });
+  const store = {
+    getFilesByPaths: async (paths: string[]) => new Map(files.filter(f => paths.includes(f.path)).map(f => [f.path,f])), getAllFiles: async () => files,
+    getNodesByIds: async () => mode === 'dangling' ? new Map() : new Map([['changed',{filePath:mode === 'other' ? 'untouched' : 'changed'}]]),
+    deleteFiles: vi.fn(), storeFileBundles: vi.fn(), insertEdges: vi.fn(async () => 1),
+  };
+  const remote = store as unknown as SpannerStore;
+  const diff = await computePushDiff(db, queries, remote, m.paths, m.owners);
+  diff.fanIn = m.fanIn;
+  const result = await pushGraphToSpanner({raw:db, queries, store:remote, diff, projectRoot:'/none', pendingMetadata:{}, storeSource:false});
+  expect(result.filesPushed).toBe(mode === 'safe' ? 1 : 2);
+  if (mode === 'safe') {
+    expect(store.deleteFiles).toHaveBeenCalledWith(['changed']);
+    expect(store.insertEdges).toHaveBeenCalledWith([expect.objectContaining({source:'old',target:'replacement',metadata:{confidence:1}})]);
+  }
 });

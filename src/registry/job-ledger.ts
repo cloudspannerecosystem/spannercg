@@ -24,6 +24,7 @@ import { releaseTransaction } from '../db/spanner-client';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 import type { RegistryStore } from './registry-store';
+import type { SpannerRwTransaction } from '../db/spanner-store';
 
 export interface JobHandle {
   repoId: string;
@@ -176,7 +177,7 @@ export class JobLedger {
   }
 
   private async nextEventSeq(
-    txn: import('../db/spanner-store').SpannerRwTransaction,
+    txn: SpannerRwTransaction,
     repoId: string,
     jobId: string
   ): Promise<number> {
@@ -193,23 +194,27 @@ export class JobLedger {
   private async predicated(
     handle: JobHandle,
     expectState: string | string[],
-    mutate: (txn: import('../db/spanner-store').SpannerRwTransaction, currentState: string) => Promise<void>
+    mutate: (txn: SpannerRwTransaction, currentState: string, seq: number, policy: string) => void
   ): Promise<boolean> {
+    // Fetch the next event sequence under the same locks. Bind both keys to
+    // avoid scanning the catalog on every fence check at large repo counts.
     const expected = Array.isArray(expectState) ? expectState : [expectState];
     return this.store.runTransaction<boolean>(async (txn) => {
       const [rows] = await txn.run({
-        sql: `SELECT j.state AS state, j.epoch AS epoch, r.writer_epoch AS writer_epoch
+        sql: `SELECT j.state AS state, j.epoch AS epoch, r.writer_epoch AS writer_epoch,
+                     r.artifact_policy, (SELECT COALESCE(MAX(seq), 0) + 1 FROM job_events
+                                         WHERE repo_id = @repo AND job_id = @job) AS next_seq
               FROM index_jobs j JOIN repos r ON r.repo_id = j.repo_id
-              WHERE j.repo_id = @repo AND j.job_id = @job`,
+              WHERE j.repo_id = @repo AND j.job_id = @job AND r.repo_id = @repo AND r.active_job_id = @job`,
         params: { repo: handle.repoId, job: handle.jobId },
         json: true,
       });
-      const row = rows[0] as { state: string; epoch: number; writer_epoch: number } | undefined;
+      const row = rows[0] as { state: string; epoch: number; writer_epoch: number; next_seq: number; artifact_policy: string } | undefined;
       if (!row || Number(row.epoch) !== handle.epoch || Number(row.writer_epoch) !== handle.epoch || !expected.includes(row.state)) {
         await releaseTransaction(txn);
         return false;
       }
-      await mutate(txn, row.state);
+      mutate(txn, row.state, Number(row.next_seq), row.artifact_policy);
       await txn.commit();
       return true;
     });
@@ -227,12 +232,12 @@ export class JobLedger {
    *  success so heartbeats and the commit point stay coherent. */
   async fastForwardEpoch(handle: JobHandle, toEpoch: number): Promise<boolean> {
     if (toEpoch <= handle.epoch) return true;
-    const ok = await this.predicated(handle, ['PENDING', 'PUSH_GRAPH', 'PUSH_REGISTRY'], async (txn, current) => {
+    const ok = await this.predicated(handle, ['PENDING', 'PUSH_GRAPH', 'PUSH_REGISTRY'], (txn, current, seq) => {
       txn.update('index_jobs', { repo_id: handle.repoId, job_id: handle.jobId, epoch: toEpoch });
       txn.update('repos', { repo_id: handle.repoId, writer_epoch: toEpoch, updated_at: 'spanner.commit_timestamp()' });
       txn.insert('job_events', {
         repo_id: handle.repoId, job_id: handle.jobId,
-        seq: await this.nextEventSeq(txn, handle.repoId, handle.jobId),
+        seq,
         at_time: 'spanner.commit_timestamp()', from_state: current, to_state: current,
         detail: `epoch fast-forward ${handle.epoch} → ${toEpoch} over a stale graph fence`,
       });
@@ -241,16 +246,18 @@ export class JobLedger {
     return ok;
   }
 
+  private recordTransition(txn: SpannerRwTransaction, handle: JobHandle, seq: number, from: string, to: string, detail?: string): void {
+    txn.update('index_jobs', { repo_id: handle.repoId, job_id: handle.jobId, state: to });
+    txn.insert('job_events', {
+      repo_id: handle.repoId, job_id: handle.jobId, seq,
+      at_time: 'spanner.commit_timestamp()', from_state: from, to_state: to, detail: detail ?? null,
+    });
+  }
+
   /** Stage transition + event, predicated (§4.1 step 5). */
   async transition(handle: JobHandle, from: string | string[], to: string, detail?: string): Promise<boolean> {
-    return this.predicated(handle, from, async (txn, current) => {
-      txn.update('index_jobs', { repo_id: handle.repoId, job_id: handle.jobId, state: to });
-      txn.insert('job_events', {
-        repo_id: handle.repoId, job_id: handle.jobId,
-        seq: await this.nextEventSeq(txn, handle.repoId, handle.jobId),
-        at_time: 'spanner.commit_timestamp()', from_state: current, to_state: to, detail: detail ?? null,
-      });
-    });
+    return this.predicated(handle, from, (txn, current, seq) =>
+      this.recordTransition(txn, handle, seq, current, to, detail));
   }
 
   /** Heartbeat, predicated like everything else — a zombie's beat bounces. */
@@ -258,7 +265,7 @@ export class JobLedger {
     return this.predicated(
       handle,
       ['PENDING', 'HYDRATING', 'EXTRACTING', 'RESOLVING', 'PUSH_GRAPH', 'PUSH_REGISTRY'],
-      async (txn) => {
+      (txn) => {
         txn.update('index_jobs', {
           repo_id: handle.repoId, job_id: handle.jobId, heartbeat_at: 'spanner.commit_timestamp()',
         });
@@ -266,31 +273,18 @@ export class JobLedger {
     );
   }
 
-  /** Persist the blast-radius plan. MUST complete before the transition to
-   *  PUSH_GRAPH (§4.6): state < PUSH_GRAPH proves no graph data was written,
-   *  so a half-written plan is safely ignorable by a successor. */
-  async persistPlannedFiles(handle: JobHandle, paths: string[]): Promise<boolean> {
-    // Idempotent by seq; small enough for chunked transactions (a plan is
-    // paths only — the IntelliJ worst case is ~84K short rows).
-    for (let i = 0; i < paths.length; i += 2000) {
+  /** Earlier chunks commit in PENDING. Atomically publishing the final
+   *  chunk and PUSH_GRAPH keeps a partial plan invisible to graph writers. */
+  async persistPlannedFiles(handle: JobHandle, paths: string[], startGraph = false): Promise<boolean> {
+    for (let i = 0; i < paths.length || (startGraph && i === 0); i += 2000) {
       const chunk = paths.slice(i, i + 2000);
-      const ok = await this.store.runTransaction<boolean>(async (txn) => {
-        const [rows] = await txn.run({
-          sql: `SELECT j.epoch AS epoch, r.writer_epoch AS writer_epoch FROM index_jobs j
-                JOIN repos r ON r.repo_id = j.repo_id WHERE j.repo_id = @repo AND j.job_id = @job`,
-          params: { repo: handle.repoId, job: handle.jobId },
-          json: true,
-        });
-        const row = rows[0] as { epoch: number; writer_epoch: number } | undefined;
-        if (!row || Number(row.epoch) !== handle.epoch || Number(row.writer_epoch) !== handle.epoch) {
-          await releaseTransaction(txn);
-          return false;
-        }
-        txn.upsert('job_planned_files', chunk.map((p, k) => ({
-          repo_id: handle.repoId, job_id: handle.jobId, seq: i + k, file_path: p,
+      const ok = await this.predicated(handle, 'PENDING', (txn, current, seq) => {
+        if (chunk.length) txn.upsert('job_planned_files', chunk.map((file_path, k) => ({
+          repo_id: handle.repoId, job_id: handle.jobId, seq: i + k, file_path,
         })));
-        await txn.commit();
-        return true;
+        if (startGraph && i + chunk.length === paths.length) {
+          this.recordTransition(txn, handle, seq, current, 'PUSH_GRAPH', `planned ${paths.length}`);
+        }
       });
       if (!ok) return false;
     }
@@ -303,7 +297,7 @@ export class JobLedger {
     return this.predicated(
       handle,
       ['PENDING', 'HYDRATING', 'EXTRACTING', 'RESOLVING', 'PUSH_GRAPH', 'PUSH_REGISTRY'],
-      async (txn, current) => {
+      (txn, current, seq) => {
         txn.update('index_jobs', {
           repo_id: handle.repoId, job_id: handle.jobId,
           state: 'FAILED', error_stage: info.stage,
@@ -313,7 +307,7 @@ export class JobLedger {
         });
         txn.insert('job_events', {
           repo_id: handle.repoId, job_id: handle.jobId,
-          seq: await this.nextEventSeq(txn, handle.repoId, handle.jobId),
+          seq,
           at_time: 'spanner.commit_timestamp()', from_state: current, to_state: 'FAILED', detail: info.stage,
         });
         txn.update('repos', {
@@ -329,7 +323,7 @@ export class JobLedger {
    * the first artifact-carrying DONE, clear active_job_id, flip DONE.
    */
   async commitPoint(handle: JobHandle, opts: { targetSha: string | null; artifactCarried: boolean; summary?: string }): Promise<boolean> {
-    return this.predicated(handle, 'PUSH_REGISTRY', async (txn, current) => {
+    return this.predicated(handle, 'PUSH_REGISTRY', (txn, current, seq, policy) => {
       const repoUpdate: Record<string, unknown> = {
         repo_id: handle.repoId, active_job_id: null, updated_at: 'spanner.commit_timestamp()',
       };
@@ -338,15 +332,7 @@ export class JobLedger {
         repoUpdate.status_summary = opts.summary ?? null;
         repoUpdate.status_published_at = opts.summary ? 'spanner.commit_timestamp()' : null;
       }
-      if (opts.artifactCarried) {
-        const [rows] = await txn.run({
-          sql: 'SELECT artifact_policy FROM repos WHERE repo_id = @repo',
-          params: { repo: handle.repoId }, json: true,
-        });
-        if ((rows[0] as { artifact_policy: string }).artifact_policy === 'optional') {
-          repoUpdate.artifact_policy = 'required'; // using an artifact once declares intent (§4.6/#37)
-        }
-      }
+      if (opts.artifactCarried && policy === 'optional') repoUpdate.artifact_policy = 'required';
       txn.update('repos', repoUpdate);
       txn.update('index_jobs', {
         repo_id: handle.repoId, job_id: handle.jobId, state: 'DONE',
@@ -354,7 +340,7 @@ export class JobLedger {
       });
       txn.insert('job_events', {
         repo_id: handle.repoId, job_id: handle.jobId,
-        seq: await this.nextEventSeq(txn, handle.repoId, handle.jobId),
+        seq,
         at_time: 'spanner.commit_timestamp()', from_state: current, to_state: 'DONE',
         detail: opts.targetSha ?? null,
       });

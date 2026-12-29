@@ -260,8 +260,8 @@ export async function pushGraphToSpanner(opts: {
   const tDiff = Date.now();
   const diff = opts.diff ?? (await computePushDiff(raw, queries, store));
   tlog(`[push-timing] diff ${opts.diff ? 'reused' : 'computed'} in ${Date.now() - tDiff}ms`);
-  const { remoteByPath, removed, allChanged, unchanged } = diff;
-  const changedSet = new Set(allChanged);
+  const { remoteByPath, removed, unchanged } = diff;
+  let { allChanged } = diff;
 
   // Stage metadata alongside the plan instead of writing directly on a no-op.
   // The claimed writer publishes it only after both stores acknowledge the data.
@@ -278,6 +278,45 @@ export async function pushGraphToSpanner(opts: {
 
   // Unclaimed writers can change files without advancing the registry epoch.
   if (!pending) await store.setMetadata('push_manifest_job', '');
+
+  // A continuous claimed journal covers *all* changed owners. Patch only
+  // small updates with a known base. Structural edits use cascade + restore.
+  if (pending && !shard && diff.paths && !removed.length && allChanged.length <= 16 &&
+      allChanged.every(p => remoteByPath.has(p)) && store.patchBundles) {
+    const bundles = allChanged.map(bundleReader(raw, diff));
+    const bodies = shouldStoreSource(projectRoot, storeSource)
+      ? readBodies(projectRoot, allChanged, diff.localByPath) : [];
+    if (await store.patchBundles(bundles, bodies, beforeSlab)) {
+      return { filesPushed: allChanged.length, filesDeleted: 0, unchanged, edgesRestored: 0, splitPointsAdded: 0 };
+    }
+  }
+
+  // Structural path only. Preserve the full recovery plan and aggregate
+  // updates. A retargeted caller can ride the delete + restore of its targets.
+  if (pending && !shard && diff.paths && diff.fanIn?.length) {
+    const callers = new Set(diff.fanIn.map(d => d.path));
+    const rewrite = new Set(allChanged.filter(p => !callers.has(p)));
+    const dirty = new Set<string>(JSON.parse(diff.dirtySnapshot?.value ?? '[]'));
+    const oldIds = new Set(diff.fanIn.filter(d => d.n < 0 && d.fields === 7).map(d => d.id));
+    if (oldIds.size && rewrite.size) {
+      const old = await store.getNodesByIds([...oldIds]);
+      const negative = new Set<string>(), positive = new Set<string>();
+      for (const {path, n, fields, id, target} of diff.fanIn) {
+        const dest = n < 0 ? old.get(id)?.filePath : target;
+        if (fields !== 7 || !dest || !rewrite.has(dest) || (n < 0 && (target || !remoteByPath.has(dest)))) {
+          callers.delete(path);
+        }
+        (n < 0 ? negative : positive).add(path);
+      }
+      allChanged = allChanged.filter(p => {
+        const local = diff.localByPath.get(p), remote = remoteByPath.get(p);
+        return !callers.has(p) || !negative.has(p) || !positive.has(p) || dirty.has(p) || !local || !remote ||
+          computeFingerprint(remote.contentHash, remote.extractorVersion, remote.scipDocHash) !==
+          computeFingerprint(local.contentHash, diff.version, diff.scipHashByPath.get(p));
+      });
+    }
+  }
+  const changedSet = new Set(allChanged);
 
   // 1. Drop stale remote state for changed + removed files whenever the remote
   //    DB already holds any rows (`remoteByPath.size > 0` or un-receipted
@@ -395,13 +434,14 @@ export async function pushGraphToSpanner(opts: {
   // filesDeleted reports files REMOVED FROM DISK — a user fact. Changed
   // files' stale remote copies (also in toDelete) are internal bookkeeping
   // and made a plain edit read as "removed 1 file" in the summary.
-  return { filesPushed: myChanged.length, filesDeleted: removed.filter(inMyShard).length, edgesRestored, unchanged, splitPointsAdded };
+  return { filesPushed: myChanged.length, filesDeleted: removed.filter(inMyShard).length, edgesRestored, unchanged: unchanged + diff.allChanged.length - allChanged.length, splitPointsAdded };
 }
 
 /** Everything the push decides from, computed once. Shared by the
  *  single-process push and the multi-process orchestrator (whose workers
  *  receive explicit path lists and must NOT re-diff per bucket). */
 export interface PushDiff {
+  fanIn?: import('./push-manifest').FanInDelta[];
   /** Restricted inventory (including deletes). Undefined means a full reconcile. */
   paths?: readonly string[];
   dirtySnapshot?: { value: string; updated_at: number };
@@ -488,7 +528,8 @@ export async function computePushDiff(
   raw: RawSqlite,
   queries: QueryBuilder,
   store: SpannerStore,
-  paths?: readonly string[]
+  paths?: readonly string[],
+  owners: readonly string[] = []
 ): Promise<PushDiff> {
   const [snapshot] = raw.prepare("SELECT value, updated_at FROM project_metadata WHERE key='push_dirty_files'")
     .all() as { value: string; updated_at: number }[];
@@ -497,6 +538,7 @@ export async function computePushDiff(
     const dirty = JSON.parse(snapshot?.value ?? '[]');
     if (Array.isArray(dirty) && dirty.every((p) => typeof p === 'string')) recorded = dirty;
   } catch { /* malformed queue: fingerprints alone cannot recover edge-only changes */ }
+  if (recorded) recorded = recorded.concat(owners);
   if (!recorded) paths = undefined;
   else if (paths) {
     const candidates = new Set([...paths, ...recorded]);
@@ -551,10 +593,7 @@ export async function pushFileSlabs(
   beforeSlab?: () => Promise<void>
 ): Promise<void> {
   const SLAB_FILES = Math.max(1, Number(process.env.SPANNERCG_PUSH_FILE_SLAB ?? 2000));
-  const slabNodesStmt = raw.prepare('SELECT rowid AS rid, * FROM nodes WHERE file_path = ? ORDER BY rid');
-  const slabEdgesStmt = raw.prepare(
-    'SELECT e.* FROM edges e JOIN nodes n ON n.id = e.source WHERE n.file_path = ?'
-  );
+  const read = bundleReader(raw, ctx);
   // In-flight visibility: a large push (a build migration re-pushing every
   // SCIP-covered file) runs many minutes with no output between the
   // stale-delete line and the completion line — observed as "stuck" on a
@@ -568,15 +607,7 @@ export async function pushFileSlabs(
       while (nextProgress <= i) nextProgress += progressStep;
     }
     const slabPaths = paths.slice(i, i + SLAB_FILES);
-    const slab = slabPaths.map((p) => {
-      const file = ctx.localByPath.get(p)!;
-      return {
-        file: { ...file, scipDocHash: ctx.scipHashByPath.get(p), extractorVersion: ctx.version },
-        nodes: (slabNodesStmt.all(p) as Array<Record<string, unknown>>).map(sqliteRowToNode),
-        edges: (slabEdgesStmt.all(p) as Array<Record<string, unknown>>).map(sqliteRowToEdge),
-        refs: loadFileRefs(raw, p) as unknown as import('../types').UnresolvedReference[],
-      };
-    });
+    const slab = slabPaths.map(read);
     if (collectNodeIds) for (const b of slab) for (const n of b.nodes) collectNodeIds.add(n.id);
     await store.storeFileBundles(slab);
   }
@@ -610,6 +641,10 @@ export async function pushFileContents(
   opts?: { storeSource?: boolean }
 ): Promise<void> {
   if (!shouldStoreSource(projectRoot, opts?.storeSource) || paths.length === 0) return;
+  await store.putFileContents(readBodies(projectRoot, paths, localByPath));
+}
+
+function readBodies(projectRoot: string, paths: string[], localByPath: Map<string, FileRecord>) {
   const entries: Array<{ path: string; content: string; contentHash: string }> = [];
   for (const p of paths) {
     const rec = localByPath.get(p);
@@ -633,7 +668,7 @@ export async function pushFileContents(
     if (hash !== rec.contentHash) continue;
     entries.push({ path: p, content: text, contentHash: rec.contentHash });
   }
-  await store.putFileContents(entries);
+  return entries;
 }
 
 /** Restore cross-file edges INTO the changed files from UNCHANGED files
@@ -726,7 +761,7 @@ export async function stampMetadata(
   // attached clones see the same status surface, then add push provenance.
   for (const [key, value] of Object.entries(queries.getAllMetadata())) {
     if (key === 'push_manifest_job' || key.startsWith('writer_epoch:')) continue;
-    if (key === 'push_dirty_files' || key === 'push_dirty_deleted') continue; // Local work queues.
+    if (key === 'push_dirty_files' || key === 'push_dirty_deleted' || key === 'resolution_inputs') continue; // Local work queues.
     await store.setMetadata(key, value);
   }
   await store.setMetadata('schema_version', String(SPANNER_GRAPH_SCHEMA_VERSION));
@@ -783,4 +818,20 @@ export async function stampMetadata(
     // order tie-breaks depend on it, and it is NOT derivable from paths.
     await store.setMetadata('agg_file_order', JSON.stringify(queries.getFileOrderByRowid()));
   } catch { /* shim falls back to the walk-order approximation */ }
+}
+
+function bundleReader(raw: RawSqlite, ctx: Pick<PushDiff, 'localByPath' | 'scipHashByPath' | 'version'>) {
+  const slabNodesStmt = raw.prepare('SELECT rowid AS rid, * FROM nodes WHERE file_path = ? ORDER BY rid');
+  const slabEdgesStmt = raw.prepare(
+    'SELECT e.* FROM edges e JOIN nodes n ON n.id = e.source WHERE n.file_path = ?'
+  );
+  return (p: string) => {
+    const file = ctx.localByPath.get(p)!;
+    return {
+      file: { ...file, scipDocHash: ctx.scipHashByPath.get(p), extractorVersion: ctx.version },
+      nodes: (slabNodesStmt.all(p) as Array<Record<string, unknown>>).map(sqliteRowToNode),
+      edges: (slabEdgesStmt.all(p) as Array<Record<string, unknown>>).map(sqliteRowToEdge),
+      refs: loadFileRefs(raw, p) as unknown as import('../types').UnresolvedReference[],
+    };
+  };
 }

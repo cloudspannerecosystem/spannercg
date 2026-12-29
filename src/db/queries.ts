@@ -2817,6 +2817,12 @@ export class QueryBuilder {
     if (names.length === 0) return { rebound: 0, dirtyFiles: [], deleted: [] };
     const nameSet = new Set(names);
     const exclude = new Set(excludeFiles);
+    // Build once on the first real population change. SQLite maintains this
+    // local reverse lookup with edge writes, including cascades and rollback.
+    const indexed = process.env.SPANNERCG_INCREMENTAL_RESOLUTION === '1';
+    const ref = "CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.refName') END";
+    if (indexed) this.db.exec(`CREATE INDEX IF NOT EXISTS idx_edges_ref_name
+      ON edges(${ref}) WHERE metadata IS NOT NULL AND kind NOT IN ('contains', 'exports')`);
     const rows = this.db.prepare(`
       SELECT e.source, e.target, e.kind, e.metadata, e.line, e.col,
              s.file_path AS source_file, s.language AS source_language
@@ -2824,13 +2830,14 @@ export class QueryBuilder {
       WHERE e.metadata IS NOT NULL
         AND (e.provenance IS NULL OR e.provenance NOT IN ('scip'))
         AND e.kind NOT IN ('contains', 'exports')
+        ${indexed ? `AND (${ref}) IN (SELECT value FROM json_each(?))` : ''}
       ORDER BY e.source, e.target, e.kind
-    `).all() as Array<Record<string, unknown>>;
+    `).all(...(indexed ? [JSON.stringify(names)] : [])) as Array<Record<string, unknown>>;
     let rebound = 0;
     const dirty = new Set<string>();
     const deleted: Array<{ source: string; target: string; kind: string; line: number | null; col: number | null; sourceFile: string }> = [];
     for (const r of rows) {
-      let meta: { refName?: string; resolvedBy?: string; synthesizedBy?: string };
+      let meta: { refName?: string; refKind?: string; resolvedBy?: string; synthesizedBy?: string };
       try { meta = JSON.parse(r.metadata as string); } catch { continue; }
       if (!meta.refName || meta.synthesizedBy) continue;      // bridges re-synthesize separately
       // `imports` edges rebind too (junit5 oracle finding): most are
@@ -2847,7 +2854,7 @@ export class QueryBuilder {
       this.insertUnresolvedRef({
         fromNodeId: r.source as string,
         referenceName: meta.refName,
-        referenceKind: r.kind as never,
+        referenceKind: (meta.refKind ?? r.kind) as never,
         line: (r.line as number | null) ?? 0,
         column: (r.col as number | null) ?? 0,
         filePath: r.source_file as string,

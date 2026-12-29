@@ -10,7 +10,7 @@
  * RegistryStore — the registry database's data plane (registry design §2 +
  * §4.1 step 7; phase 2 of the implementation plan).
  *
- * Write model: BatchWrite, ONE MUTATION GROUP PER FILE — the group deletes
+ * Write model: BatchWrite. For files with symbols, each atomic group deletes
  * the file's old symbol rows, inserts the new ones, and upserts the file's
  * `registry_files` receipt, atomically as a unit (a receipt never exists
  * without its data). At-least-once + delete-then-insert of identical content
@@ -46,6 +46,7 @@ import {
 } from '../db/connection-profile';
 import {
   chunkByBudget,
+  estimateUtf8Bytes,
   resolveByteBudget,
   withByteMeter,
   SPANNER_REQUEST_HARD_LIMIT,
@@ -416,6 +417,22 @@ export class RegistryStore {
     );
   }
 
+  /** A FAILED job releases its lease immediately. A takeover may itself die
+   *  before its plan is complete. Recover every interrupted graph write since
+   *  the last successful publication, independent of the local checkout. */
+  async interruptedGraphFiles(repo: string): Promise<string[]> {
+    const rows = await this.q<{ file_path: string }>(
+      `SELECT DISTINCT p.file_path FROM index_jobs j JOIN job_planned_files p
+       ON p.repo_id = j.repo_id AND p.job_id = j.job_id
+       WHERE j.repo_id = @repo AND p.repo_id = @repo
+         AND (j.state = 'ABANDONED' OR (j.state = 'FAILED' AND j.error_stage = 'PUSH_GRAPH'))
+         AND j.epoch > (SELECT COALESCE(MAX(epoch), 0) FROM index_jobs
+                        WHERE repo_id = @repo AND state = 'DONE')`,
+      { repo }
+    );
+    return rows.map(r => r.file_path);
+  }
+
   /** The repo's receipt wall: path → fingerprint, one strong read. */
   async getRegistryFiles(repoId: string, paths?: readonly string[]): Promise<Map<string, string>> {
     if (paths?.length === 0) return new Map();
@@ -437,23 +454,26 @@ export class RegistryStore {
     const refKeys = new Map<string, Array<{ hash: Buffer; edgeKind: string }>>();
     for (let i = 0; i < paths.length; i += 500) {
       const batch = paths.slice(i, i + 500);
-      const defs = await this.q<{ file_path: string; symbol_hash: string }>(
-        'SELECT file_path, symbol_hash FROM symbol_defs WHERE repo_id = @repo AND file_path IN UNNEST(@paths)',
+      // edge_kind is NOT NULL on every reference. One strong read covers both tables.
+      const keys = await this.q<{ file_path: string; symbol_hash: string; edge_kind: string | null }>(
+        `SELECT file_path, symbol_hash, CAST(NULL AS STRING) AS edge_kind FROM symbol_defs
+         WHERE repo_id = @repo AND file_path IN UNNEST(@paths)
+         UNION ALL
+         SELECT file_path, symbol_hash, edge_kind FROM symbol_refs
+         WHERE repo_id = @repo AND file_path IN UNNEST(@paths)`,
         { repo: repoId, paths: batch }
       );
-      for (const d of defs) {
-        let list = defKeys.get(d.file_path);
-        if (!list) defKeys.set(d.file_path, (list = []));
-        list.push(Buffer.from(d.symbol_hash, 'base64')); // JSON mode returns BYTES base64
-      }
-      const refs = await this.q<{ file_path: string; symbol_hash: string; edge_kind: string }>(
-        'SELECT file_path, symbol_hash, edge_kind FROM symbol_refs WHERE repo_id = @repo AND file_path IN UNNEST(@paths)',
-        { repo: repoId, paths: batch }
-      );
-      for (const r of refs) {
-        let list = refKeys.get(r.file_path);
-        if (!list) refKeys.set(r.file_path, (list = []));
-        list.push({ hash: Buffer.from(r.symbol_hash, 'base64'), edgeKind: r.edge_kind });
+      for (const { file_path, symbol_hash, edge_kind } of keys) {
+        const hash = Buffer.from(symbol_hash, 'base64');
+        if (edge_kind === null) {
+          const list = defKeys.get(file_path) ?? [];
+          list.push(hash);
+          defKeys.set(file_path, list);
+        } else {
+          const list = refKeys.get(file_path) ?? [];
+          list.push({ hash, edgeKind: edge_kind });
+          refKeys.set(file_path, list);
+        }
       }
     }
     return { defKeys, refKeys };
@@ -484,6 +504,7 @@ export class RegistryStore {
     const pendingReceiptGroups: SpannerMutationGroup[] = [];
     const preReceiptDataGroups: SpannerMutationGroup[] = [];
     const mainGroups: SpannerMutationGroup[] = [];
+    const receipts: Array<{ repo_id: string; file_path: string; fingerprint: string }> = [];
 
     const pushChunked = <T>(items: T[], size: number, fn: (g: SpannerMutationGroup, slice: T[]) => void): void => {
       for (let i = 0; i < items.length; i += size) {
@@ -530,7 +551,9 @@ export class RegistryStore {
         refRows.length * MODS_PER_REF_UPSERT +
         MODS_PER_RECEIPT;
 
-      if (estMods <= MAX_GROUP_MODS) {
+      if (estMods === MODS_PER_RECEIPT) {
+        receipts.push({ repo_id: repoId, file_path: b.path, fingerprint: b.fingerprint });
+      } else if (estMods <= MAX_GROUP_MODS) {
         mainGroups.push(this.newGroup((g) => {
           if (staleDefs.length > 0) g.deleteRows('symbol_defs', staleDefs.map((h) => [repoId, b.path, h]));
           if (staleRefs.length > 0) g.deleteRows('symbol_refs', staleRefs.map((r) => [repoId, b.path, r.hash, r.edgeKind]));
@@ -561,6 +584,14 @@ export class RegistryStore {
           g.upsert('registry_files', { repo_id: repoId, file_path: b.path, fingerprint: b.fingerprint });
         }));
       }
+    }
+
+    // A file with neither existing nor new symbols needs only its receipt.
+    // Retain the configured request granularity for single-file dispatch.
+    const limit = Math.min(Math.floor(MAX_GROUP_MODS / MODS_PER_RECEIPT),
+      Math.max(1, Number(process.env.SPANNERCG_REGISTRY_GROUPS) || 500));
+    for (const rows of chunkByBudget(receipts, r => estimateUtf8Bytes(r) + 1, limit, resolveByteBudget() - 128)) {
+      mainGroups.push(this.newGroup(g => g.upsert('registry_files', rows)));
     }
 
     for (const p of removed) {

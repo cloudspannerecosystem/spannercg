@@ -14,6 +14,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { createHash } from 'node:crypto';
 import { Language, Node, UnresolvedReference, Edge } from '../types';
 import { QueryBuilder } from '../db/queries';
 import {
@@ -36,6 +37,16 @@ import { loadWorkspacePackages, type WorkspacePackages } from './workspace-packa
 import { logDebug } from '../errors';
 import type { ReExport } from './types';
 import { LRUCache } from './lru-cache';
+
+// The import resolver depends on files outside the indexed source set. A
+// changed mapping can move a winner without changing a single source byte.
+export function resolutionInputs(root: string): string {
+  const packages = loadWorkspacePackages(root);
+  return createHash('sha256').update(JSON.stringify([
+    loadProjectAliases(root), loadGoModule(root),
+    [...packages?.byName ?? []], [...packages?.entryByName ?? []],
+  ])).digest('hex');
+}
 
 /** Node kinds that can declare supertypes (extends/implements). */
 const SUPERTYPE_BEARING_KINDS = new Set<Node['kind']>([
@@ -319,8 +330,10 @@ export class ReferenceResolver {
    * Initialize the resolver (detect frameworks, etc.)
    */
   initialize(): void {
-    this.frameworks = detectFrameworks(this.context);
+    this.projectAliases = this.goModule = this.workspacePackages = undefined;
+    this.razorUsingsCache.clear();
     this.clearCaches();
+    this.frameworks = detectFrameworks(this.context);
   }
 
   /**

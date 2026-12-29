@@ -131,3 +131,26 @@ it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('preserves coll
     await Promise.all([a.close(), b.close()]);
   }
 }, 60_000);
+
+it('scopes all cleanup ranges and falls back to scoped SQL for a missing index', async () => {
+  const read = vi.fn()
+    .mockResolvedValueOnce([[{ id: 'same' }]])
+    .mockResolvedValueOnce([[]])
+    .mockRejectedValueOnce(Object.assign(new Error('missing index'), { code: 5 }));
+  const table = vi.fn(() => ({ read }));
+  const run = vi.fn(async (_query: { sql: string; params: object }) => [[]]);
+  const store: SpannerStore = Object.assign(Object.create(SpannerStore.prototype), {
+    repoId: 'org/a', db: { table, run }, profile: { backend: 'cloud' },
+    group: vi.fn(), batchWrite: vi.fn(),
+  });
+  await store.deleteFiles(['same.ts']);
+  expect(table.mock.calls.flat()).toEqual(['pool_nodes', 'pool_edges', 'pool_unresolved_refs']);
+  expect(read.mock.calls.map(([q]) => [q.index, q.ranges])).toEqual([
+    ['idx_nodes_file_line', 'same.ts'],
+    ['idx_edges_target_kind', 'same'],
+    ['idx_unresolved_file_path', 'same.ts'],
+  ].map(([index, key]) => [index, [{ startClosed: ['org/a', key], endClosed: ['org/a', key] }]]));
+  const [fallback] = run.mock.calls[0]!;
+  expect(fallback.sql).toContain('FROM pool_unresolved_refs WHERE repo_id = @cg_repo');
+  expect(fallback.params).toEqual({ cg_repo: 'org/a', keys: ['same.ts'] });
+});

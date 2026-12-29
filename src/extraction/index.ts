@@ -17,6 +17,7 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
+import { deserialize, serialize } from 'node:v8';
 import { execFileSync } from 'child_process';
 import {
   Language,
@@ -42,6 +43,8 @@ import ignore, { Ignore } from 'ignore';
 import { detectFrameworks } from '../resolution/frameworks';
 import type { ResolutionContext } from '../resolution/types';
 import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
+import { LRUCache } from '../resolution/lru-cache';
+import { EXTRACTION_VERSION } from './extraction-version';
 
 /**
  * Number of files to read in parallel during indexing.
@@ -1454,6 +1457,38 @@ function resurrectRefFromDroppedEdge(
 export class ExtractionOrchestrator {
   private rootDir: string;
   private queries: QueryBuilder;
+  private readonly parses = new LRUCache<string, Buffer>(512);
+  readonly cacheStats = { hits: 0, misses: 0 };
+
+  // Cache only pre-resolution facts within this checkout. Paths enter node IDs.
+  // Serializing isolates mutable results and worker buffers, including on reverts.
+  private async parseCached(
+    file: string, content: string, language: Language, frameworks: string[],
+    parse: () => ExtractionResult | Promise<ExtractionResult>
+  ): Promise<ExtractionResult> {
+    const env = process.env;
+    if (env.SPANNERCG_EXTRACTION_CACHE !== '1') return parse();
+    const key = JSON.stringify([EXTRACTION_VERSION, file, hashContent(content), language, frameworks,
+      env.SPANNERCG_KERNEL, env.SPANNERCG_KERNEL_PATH, env.SPANNERCG_KERNEL_LANGS,
+      env.SPANNERCG_VALUE_REFS, env.CODEGRAPH_VALUE_REFS,
+      env.SPANNERCG_KERNEL_CCPP_ERROR_EXTRACT, env.CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT]);
+    const cached = this.parses.get(key);
+    if (cached) {
+      this.cacheStats.hits++;
+      const result = deserialize(cached) as ExtractionResult;
+      const now = Date.now();
+      for (const node of result.nodes) node.updatedAt = now;
+      result.durationMs = 0;
+      return result;
+    }
+    this.cacheStats.misses++;
+    const result = await parse();
+    if (!result.errors.length) {
+      const bytes = serialize(result);
+      if (bytes.byteLength <= 128 * 1024) this.parses.set(key, bytes);
+    }
+    return result;
+  }
   /**
    * Names of frameworks detected for this project, populated by indexAll().
    * Passed to extractFromSource so framework-specific extractors (route nodes,
@@ -1712,8 +1747,9 @@ export class ExtractionOrchestrator {
      */
     const parseFile = (filePath: string, content: string): Promise<ExtractionResult> => {
       const language = detectLanguage(filePath, content, overrides);
-      if (!pool) return Promise.resolve(extractFromSource(filePath, content, language, frameworkNames));
-      return pool.requestParse({ filePath, content, language, frameworkNames });
+      return this.parseCached(filePath, content, language, frameworkNames, () => pool
+        ? pool.requestParse({ filePath, content, language, frameworkNames })
+        : extractFromSource(filePath, content, language, frameworkNames));
     };
 
     // --- Bounded rolling-window dispatch, ordered commit ---
@@ -2318,7 +2354,9 @@ export class ExtractionOrchestrator {
     // otherwise detect on the spot so single-file re-index paths still emit
     // route nodes / middleware / etc.
     const frameworkNames = this.ensureDetectedFrameworks();
-    const result = extractFromSource(relativePath, content, language, frameworkNames);
+    const parsed = await this.parseCached(relativePath, content, language, frameworkNames,
+      () => extractFromSource(relativePath, content, language, frameworkNames));
+    const result = materializeKernelResult(parsed, relativePath, language);
 
     // Store in database
     if (result.nodes.length > 0 || result.errors.length === 0) {
@@ -2367,28 +2405,27 @@ export class ExtractionOrchestrator {
   /** Sync-scoped collector for the re-binding gate (null outside sync). */
   private syncChangedNames: Set<string> | null = null;
 
-  /** Fold a changed file's OLD vs NEW name populations into the collector.
-   *  A name's contribution is the multiset of (kind, qualified_name) — the
-   *  attributes candidate ranking can see; line shifts don't count. */
-  private collectPopulationDiff(
-    oldRows: Array<{ name: string; kind: string; qualified_name: string }>,
-    newNodes: Array<{ name: string; kind: string; qualifiedName?: string }>
-  ): void {
+  /** Fold changed resolver candidates into a per-name multiset. Export
+   * changes can change the winner even with identical names and kinds. */
+  private collectPopulationDiff(file: string, newNodes: Node[]): void {
     const sink = this.syncChangedNames;
     if (!sink) return;
-    const contrib = (rows: Array<[string, string]>): Map<string, string> => {
+    const incremental = process.env.SPANNERCG_INCREMENTAL_RESOLUTION === '1';
+    const contrib = (nodes: Node[]): Map<string, string> => {
       const byName = new Map<string, string[]>();
-      for (const [name, key] of rows) {
-        let list = byName.get(name);
-        if (!list) byName.set(name, (list = []));
-        list.push(key);
+      for (const n of nodes) {
+        let list = byName.get(n.name);
+        if (!list) byName.set(n.name, (list = []));
+        list.push(JSON.stringify(incremental
+          ? [n.kind, n.qualifiedName, !!n.isExported, n.signature, n.returnType]
+          : [n.kind, n.qualifiedName]));
       }
       const out = new Map<string, string>();
       for (const [name, keys] of byName) out.set(name, keys.sort().join('\n'));
       return out;
     };
-    const oldC = contrib(oldRows.map((r) => [r.name, `${r.kind}\u0000${r.qualified_name ?? ''}`]));
-    const newC = contrib(newNodes.map((n) => [n.name, `${n.kind}\u0000${n.qualifiedName ?? ''}`]));
+    const oldC = contrib(this.queries.getNodesByFile(file));
+    const newC = contrib(newNodes);
     for (const [name, key] of oldC) if (newC.get(name) !== key) sink.add(name);
     for (const [name, key] of newC) if (oldC.get(name) !== key) sink.add(name);
   }
@@ -2419,16 +2456,7 @@ export class ExtractionOrchestrator {
       return; // No changes
     }
 
-    // Re-binding gate (sync only): read the file's OLD name population
-    // before the cascade destroys it and fold the old-vs-new diff into the
-    // sync collector — names with identical (kind, qualified_name)
-    // contributions cannot change any name-matched winner.
-    if (this.syncChangedNames) {
-      const oldRows = (this.queries as unknown as { db: { prepare(sql: string): { all(...a: unknown[]): unknown[] } } }).db
-        .prepare('SELECT name, kind, qualified_name FROM nodes WHERE file_path = ?')
-        .all(filePath) as Array<{ name: string; kind: string; qualified_name: string }>;
-      this.collectPopulationDiff(oldRows, result.nodes as Array<{ name: string; kind: string; qualifiedName?: string }>);
-    }
+    this.collectPopulationDiff(filePath, result.nodes);
 
     // Snapshot incoming cross-file edges BEFORE deleting this file's nodes.
     // `deleteFile` cascades to delete every edge whose source OR target is a
@@ -2618,14 +2646,21 @@ export class ExtractionOrchestrator {
     crossFileIncomingEdges: Array<Edge & { targetKind: string; targetName: string; sourceFilePath: string; sourceLanguage: Language }>,
     validNodes: Node[]
   ): void {
-    const newNodesByKindName = new Map<string, string>();
+    // Same-named methods in different classes (or overloads) are ambiguous.
+    // Let the resolver replay the original receiver instead of picking the
+    // last declaration encountered in extraction order.
+    const newNodesByKindName = new Map<string, string | null>();
     for (const n of validNodes) {
-      newNodesByKindName.set(`${n.kind}\0${n.name}`, n.id);
+      const key = `${n.kind}\0${n.name}`;
+      newNodesByKindName.set(key, newNodesByKindName.has(key) ? null : n.id);
     }
     const reinserted: Edge[] = [];
     const resurrected: UnresolvedReference[] = [];
     for (const e of crossFileIncomingEdges) {
-      const newTargetId = newNodesByKindName.get(`${e.targetKind}\0${e.targetName}`);
+      let newTargetId = newNodesByKindName.get(`${e.targetKind}\0${e.targetName}`);
+      if (newTargetId === null && !e.metadata?.refName && validNodes.some(n => n.id === e.target)) {
+        newTargetId = e.target;
+      }
       if (newTargetId) {
         reinserted.push({ source: e.source, target: newTargetId, kind: e.kind, metadata: e.metadata, line: e.line, column: e.column, provenance: e.provenance });
       } else {
@@ -2747,12 +2782,7 @@ export class ExtractionOrchestrator {
         // failed until the symbol reappears somewhere. (A deleted file whose
         // CALLERS are also being deleted is fine: their nodes cascade later
         // in this loop and take the resurrected rows with them.)
-        if (this.syncChangedNames) {
-          const oldRows = (this.queries as unknown as { db: { prepare(sql: string): { all(...a: unknown[]): unknown[] } } }).db
-            .prepare('SELECT name, kind, qualified_name FROM nodes WHERE file_path = ?')
-            .all(tracked.path) as Array<{ name: string; kind: string; qualified_name: string }>;
-          this.collectPopulationDiff(oldRows, []);
-        }
+        this.collectPopulationDiff(tracked.path, []);
         const incoming = this.queries.getCrossFileIncomingEdgesWithTarget(tracked.path);
         if (incoming.length > 0) {
           const resurrected = incoming

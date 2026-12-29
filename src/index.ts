@@ -63,6 +63,7 @@ import {
 import {
   ReferenceResolver,
   createResolver,
+  resolutionInputs,
   ResolutionResult,
 } from './resolution';
 import { GraphTraverser, GraphQueryManager } from './graph';
@@ -196,6 +197,7 @@ export class CodeGraph {
   private readonly attachMode: boolean;
   private spannerStore: SpannerStore | null = null;
   private writerPlacement?: string;
+  private writerRegistry?: { placement: string; store: import('./registry/registry-store').RegistryStore };
   /** Attach mode only: whether the §7 memory mirror is serving reads. */
   private mirrorEngaged = false;
   /** Whether the most recent `indexAll()`/`sync()` on this instance supplied a `--scip` artifact. */
@@ -593,6 +595,8 @@ export class CodeGraph {
   close(): void {
     void this.spannerStore?.close().catch(() => undefined);
     this.spannerStore = null;
+    void this.writerRegistry?.store.close().catch(() => undefined);
+    this.writerRegistry = undefined;
     if (this.attachMode) {
       return;
     }
@@ -891,6 +895,9 @@ export class CodeGraph {
         // real full index — a sync touches a subset, so it must NOT advance the
         // extraction stamp (the bulk would still be stale). See extraction-version.ts.
         if (result.success && result.filesIndexed > 0) {
+          if (freshDb && process.env.SPANNERCG_INCREMENTAL_RESOLUTION === '1') {
+            this.queries.setMetadata('resolution_inputs', resolutionInputs(this.projectRoot));
+          }
           try {
             this.queries.setMetadata('indexed_with_version', CodeGraphPackageVersion);
             this.queries.setMetadata('indexed_with_extraction_version', String(EXTRACTION_VERSION));
@@ -1028,6 +1035,12 @@ export class CodeGraph {
           try { return this.queries.isNameSegmentVocabEmpty(); } catch { return false; }
         })();
 
+        const incremental = process.env.SPANNERCG_INCREMENTAL_RESOLUTION === '1';
+        if (incremental && (this.queries.getMetadata('resolution_inputs') !== resolutionInputs(this.projectRoot)
+            || this.queries.getMetadata('indexed_with_extraction_version') !== String(EXTRACTION_VERSION))) {
+          throw Object.assign(new Error('Resolution inputs changed or unverified. Rebuild with spannercg index --force.'),
+            { code: 'SPANNERCG_REBUILD_REQUIRED' });
+        }
         const result = await this.orchestrator.sync(options.onProgress, options.paths);
 
         // Marker-first SCIP memo invalidation: ANY sync that re-extracted or
@@ -1142,7 +1155,8 @@ export class CodeGraph {
             // matches, this is one indexed lookup.
             const tRetry = Date.now();
             const retryable = this.queries.getRetryableFailedReferences(
-              this.queries.getNodeNamesByFiles(result.changedFilePaths)
+              this.queries.getNodeNamesByFiles(result.changedFilePaths),
+              incremental ? Infinity : undefined
             );
             if (retryable.length > 0) {
               options.onProgress?.({
@@ -1212,7 +1226,7 @@ export class CodeGraph {
           priorDirty: Set<string>;
           priorDeleted: unknown[];
         } | null = null;
-        if (result.changedFilePaths && result.changedFilePaths.length > 0) {
+        if (result.changedFilePaths?.length || (incremental && result.filesRemoved)) {
           const tRebind = Date.now();
           // Population gate: re-judge ONLY names whose candidate population
           // actually changed (nodes added/removed, kind/qualified-name
@@ -1220,13 +1234,13 @@ export class CodeGraph {
           // whole pass — measured 12-19 min at IntelliJ tier-2000 with
           // 99.7%+ of re-binds reconciling identical. Fallback to the
           // unfiltered name set if the collector was unavailable.
-          const rebindNames = result.changedNames ?? this.queries.getNodeNamesByFiles(result.changedFilePaths);
+          const rebindNames = result.changedNames ?? this.queries.getNodeNamesByFiles(result.changedFilePaths ?? []);
           if (result.changedNames && rebindNames.length === 0) {
             tlog('[push-timing] re-binding: no name populations changed — skipped');
           }
           const rb = this.queries.rebindNameMatchedEdges(
             rebindNames,
-            result.changedFilePaths
+            result.changedFilePaths ?? []
           );
           if (rb.rebound > 0) {
             console.log(`re-binding: ${rb.rebound} name-matched edges from ${rb.dirtyFiles.length} unchanged files re-resolved in ${Date.now() - tRebind}ms`);
@@ -2383,12 +2397,19 @@ export class CodeGraph {
     const { RegistryStore } = await import('./registry/registry-store');
     const { pushRegistry } = await import('./registry/registry-push');
     const { JobLedger, HeartbeatRunner, newJobId } = await import('./registry/job-ledger');
-    const { gitHead, pushFileSlabs, localSlabContext, computePushDiff, clearPublishedDirtySet, publishPushMetadata } = await import('./db/spanner-push');
+    const { gitHead, computePushDiff, clearPublishedDirtySet, publishPushMetadata } = await import('./db/spanner-push');
     const { testSeam } = await import('./registry/test-seams');
     const { beginPushManifest } = await import('./db/push-manifest');
 
     const tRegOpen = Date.now();
-    const regStore = await RegistryStore.openOrCreate(regCfg);
+    // Keep only the transport warm. Placement, ancestry, policy and epoch are
+    // checked on every publication, even when using the same client.
+    const registryPlacement = JSON.stringify(regCfg);
+    if (this.writerRegistry && this.writerRegistry.placement !== registryPlacement) {
+      throw new Error('Registry placement changed. Reopen the project before pushing.');
+    }
+    this.writerRegistry ??= { placement: registryPlacement, store: await RegistryStore.openOrCreate(regCfg) };
+    const regStore = this.writerRegistry.store;
     tlog(`[push-timing] registry store open: ${Date.now() - tRegOpen}ms`);
     const ledger = new JobLedger(regStore);
     let hb: InstanceType<typeof HeartbeatRunner> | null = null;
@@ -2463,7 +2484,11 @@ export class CodeGraph {
       // Fence the GRAPH database at claim time (§4.1 step 3): per-repo key.
       const tFence = Date.now();
       const fenceKey = `writer_epoch:${regCfg.repoId}`;
-      let fenced = await this.spannerStore.casMetadata(fenceKey, String(myEpoch), (cur) => cur === null || Number(cur) < myEpoch);
+      let priorJob: string | null = null;
+      let fenced = await this.spannerStore.casMetadata(fenceKey, String(myEpoch), (cur, job) => {
+        priorJob = job;
+        return cur === null || Number(cur) < myEpoch;
+      }, 'push_manifest_job');
       if (!fenced) {
         checkpointSha = null;
         // A stored fence ABOVE our fresh claim is the epoch-chain-reset
@@ -2501,27 +2526,38 @@ export class CodeGraph {
         await fenceCheck();
       };
 
-      // Plan BEFORE the PUSH_GRAPH transition (§4.6 ordering): state <
-      // PUSH_GRAPH proves no graph data was written, so a half-written plan
-      // is safely ignorable by any successor.
+      // The final plan chunk commits together with PUSH_GRAPH. Until then
+      // the job is PENDING and no graph data can have been written.
       stage = 'PUSH_GRAPH';
       const tDiff = Date.now();
-      const priorJob = await this.spannerStore.getMetadata('push_manifest_job');
       const manifest = beginPushManifest(raw, {
         target: JSON.stringify([placement, regCfg]), jobId: handle.jobId, epoch: myEpoch, targetSha, priorJob,
         priorSha: claim.adopted || claim.plannedHeal.length || Number(registered?.writer_epoch) !== myEpoch - 1
           ? null : checkpointSha,
       });
       const pendingMetadata: Record<string, string> = {};
-      const diff = await computePushDiff(raw, this.queries, this.spannerStore, manifest.paths);
+      // A crash can leave matching old receipts after partial deletions.
+      // Force recovery through the normal graph diff and incoming-edge pass.
+      const recover = !manifest.paths && myEpoch > 1
+        ? await regStore.interruptedGraphFiles(regCfg.repoId) : claim.plannedHeal;
+      const diff = await computePushDiff(raw, this.queries, this.spannerStore, manifest.paths,
+        [...(manifest.owners ?? []), ...recover]);
+      diff.fanIn = manifest.fanIn;
       tlog(`[push-timing] remote inventory + diff: ${Date.now() - tDiff}ms (${diff.remoteByPath.size} remote files)`);
       const tPlan = Date.now();
-      if (!(await ledger.persistPlannedFiles(handle, diff.allChanged))) throw new Error('fenced while persisting the plan');
-      if (!(await ledger.transition(handle, 'PENDING', 'PUSH_GRAPH', `planned ${diff.allChanged.length}`))) {
+      // Stage-one nodes or references may exist without a file marker, even
+      // when the successor no longer has that file in its checkout.
+      const orphans = recover.filter(p => !diff.remoteByPath.has(p));
+      const plan = [...new Set([...diff.allChanged, ...diff.removed, ...orphans])];
+      if (!(await ledger.persistPlannedFiles(handle, plan, true))) {
         throw new Error('fenced before PUSH_GRAPH');
       }
-      tlog(`[push-timing] plan persist + transition: ${Date.now() - tPlan}ms (${diff.allChanged.length} planned)`);
+      tlog(`[push-timing] plan persist + transition: ${Date.now() - tPlan}ms (${plan.length} planned)`);
       await testSeam('after-plan', this.projectRoot);
+      if (orphans.length) {
+        await fenceCheck();
+        await this.spannerStore.deleteFiles(orphans);
+      }
 
       // Prefetch the registry receipts inventory concurrently with the
       // graph push — this job holds the claim, receipts only advance, and
@@ -2548,41 +2584,6 @@ export class CodeGraph {
         } : undefined,
       });
 
-      // Takeover healing (§4.3 rule 3): clean any partial/stale rows for the
-      // predecessor's planned files and force-re-push them — graph side only;
-      // registry groups are receipt-atomic and self-heal through their own wall.
-      const healPaths = claim.plannedHeal.filter((p) => diff.localByPath.has(p));
-      if (healPaths.length > 0) {
-        await guard();
-        const tHealDel = Date.now();
-        await this.spannerStore.deleteFiles(healPaths);
-        tlog(`[push-timing] takeover heal: ${healPaths.length} planned files cleared in ${Date.now() - tHealDel}ms`);
-        const ctx = localSlabContext(raw, this.queries);
-        const healNodeIds = new Set<string>();
-        const tHealPush = Date.now();
-        await pushFileSlabs(raw, this.spannerStore, healPaths, ctx, healNodeIds, guard);
-        tlog(`[push-timing] takeover heal: ${healPaths.length} planned files re-uploaded in ${Date.now() - tHealPush}ms`);
-        // Stored bodies for the healed files too (E3 / task #54) — same
-        // coverage rule: a re-pushed file must carry its source when opted in.
-        const { pushFileContents, restoreIncomingEdges } = await import('./db/spanner-push');
-        await pushFileContents(this.spannerStore, this.projectRoot, healPaths, diff.localByPath, { storeSource: opts?.storeSource });
-        // Restore cross-file incoming edges into healed nodes from every file
-        // outside `healPaths`. Note: `pushGraphToSpanner` above already uploaded
-        // `diff.changed` (`allChanged`), and `deleteFiles(healPaths)` just wiped
-        // ALL incoming edges targeting `healNodeIds` — including edges owned by
-        // unchanged files AND edges owned by files in `allChanged` that are not
-        // part of `healPaths`. Skipping only `healPaths` here ensures both sets
-        // of incoming edges are restored, while `healPaths`' own outgoing edges
-        // were already re-uploaded by `pushFileSlabs` above.
-        const healSkipSet = new Set(healPaths);
-        if (healSkipSet.size < diff.localByPath.size) {
-          await guard();
-          const tHealEdges = Date.now();
-          const restoredHealEdges = await restoreIncomingEdges(raw, this.spannerStore, healNodeIds, healSkipSet);
-          tlog(`[push-timing] takeover heal: ${restoredHealEdges} fan-in edges restored in ${Date.now() - tHealEdges}ms`);
-        }
-      }
-
       await testSeam('between-pushes', this.projectRoot);
       stage = 'PUSH_REGISTRY';
       if (!(await ledger.transition(handle, 'PUSH_GRAPH', 'PUSH_REGISTRY'))) throw new Error('fenced before PUSH_REGISTRY');
@@ -2603,10 +2604,9 @@ export class CodeGraph {
       const tCommit = Date.now();
       const committed = await ledger.commitPoint(handle, { targetSha, artifactCarried: carriedScip, summary });
       tlog(`[push-timing] registry commit point: ${Date.now() - tCommit}ms`);
-      if (committed) {
-        clearPublishedDirtySet(raw, diff);
-        manifest.commit?.();
-      }
+      if (!committed) throw new Error('fenced before registry commit');
+      clearPublishedDirtySet(raw, diff);
+      manifest.commit?.();
       hb.stop();
       return result;
     } catch (err) {
@@ -2618,8 +2618,6 @@ export class CodeGraph {
         await ledger.fail(handle, { stage, message: msg }).catch(() => undefined);
       }
       throw err;
-    } finally {
-      await regStore.close().catch(() => undefined);
     }
   }
 
