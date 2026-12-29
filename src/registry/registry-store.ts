@@ -691,6 +691,12 @@ export class RegistryStore {
     return { refs, defs, files, jobs };
   }
 
+  async getSegmentHead(repoId: string) {
+    const [row] = await this.q<{segment_root: string | null; head_sha: string | null; graph_database: string}>(
+      'SELECT segment_root, head_sha, graph_database FROM repos WHERE repo_id = @repo', {repo: repoId});
+    return row;
+  }
+
   /** One repos row, or null. The drop planner's identity read. */
   async getRepo(repoId: string): Promise<RegistryRepoRow | null> {
     const rows = await this.q<RegistryRepoRow>(

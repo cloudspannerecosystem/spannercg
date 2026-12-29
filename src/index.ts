@@ -184,6 +184,8 @@ function checkIdentity(queries: QueryBuilder, initialize = false): void {
   queries.setMetadata('symbol_identity', target);
 }
 
+export { openSegmentSnapshot } from './db/graph-segments';
+
 /**
  * Main SpannerCG class
  *
@@ -2431,7 +2433,7 @@ export class CodeGraph {
    * the database (schema included). Writer-mode only — an attached clone has
    * no local graph to push.
    */
-  async pushToSpanner(opts?: { noScip?: boolean; storeSource?: boolean }): Promise<PushResult> {
+  async pushToSpanner(opts?: { noScip?: boolean; storeSource?: boolean; segments?: boolean }): Promise<PushResult> {
     const publish = () => CodeGraph.prototype.publishSnapshot.call(this, opts);
     if (!this.snapshot) return publish();
     return this.indexMutex.withLock(async () => {
@@ -2440,7 +2442,7 @@ export class CodeGraph {
     });
   }
 
-  private async publishSnapshot(opts?: { noScip?: boolean; storeSource?: boolean }): Promise<PushResult> {
+  private async publishSnapshot(opts?: { noScip?: boolean; storeSource?: boolean; segments?: boolean }): Promise<PushResult> {
     const revision = this.queries?.getMetadata?.('git_revision');
     if (((revision || this.snapshot) && revision !== this.snapshot?.sha) ||
         (this.snapshot && this.snapshotInputs !== this.queries.getMetadata('git_inputs'))) {
@@ -2487,6 +2489,9 @@ export class CodeGraph {
       acknowledged: opts?.noScip,
     });
     const regCfg = resolveRegistryTarget(this.projectRoot);
+    if (opts?.segments && (!regCfg || !this.snapshot || carriedScip)) {
+      throw Error('Segment publication requires a registry-backed Git snapshot without SCIP');
+    }
     if (cfg.repoId && regCfg?.repoId !== cfg.repoId) {
       throw new Error('Shared graph and registry repository IDs must match.');
     }
@@ -2568,11 +2573,11 @@ export class CodeGraph {
       const jobId = newJobId();
       const journal = (epoch: number, priorJob: string | null, priorSha: string | null) => beginPushManifest(raw, {
         target: JSON.stringify([placement, regCfg, this.snapshot ? this.queries.getMetadata('git_inputs') : null,
-          storeSource, process.env.SPANNERCG_MAX_STORED_CONTENT_BYTES]),
+          storeSource, process.env.SPANNERCG_MAX_STORED_CONTENT_BYTES, ...(opts?.segments ? ['segments-v1'] : [])]),
         git: !!this.snapshot, jobId, epoch, targetSha, priorJob, priorSha,
       });
       const epoch = Number(registered?.writer_epoch) + 1;
-      const expectedJob = this.snapshot && checkpointSha && registered && !registered.active_job_id
+      const expectedJob = !opts?.segments && this.snapshot && checkpointSha && registered && !registered.active_job_id
         ? checkpointJob(raw) : null;
       const early = expectedJob ? journal(epoch, expectedJob, checkpointSha) : undefined;
       const tPreview = Date.now();
@@ -2586,6 +2591,7 @@ export class CodeGraph {
       // `'optional' -> 'required'` when a real `--scip` artifact was supplied.
       const claim = await ledger.claim({
         repoId: regCfg.repoId, jobId,
+        segments: opts?.segments,
         plan: preview?.paths ? {epoch, paths: [...preview.allChanged, ...preview.removed]} : undefined,
         kind: 'index',
         expected: { database: cfg.database, head: priorSha },
@@ -2606,6 +2612,28 @@ export class CodeGraph {
         );
       }
       handle = claim.handle;
+      if (opts?.segments) {
+        stage = 'PUSH_GRAPH';
+        hb = new HeartbeatRunner(ledger, handle);
+        hb.start();
+        const { prepareSegments } = await import('./db/graph-segments');
+        const next = await prepareSegments({
+          handle, registry: regStore, database: cfg.database, store: this.spannerStore,
+          db: raw, queries: this.queries, git: this.snapshot!, projectRoot: this.projectRoot,
+          storeSource: !!storeSource, priorSha, checkpointSha, journal,
+        });
+        stage = 'PUSH_REGISTRY';
+        await testSeam('before-commit', this.projectRoot);
+        hb.assertLive();
+        if (!await ledger.commitPoint(handle, {targetSha, artifactCarried: false,
+          receipts: next.plan.receipts, summary: next.summary, segmentRoot: next.root})) {
+          throw Error('fenced before segment commit');
+        }
+        hb.stop();
+        next.commit();
+        next.result.registry = next.plan.result();
+        return next.result;
+      }
       if (claim.adopted && preview?.paths) throw new Error('Ambiguous plan claim. Retry the push to reconcile.');
       let myEpoch = handle.epoch;
 

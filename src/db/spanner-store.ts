@@ -599,6 +599,11 @@ export class SpannerStore implements GraphStore {
     await this.ensureReady();
     if (!this.db.runPartitionedUpdate) throw new Error('Missing partitioned DML support');
     for (const table of graphTables) {
+      if (table === 'graph_segments') {
+        // Pools created before the opt-in format have no segment table.
+        const [rows] = await this.db.run({sql: "SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='pool_graph_segments'"});
+        if (!rows.length) continue;
+      }
       await this.db.runPartitionedUpdate({
         sql: `DELETE FROM pool_${table} WHERE repo_id = @repo`, params: { repo: repoId },
       });
@@ -2418,6 +2423,48 @@ export class SpannerStore implements GraphStore {
   }
 
   // --- metadata / segment vocab ---
+
+  async readSegments(keys: string[]): Promise<Map<string, string>> {
+    const rows = await this.q<{digest: string; payload: string}>(
+      'SELECT digest, payload FROM graph_segments WHERE digest IN UNNEST(@keys)', {keys});
+    return new Map(rows.map(r => [r.digest, r.payload]));
+  }
+
+  // Insert only absent digests. A retry or revert never overwrites a
+  // published object. Even a writer that lost its lease can only add garbage.
+  async stageSegments(objects: Map<string, string>, required: Set<string>): Promise<number> {
+    await this.ensureReady();
+    try {
+      return await this.db.runTransactionAsync(async txn => {
+        const [rows] = await txn.run({
+          ...this.statement(`SELECT digest, LOWER(TO_HEX(SHA256(payload))) AS actual
+            FROM graph_segments WHERE digest IN UNNEST(@keys)`, {keys: [...required]}),
+          json: true,
+        });
+        if (rows.some(r => r.digest !== r.actual)) {
+          await releaseTransaction(txn);
+          throw Error('Corrupt graph segment');
+        }
+        const existing = new Set(rows.map(row => row.digest));
+        const fresh = [];
+        for (const digest of required) {
+          if (existing.has(digest)) continue;
+          const payload = objects.get(digest);
+          if (!payload) {
+            await releaseTransaction(txn);
+            throw Error('Missing shared graph segment. Rebuild before publishing.');
+          }
+          fresh.push({digest, payload});
+        }
+        if (fresh.length) (this.repoId ? sharedMutations(this.repoId, txn) : txn).upsert('graph_segments', fresh);
+        await txn.commit();
+        return fresh.length;
+      });
+    } catch (err) {
+      this.onRpcError(err);
+      throw err;
+    }
+  }
 
   async getMetadata(key: string): Promise<string | null> {
     const rows = await this.q<{ value: string }>(

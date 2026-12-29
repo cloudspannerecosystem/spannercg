@@ -33,6 +33,8 @@ export interface JobHandle {
   epoch: number;
   ttlMs: number;
   supportsSummary?: boolean;
+  /** Undefined for row writers, null for the first snapshot. */
+  segmentRoot?: string | null;
 }
 
 export type ClaimResult =
@@ -72,6 +74,7 @@ export class JobLedger {
     expected?: { database: string; head: string | null };
     /** Complete recovery plan for a specific next epoch, subject to graph-side validation. */
     plan?: { epoch: number; paths: string[] };
+    segments?: boolean;
     artifactUri?: string;
     corpusHash?: string;
   }): Promise<ClaimResult> {
@@ -84,7 +87,7 @@ export class JobLedger {
         json: true,
       });
       const repo = repoRows[0] as
-        | { graph_database: string; writer_epoch: number; active_job_id: string | null; head_sha: string | null; artifact_policy: string; now: string }
+        | { segment_root?: string | null; graph_database: string; writer_epoch: number; active_job_id: string | null; head_sha: string | null; artifact_policy: string; now: string }
         | undefined;
       if (!repo) { await releaseTransaction(txn); throw new Error(`repo '${repoId}' is not registered (ensureRepo first)`); }
 
@@ -96,6 +99,12 @@ export class JobLedger {
         await releaseTransaction(txn);
         return { claimed: false, reason: 'writer-active' };
       }
+
+      if (opts.segments ? !('segment_root' in repo) || (!!repo.head_sha !== !!repo.segment_root) : !!repo.segment_root) {
+        await releaseTransaction(txn);
+        throw Error('Incompatible segment format. Use a fresh scope with the segment schema.');
+      }
+      const segmentRoot = opts.segments ? repo.segment_root : undefined;
 
       // Older registries can still publish without the optional status columns.
       const supportsSummary = 'status_summary' in repo && 'status_published_at' in repo;
@@ -132,7 +141,7 @@ export class JobLedger {
               await releaseTransaction(txn);
               return {
                 claimed: true, adopted: true, plannedHeal: [],
-                handle: { repoId, jobId, epoch: Number(active!.epoch), ttlMs, supportsSummary },
+                handle: { repoId, jobId, epoch: Number(active!.epoch), ttlMs, supportsSummary, ...(opts.segments && {segmentRoot}) },
               };
             }
             await releaseTransaction(txn);
@@ -158,9 +167,10 @@ export class JobLedger {
       }
 
       const epoch = Number(repo.writer_epoch) + 1;
-      const handle = { repoId, jobId, epoch, ttlMs, supportsSummary };
+      const handle = { repoId, jobId, epoch, ttlMs, supportsSummary, ...(opts.segments && {segmentRoot}) };
       // A takeover or intervening claim invalidates the precomputed plan.
-      const paths = !repo.active_job_id && opts.plan?.epoch === epoch && opts.plan.paths.length <= 1_000
+      // Immutable staging cannot dirty a previously published file.
+      const paths = opts.segments ? [] : !repo.active_job_id && opts.plan?.epoch === epoch && opts.plan.paths.length <= 1_000
         ? opts.plan.paths : undefined;
       txn.insert('index_jobs', {
         repo_id: repoId, job_id: jobId, epoch, kind,
@@ -339,11 +349,14 @@ export class JobLedger {
    * the first artifact-carrying DONE, clear active_job_id, flip DONE.
    */
   async commitPoint(handle: JobHandle, opts: {
-    targetSha: string | null; artifactCarried: boolean; summary?: string; receipts?: RegistryReceipts;
+    targetSha: string | null; artifactCarried: boolean; summary?: string; receipts?: RegistryReceipts; segmentRoot?: string;
   }): Promise<boolean> {
     // A bounded, symbol-free diff needs no separate registry write phase.
     // Guard its receipts and both events with the same predicate as DONE.
     const { receipts } = opts;
+    if ((handle.segmentRoot !== undefined) !== !!opts.segmentRoot || (opts.segmentRoot && !receipts)) {
+      throw Error('Segment publication requires an atomic root and receipts');
+    }
     return this.predicated(handle, receipts ? 'PUSH_GRAPH' : 'PUSH_REGISTRY', (txn, current, seq, policy) => {
       if (receipts) {
         const repo_id = handle.repoId;
@@ -355,6 +368,7 @@ export class JobLedger {
       const repoUpdate: Record<string, unknown> = {
         repo_id: handle.repoId, active_job_id: null, updated_at: 'spanner.commit_timestamp()',
       };
+      if (opts.segmentRoot) repoUpdate.segment_root = opts.segmentRoot;
       if (opts.targetSha) repoUpdate.head_sha = opts.targetSha;
       if (handle.supportsSummary) {
         repoUpdate.status_summary = opts.summary ?? null;

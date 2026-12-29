@@ -52,6 +52,7 @@ interface RawSqlite {
 
 export interface PushResult {
   patch?: PatchStats;
+  segments?: {root: string; inserted: number; reused: number};
   filesPushed: number;
   filesDeleted: number;
   edgesRestored: number;
@@ -691,7 +692,7 @@ export async function pushFileContents(
   await store.putFileContents(readBodies(projectRoot, paths, localByPath, opts?.git));
 }
 
-function readBodies(projectRoot: string, paths: string[], localByPath: Map<string, FileRecord>, git?: import('../git-source').GitSource) {
+export function readBodies(projectRoot: string, paths: string[], localByPath: Map<string, FileRecord>, git?: import('../git-source').GitSource) {
   git?.preload(paths);
   const entries: Array<{ path: string; content: string; contentHash: string }> = [];
   for (const p of paths) {

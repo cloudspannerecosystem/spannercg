@@ -34,6 +34,12 @@ CREATE TABLE schema_versions (
   description STRING(MAX),
 ) PRIMARY KEY (version);
 
+-- Optional immutable snapshot storage. Scoped by repo_id in shared pools.
+CREATE TABLE graph_segments (
+  digest STRING(64) NOT NULL,
+  payload STRING(MAX) NOT NULL,
+) PRIMARY KEY (digest);
+
 CREATE TABLE files (
   path STRING(MAX) NOT NULL,
   content_hash STRING(64) NOT NULL,

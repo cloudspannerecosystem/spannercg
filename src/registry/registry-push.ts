@@ -15,7 +15,7 @@
  * language. No ledger involvement: phase 3 adds claims/fencing around this.
  */
 import type { QueryBuilder } from '../db/queries';
-import { computeFingerprint, localSlabContext, type PushDiff } from '../db/spanner-push';
+import { computeFingerprint, localSlabContext, MAX_MANIFEST_PATHS, type PushDiff } from '../db/spanner-push';
 import { parseScipSymbol, symbolHash } from './symbol-parser';
 import { RegistryStore, RegistryFileBundle } from './registry-store';
 
@@ -50,6 +50,8 @@ interface RegistryPushOptions {
   receiptsPromise?: Promise<Map<string, string>>;
   /** A claimed writer supplied the local snapshot after verifying repo placement. */
   diff?: PushDiff;
+  /** Immutable graph scopes require the complete receipt delta at commit. */
+  segments?: boolean;
 }
 
 export interface RegistryReceipts {
@@ -68,7 +70,7 @@ export async function prepareRegistryPush(opts: RegistryPushOptions) {
   const tPush = Date.now();
 
   // A claimed push already verified placement before taking the lease.
-  if (!diff) await store.ensureRepo(repoId, { graphDatabase });
+  if (!diff && !opts.segments) await store.ensureRepo(repoId, { graphDatabase });
 
   // Local truth: every file's expected fingerprint (identical composite to
   // the graph push) — then diff against the REGISTRY's receipts.
@@ -139,9 +141,9 @@ export async function prepareRegistryPush(opts: RegistryPushOptions) {
 
   // Pre-read existing keys for changed+removed (feeds in-group keyed deletes).
   const existing = await store.getExistingSymbolKeys(repoId, [...changed, ...removed]);
-  // At most 96 receipt mutations. Preserve explicit request packing and
-  // fault injection for callers exercising the streaming protocol.
-  const inline = !count || (count <= 32 && !defRows && !refRows &&
+  // Row writers retain the 32-file fast path. A bounded segment writer
+  // commits every receipt with its root or rejects the whole snapshot.
+  const inline = !count || (count <= (opts.segments ? MAX_MANIFEST_PATHS : 32) && !defRows && !refRows &&
     existing?.defKeys.size === 0 && existing.refKeys.size === 0 &&
     !process.env.SPANNERCG_REGISTRY_GROUPS && process.env.SPANNERCG_TEST_REGISTRY_FAIL_AFTER === undefined);
   return {

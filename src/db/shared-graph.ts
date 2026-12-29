@@ -23,7 +23,7 @@ export function graphPlacement(database: string, repoId?: string) {
 }
 
 export const graphTables = [
-  'project_metadata', 'edges', 'file_contents', 'nodes', 'files',
+  'project_metadata', 'graph_segments', 'edges', 'file_contents', 'nodes', 'files',
   'unresolved_refs', 'name_segment_vocab', 'schema_versions',
 ] as const;
 

@@ -59,6 +59,8 @@ Only a single part that fits one mutation group can use the combined graph commi
 
 The emulator tests in [publication.test.ts](../__tests__/publication.test.ts) exercise takeover, a replaced job marker, an advanced epoch on a no-op, parallel first batches, and recovery after a lost registry commit. [patch-bundles.test.ts](../__tests__/patch-bundles.test.ts) verifies that an oversized patch cannot take the combined path.
 
+For bounded Git scopes, [immutable graph snapshots](graph-segments.md) can publish one registry root over shared content-addressed objects. The format has a separate reader and an explicit opt-in.
+
 ## Source positions and identity
 
 ### Literal positions (default)
