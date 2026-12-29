@@ -39,7 +39,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
-import { symbolIdentity } from '../extraction/extraction-version';
+import { anchored, anchorRows, decode, encode, edgeKey, parseRuns, type Runs } from './position-map';
+import { positionMaps, symbolIdentity } from '../extraction/extraction-version';
 import {
   Node,
   Edge,
@@ -202,6 +203,7 @@ interface SpannerEdgeRow {
 }
 
 interface SpannerFileRow {
+  position_map?: string | null;
   path: string;
   content_hash: string;
   language: string;
@@ -277,6 +279,7 @@ function rowToFileRecord(row: SpannerFileRow): FileRecord {
   return {
     path: row.path,
     contentHash: row.content_hash,
+    ...(row.position_map != null ? {positionMap: row.position_map} : {}),
     language: row.language as Language,
     size: row.size,
     modifiedAt: row.modified_at,
@@ -315,7 +318,7 @@ function unpackSearchRows(rows: { search_row_v1: string | null }[]): ShimNodeRow
 }
 
 /** Edge projection: the interleave parent-key column `id` IS the source. */
-const EDGE_COLS = 'id AS source, target, kind, line, col, provenance, metadata';
+const EDGE_COLS = 'id AS source, target, kind, line, col, provenance, metadata, source_file_path';
 
 /** Logical graph row counts include cascades. Auxiliary rows cover file
  * markers, source bodies and vocabulary. Bytes are estimated before retries. */
@@ -326,6 +329,8 @@ export interface PatchStats {
   upserts: number;
   /** Existing keys rewritten with locations only, excluded from upserts. */
   relocations?: number;
+  positionMaps?: number;
+  compactions?: number;
   deletes: number;
   auxiliary: number;
   estimatedBytes: number;
@@ -434,10 +439,10 @@ export class SpannerStore implements GraphStore {
     if (process.env.SPANNERCG_SEARCH_ROW_V1 === '1') {
       const rows = await this.readPrefixes<{ search_row_v1: string | null }>('nodes', ['search_row_v1']);
       const decoded = rows && unpackSearchRows(rows);
-      if (decoded) return decoded;
+      if (decoded) return this.physicalRows(decoded);
     } else {
       const rows = await this.readPrefixes<ShimNodeRow>('nodes', NODE_COLS.split(', '));
-      if (rows) return rows;
+      if (rows) return this.physicalRows(rows);
     }
     // An oversized row invalidates the entire projection. Never combine
     // rows from two different read timestamps.
@@ -496,6 +501,7 @@ export class SpannerStore implements GraphStore {
   }
 
   private dropSearchShim(): void {
+    this.positions.clear();
     const p = this.searchShimPromise;
     this.searchShimPromise = null;
     p?.then((s) => s?.close()).catch(() => undefined);
@@ -697,7 +703,70 @@ export class SpannerStore implements GraphStore {
     return Math.min(max, Math.max(1, Math.trunc(n)));
   }
 
+  // Scoped to the same immutable graph as the search shim. Literal rows from
+  // older writers never require a map probe. Fetch misses by owner, not site.
+  private readonly positions = new Map<string, Runs>();
+
+  private cachePositions(path: string, runs: Runs) {
+    if (this.positions.size >= 4096) this.positions.delete(this.positions.keys().next().value!);
+    this.positions.set(path, runs);
+  }
+
+  private async positionRuns(paths: Set<string>) {
+    const maps = new Map<string, Runs>();
+    const missing: string[] = [];
+    for (const path of paths) {
+      const hit = this.positions.get(path);
+      if (hit) maps.set(path, hit);
+      else missing.push(path);
+    }
+    for (const keys of chunkByBudget(missing, p => Buffer.byteLength(p), 512, 1 << 20)) {
+      const files = await this.q<{path: string; position_map: string}>(
+        'SELECT path, position_map FROM files WHERE path IN UNNEST(@keys)', {keys});
+      for (const file of files) {
+        const runs = parseRuns(file.position_map);
+        maps.set(file.path, runs);
+        this.cachePositions(file.path, runs);
+      }
+    }
+    if (maps.size !== paths.size) throw Error('Missing position map for anchored graph rows');
+    return maps;
+  }
+
+  private async physicalRows<T>(rows: T[]): Promise<T[]> {
+    const data = rows as Record<string, unknown>[];
+    const first = data[0];
+    if (!first || !('start_line' in first || 'line' in first || 'handler_line' in first)) return rows;
+    const paths = new Set<string>();
+    for (const r of data) {
+      if (anchored(r.start_line) || anchored(r.line)) paths.add((r.source_file_path ?? r.file_path) as string);
+      if (anchored(r.n_start_line)) paths.add(r.n_file_path as string);
+      if (anchored(r.handler_line)) paths.add(r.handler_file as string);
+    }
+    if (!paths.size) return rows;
+    const maps = await this.positionRuns(paths);
+    for (const r of data) {
+      if (anchored(r.start_line)) {
+        const map = maps.get(r.file_path as string)!;
+        decode(r, map, 'start_line', 'start_column');
+        decode(r, map, 'end_line', 'end_column');
+      }
+      if (anchored(r.line)) decode(r, maps.get((r.source_file_path ?? r.file_path) as string)!, 'line', 'col');
+      if (anchored(r.n_start_line)) {
+        const map = maps.get(r.n_file_path as string)!;
+        decode(r, map, 'n_start_line', 'n_start_column');
+        decode(r, map, 'n_end_line', 'n_end_column');
+      }
+      if (anchored(r.handler_line)) decode(r, maps.get(r.handler_file as string)!, 'handler_line', 'handler_column');
+    }
+    return rows;
+  }
+
   private async q<T>(sql: string, params?: Record<string, unknown>): Promise<T[]> {
+    return this.physicalRows(await this.rawQuery<T>(sql, params));
+  }
+
+  private async rawQuery<T>(sql: string, params?: Record<string, unknown>): Promise<T[]> {
     try {
       await this.ensureReady();
       const [rows] = await withOmniHealthWatch(this.profile, () =>
@@ -736,52 +805,30 @@ export class SpannerStore implements GraphStore {
       this.onRpcError(err);
       throw SpannerStore.asBackendError(err);
     }
-    return new Promise((resolve, reject) => {
-      const t0 = Date.now();
-      let firstRowMs = -1;
-      let procMs = 0;
-      let count = 0;
-      let failed = false;
-      let batch: T[] = [];
-      const stream = this.db.runStream({
-        ...this.statement(sql, params),
-        json: true,
-        gaxOptions: { timeout: timeoutMs },
-      });
-      const flush = (): boolean => {
-        if (batch.length === 0) return true;
-        const p0 = Date.now();
-        try {
-          onBatch(batch);
-        } catch (err) {
-          failed = true;
-          stream.destroy();
-          reject(err);
-          return false;
-        }
-        procMs += Date.now() - p0;
-        batch = [];
-        return true;
-      };
-      stream.on('data', (row: T) => {
-        if (failed) return;
-        if (firstRowMs < 0) firstRowMs = Date.now() - t0;
-        count++;
-        batch.push(row);
-        if (batch.length >= batchSize) flush();
-      });
-      stream.on('error', (err: Error) => {
-        if (failed) return;
-        failed = true;
-        this.onRpcError(err);
-        reject(SpannerStore.asBackendError(err));
-      });
-      stream.on('end', () => {
-        if (failed) return;
-        if (!flush()) return;
-        resolve({ rows: count, firstRowMs: firstRowMs < 0 ? 0 : firstRowMs, procMs });
-      });
+    const t0 = Date.now();
+    let firstRowMs = 0, procMs = 0, count = 0;
+    let batch: T[] = [];
+    const flush = async () => {
+      const start = Date.now();
+      onBatch(await this.physicalRows(batch));
+      procMs += Date.now() - start;
+      batch = [];
+    };
+    const stream = this.db.runStream({
+      ...this.statement(sql, params), json: true, gaxOptions: { timeout: timeoutMs },
     });
+    try {
+      for await (const row of stream) {
+        if (!count++) firstRowMs = Date.now() - t0;
+        batch.push(row as T);
+        if (batch.length >= batchSize) await flush();
+      }
+      if (batch.length) await flush();
+      return {rows: count, firstRowMs, procMs};
+    } catch (err) {
+      this.onRpcError(err);
+      throw SpannerStore.asBackendError(err);
+    }
   }
 
   /** Stream node rows matching any of `names` (the hydrate candidates read —
@@ -1737,7 +1784,7 @@ export class SpannerStore implements GraphStore {
     const out = new Map<string, FileRecord>();
     if (paths.length === 0) return out;
     const rows = await this.q<SpannerFileRow>(
-      'SELECT * FROM files WHERE path IN UNNEST(@paths)',
+      this.fileInventory() + ' WHERE path IN UNNEST(@paths)',
       { paths: [...new Set(paths)] }
     );
     for (const r of rows) {
@@ -1845,8 +1892,14 @@ export class SpannerStore implements GraphStore {
     return found;
   }
 
+  // Bind the optional column during inventory, before any destructive
+  // reconciliation. A writer with an unmigrated schema must fail early.
+  private fileInventory() {
+    return positionMaps() ? 'SELECT * EXCEPT(position_map), position_map FROM files' : 'SELECT * FROM files';
+  }
+
   async getAllFiles(): Promise<FileRecord[]> {
-    const rows = await this.q<SpannerFileRow>('SELECT * FROM files ORDER BY path');
+    const rows = await this.q<SpannerFileRow>(this.fileInventory() + ' ORDER BY path');
     return rows.map(rowToFileRecord);
   }
 
@@ -1899,7 +1952,7 @@ export class SpannerStore implements GraphStore {
   async getEdgesBySourceFiles(paths: string[]): Promise<Edge[]> {
     if (paths.length === 0) return [];
     const rows = await this.q<SpannerEdgeRow>(
-      `SELECT e.id AS source, e.target, e.kind, e.line, e.col, e.provenance, e.metadata
+      `SELECT e.id AS source, e.target, e.kind, e.line, e.col, e.provenance, e.metadata, e.source_file_path
        FROM edges e JOIN nodes s ON s.id = e.id
        WHERE s.file_path IN UNNEST(@paths)
        ORDER BY e.id, e.target, e.kind`,
@@ -1913,7 +1966,7 @@ export class SpannerStore implements GraphStore {
   async getImplementsEdgesByTargetNames(baseNames: string[]): Promise<Edge[]> {
     if (baseNames.length === 0) return [];
     const rows = await this.q<SpannerEdgeRow>(
-      `SELECT e.id AS source, e.target, e.kind, e.line, e.col, e.provenance, e.metadata
+      `SELECT e.id AS source, e.target, e.kind, e.line, e.col, e.provenance, e.metadata, e.source_file_path
        FROM edges e JOIN nodes t ON t.id = e.target
        WHERE e.kind IN ('implements', 'extends') AND t.name IN UNNEST(@names)
        ORDER BY e.id, e.target`,
@@ -1990,15 +2043,15 @@ export class SpannerStore implements GraphStore {
     const nodeRows = await this.q<{ kind: string; name: string; file_path: string; start_line: number; end_line: number }>(
       'SELECT kind, name, file_path, start_line, end_line FROM nodes ORDER BY file_path, start_line, kind, name'
     );
-    const edgeRows = await this.q<{ src: string; tgt: string; kind: string; line: number | null; prov: string }>(
+    const edgeRows = await this.q<{ src: string; tgt: string; kind: string; line: number | null; source_file_path: string; prov: string }>(
       `SELECT s.file_path || ':' || s.name AS src, t.file_path || ':' || t.name AS tgt,
-              e.kind AS kind, e.line AS line, COALESCE(e.provenance, '') AS prov
+              e.kind AS kind, e.line AS line, e.source_file_path, COALESCE(e.provenance, '') AS prov
        FROM edges e JOIN nodes s ON s.id = e.id JOIN nodes t ON t.id = e.target
        ORDER BY src, tgt, kind, line`
     );
     return {
       nodes: nodeRows.map((r) => JSON.stringify(r)),
-      edges: edgeRows.map((r) => JSON.stringify(r)),
+      edges: edgeRows.map(({source_file_path: _, ...r}) => JSON.stringify(r)),
     };
   }
 
@@ -2708,13 +2761,13 @@ export class SpannerStore implements GraphStore {
    *     receive monotonically increasing `dupOrdinal` (`0, 1, ...`), keeping
    *     local SQLite and remote Spanner row counts 1:1 without schema changes.
    */
-  static deterministicRefId(ref: UnresolvedReference, dupOrdinal = 0): string {
+  static deterministicRefId(ref: UnresolvedReference, dupOrdinal = 0, anchor?: Record<string, unknown>): string {
     const d = createHash('sha256')
       .update(ref.filePath ?? '').update('\0')
       .update(ref.fromNodeId).update('\0')
       .update(ref.referenceName).update('\0')
       .update(ref.referenceKind).update('\0')
-      .update(symbolIdentity() ? 'occ1\0' : `${Math.trunc(ref.line)}\0${Math.trunc(ref.column)}\0`)
+      .update(anchor ? `map1\0${anchor.line}\0${anchor.col}\0` : symbolIdentity() ? 'occ1\0' : `${Math.trunc(ref.line)}\0${Math.trunc(ref.column)}\0`)
       .update(String(dupOrdinal))
       .digest();
     // Stamp RFC 9562 version 8 (custom deterministic) + variant 10xx bits.
@@ -2724,9 +2777,9 @@ export class SpannerStore implements GraphStore {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
   }
 
-  private refToRow(ref: UnresolvedReference, dupOrdinal = 0): Record<string, unknown> {
+  private refToRow(ref: UnresolvedReference, dupOrdinal: number | undefined): Record<string, unknown> {
     return {
-      ref_id: SpannerStore.deterministicRefId(ref, dupOrdinal),
+      ref_id: dupOrdinal == null ? '' : SpannerStore.deterministicRefId(ref, dupOrdinal),
       seq: this.refSeq++,
       from_node_id: ref.fromNodeId,
       reference_name: clampIndexedString(ref.referenceName),
@@ -2769,9 +2822,26 @@ export class SpannerStore implements GraphStore {
     this.dropSearchShim();
 
     const {nodes, vocab, refs, edges, files} = this.bundleRows(bundles);
+    const positions = positionMaps() && anchorRows({nodes, refs, edges, files});
+    if (positions) this.mappedRefIds(bundles, refs);
     await this.upsertStage({ nodes, name_segment_vocab: vocab, unresolved_refs: refs });
     await this.upsertStage({ edges });
     await this.upsertStage({ files });
+    if (positions) for (const [path, runs] of positions.maps) this.cachePositions(path, runs);
+  }
+
+  // Hash the unclamped reference and logical site only after fitting. Only
+  // exact duplicates at that site require numbering.
+  private mappedRefIds(bundles: Parameters<SpannerStore['storeFileBundles']>[0], rows: Record<string, unknown>[]) {
+    const counts = new Map<string, number>();
+    let i = 0;
+    for (const b of bundles) for (const ref of b.refs) {
+      const row = rows[i++]!;
+      const key = JSON.stringify([ref.filePath ?? '', ref.fromNodeId, ref.referenceName, ref.referenceKind, row.line, row.col]);
+      const ordinal = counts.get(key) ?? 0;
+      counts.set(key, ordinal + 1);
+      row.ref_id = SpannerStore.deterministicRefId(ref, ordinal, row);
+    }
   }
 
   private bundleRows(bundles: Parameters<SpannerStore['storeFileBundles']>[0]) {
@@ -2782,7 +2852,7 @@ export class SpannerStore implements GraphStore {
     const vocabSeen = new Set<string>();
     const refTupleCounts = new Map<string, number>();
     const edges: Record<string, unknown>[] = [];
-    const stable = symbolIdentity();
+    const stable = symbolIdentity(), mapped = positionMaps();
     for (const bundle of bundles) {
       bundle.nodes.forEach((node, i) => {
         nodes.push(SpannerStore.nodeToRow(node, i));
@@ -2793,11 +2863,11 @@ export class SpannerStore implements GraphStore {
           vocab.push(row);
         }
       });
-      const slots = stable && occurrenceSlots(bundle.refs, r =>
+      const slots = stable && !mapped && occurrenceSlots(bundle.refs, r =>
         JSON.stringify([r.filePath ?? '', r.fromNodeId, r.referenceName, r.referenceKind]));
       bundle.refs.forEach((ref, i) => {
-        if (slots) {
-          refs.push(this.refToRow(ref, slots[i]));
+        if (mapped || slots) {
+          refs.push(this.refToRow(ref, slots ? slots[i] : undefined));
           return;
         }
         const sig =
@@ -2820,7 +2890,7 @@ export class SpannerStore implements GraphStore {
     bodies: Array<{path: string; content: string; contentHash: string}>,
     guard?: () => Promise<void>,
     plan?: { prior?: Parameters<SpannerStore['storeFileBundles']>[0]; removed: string[];
-      bodyPaths: string[]; stats: PatchStats }
+      bodyPaths: string[]; stats: PatchStats; receipts?: Map<string, FileRecord> }
   ): Promise<boolean> {
     type Row = Record<string, unknown>;
     const stats = plan?.stats;
@@ -2844,12 +2914,12 @@ export class SpannerStore implements GraphStore {
       // Structural edits must scan edges by OLD source keys. The legacy
       // stable-only path can overlap all three reads and reject new keys.
       const nodeLimit = plan ? 65536 : 256, rowLimit = plan ? 65536 : 1500;
-      const outgoing = (ids: unknown[]) => ids.length ? this.q<Row>(
+      const outgoing = (ids: unknown[]) => ids.length ? this.rawQuery<Row>(
         `SELECT id, target, kind, line_key, col_key, line, col, provenance, metadata, source_file_path
          FROM edges WHERE id IN UNNEST(@ids) LIMIT ${rowLimit + 1}`, {ids}) : [];
       const [nodes, refs, stable] = await Promise.all([
-        this.q<Row>(`SELECT ${NODE_COLS} FROM nodes WHERE file_path IN UNNEST(@paths) LIMIT ${nodeLimit + 1}`, {paths}),
-        this.q<Row>(`SELECT ref_id, from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language, status, name_tail
+        this.rawQuery<Row>(`SELECT ${NODE_COLS} FROM nodes WHERE file_path IN UNNEST(@paths) LIMIT ${nodeLimit + 1}`, {paths}),
+        this.rawQuery<Row>(`SELECT ref_id, from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language, status, name_tail
           FROM unresolved_refs WHERE file_path IN UNNEST(@paths) LIMIT ${rowLimit + 1}`, {paths}),
         plan ? undefined : outgoing(current.nodes.map(n => n.id)),
       ]);
@@ -2865,6 +2935,25 @@ export class SpannerStore implements GraphStore {
         const old = prior.get(n.id);
         return !old || old.file_path !== n.file_path || old.name !== n.name || old.kind !== n.kind;
       })) return false;
+    }
+    let positions: ReturnType<typeof anchorRows> | undefined;
+    if (positionMaps()) {
+      const receipts = plan?.receipts ?? await this.getFilesByPaths(paths);
+      const images = new Map<string, Runs>();
+      for (const f of before.files ?? []) {
+        const receipt = receipts.get(f.path as string);
+        if (receipt?.positionMap == null) return fallback('position-format');
+        f.position_map = receipt.positionMap;
+        images.set(receipt.path, parseRuns(receipt.positionMap));
+      }
+      positions = anchorRows(current, before, plan?.prior ? images : undefined);
+      this.mappedRefIds(bundles, current.refs);
+      if (plan?.prior) this.mappedRefIds(plan.prior, before.refs);
+      if (stats) {
+        stats.compactions = (stats.compactions ?? 0) + positions.compactions;
+        stats.positionMaps = (stats.positionMaps ?? 0) + current.files.filter(f =>
+          f.position_map !== receipts.get(f.path as string)?.positionMap).length;
+      }
     }
     // Preserve the last actual node update time on extraction-only refreshes.
     // file_seq is observable in search tie breaks. Reference seq is synthetic.
@@ -2888,10 +2977,8 @@ export class SpannerStore implements GraphStore {
       });
       return {upsert, moved, missing: [...missing.values()]};
     };
-    const edgeKey = (e: Row) => [e.id, e.target, e.kind, e.line_key, e.col_key] as (string | number)[];
     // Use absolute replacement values, never increments. BatchWrite can
-    // deliver a group more than once. The existing covering columns let all
-    // SQL, graph and hydration readers continue to use literal coordinates.
+    // deliver a group more than once. Compare stored anchors after mapping.
     const locationFields = new Set(['line', 'col', 'start_line', 'end_line', 'start_column', 'end_column', 'file_seq']);
     const nodes = diff(before.nodes, current.nodes, n => n.id,
       ({id, start_line, end_line, start_column, end_column, file_seq, updated_at}) =>
@@ -2986,6 +3073,7 @@ export class SpannerStore implements GraphStore {
         throw err;
       }
     }
+    if (positions) for (const [path, runs] of positions.maps) this.cachePositions(path, runs);
     return true;
   }
 
@@ -3147,7 +3235,7 @@ export class SpannerStore implements GraphStore {
     if (!edges.length) return 0;
     // A standalone append can insert a site before slot zero. Merge with
     // existing siblings and renumber atomically so retries cannot lose one.
-    // The normal fan-in restore has whole groups and needs no read.
+    // Complete fan-in restores need only the source files’ maps.
     if (symbolIdentity() && !options?.completeGroups) {
       await this.ensureReady();
       const groups = new Map<string, Edge[]>();
@@ -3159,15 +3247,25 @@ export class SpannerStore implements GraphStore {
       let count = 0;
       for (const added of groups.values()) {
         const {source, target, kind} = added[0]!;
-        const query = this.statement(`SELECT ${EDGE_COLS}, source_file_path, col_key FROM edges
+        const query = this.statement(`SELECT ${EDGE_COLS}, col_key FROM edges
           WHERE id=@src AND target=@tgt AND kind=@kind`, { src: source, tgt: target, kind });
         await this.db.runTransactionAsync(async txn => {
           const [prior] = await txn.run({ ...query, json: true });
+          let runs: Runs | undefined;
+          if (positionMaps() || prior.some(r => anchored(r.line))) {
+            const path = added[0]!.sourceFilePath;
+            if (!path || prior.some(r => r.source_file_path !== path) || added.some(e => e.sourceFilePath !== path))
+              throw Error('Inconsistent edge owner');
+            const [files] = await txn.run({...this.statement('SELECT position_map FROM files WHERE path=@path', {path}), json:true});
+            runs = parseRuns(files[0]?.position_map);
+            for (const row of prior) decode(row, runs, 'line', 'col');
+          }
           const old = prior.map(r => {
             if (r.col_key !== OCCURRENCE_TAG) throw Error('Reconcile legacy edge keys before appending');
             return {...rowToEdge(r as unknown as SpannerEdgeRow), sourceFilePath: r.source_file_path as string};
           });
           const rows = SpannerStore.edgeRows([...added, ...old]);
+          if (runs) for (const row of rows) encode(row, runs);
           if (this.repoId) txn.upsert('pool_edges', rows.map(r => ({...r, repo_id: this.repoId})));
           else txn.upsert('edges', rows);
           await txn.commit();
@@ -3177,6 +3275,10 @@ export class SpannerStore implements GraphStore {
       return count;
     }
     const rows = SpannerStore.edgeRows(edges);
+    if (positionMaps()) {
+      const maps = await this.positionRuns(new Set(rows.map(r => r.source_file_path as string)));
+      for (const row of rows) encode(row, maps.get(row.source_file_path as string)!);
+    }
     await this.upsertStage({ edges: rows });
     return rows.length;
   }
@@ -3414,7 +3516,7 @@ ${leg}`, { id }).catch(() => []))
   ): Promise<Array<Edge & { sourceName: string; targetName: string }>> {
     if (ids.length === 0) return [];
     const rows = await this.q<SpannerEdgeRow & { source_name: string; target_name: string }>(
-      `SELECT e.id AS source, e.target, e.kind, e.line, e.col, e.provenance, e.metadata,
+      `SELECT e.id AS source, e.target, e.kind, e.line, e.col, e.provenance, e.metadata, e.source_file_path,
               src.name AS source_name, tgt.name AS target_name
        FROM edges e
        JOIN nodes src ON src.id = e.id

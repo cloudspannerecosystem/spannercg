@@ -139,11 +139,13 @@ it('scopes all cleanup ranges and falls back to scoped SQL for a missing index',
     .mockRejectedValueOnce(Object.assign(new Error('missing index'), { code: 5 }));
   const table = vi.fn(() => ({ read }));
   const run = vi.fn(async (_query: { sql: string; params: object }) => [[]]);
+  const positions = new Map([['same.ts', []]]);
   const store: SpannerStore = Object.assign(Object.create(SpannerStore.prototype), {
-    repoId: 'org/a', db: { table, run }, profile: { backend: 'cloud' },
+    positions, repoId: 'org/a', db: { table, run }, profile: { backend: 'cloud' },
     group: vi.fn(), batchWrite: vi.fn(),
   });
   await store.deleteFiles(['same.ts']);
+  expect(positions.has('same.ts')).toBe(false);
   expect(table.mock.calls.flat()).toEqual(['pool_nodes', 'pool_edges', 'pool_unresolved_refs']);
   expect(read.mock.calls.map(([q]) => [q.index, q.ranges])).toEqual([
     ['idx_nodes_file_line', 'same.ts'],

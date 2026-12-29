@@ -18,7 +18,8 @@
 --   * the edge identity key (source, target, kind, line_key, col_key) IS the
 --     primary key. Legacy writers coalesce missing coordinates to -1.
 --     Semantic occurrence writers store (source-order ordinal, -2) here.
---     Read line and col for literal source locations in both formats.
+--     With /map1, decode tagged lines and columns via files.position_map.
+--     Other formats store literal source locations in line and col.
 --   * FTS5 + triggers are replaced by TOKENLIST generated columns + a search
 --     index that maintains itself.
 --   * expression/partial indexes become stored generated columns
@@ -36,6 +37,7 @@ CREATE TABLE schema_versions (
 CREATE TABLE files (
   path STRING(MAX) NOT NULL,
   content_hash STRING(64) NOT NULL,
+  position_map STRING(MAX),
   scip_doc_hash STRING(64),
   extractor_version STRING(32),
   language STRING(64) NOT NULL,

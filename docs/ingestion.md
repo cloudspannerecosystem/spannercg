@@ -34,7 +34,9 @@ Pass a pinned `typeScript` option alongside `git` for compiler resolution. It ac
 
 ## Source positions and identity
 
-With `SPANNERCG_STABLE_IDS=1`, moving a site preserves its Spanner key as long as its owner, relationship and rank within the following group stay the same.
+### Literal positions (default)
+
+With `SPANNERCG_STABLE_IDS=1` alone, moving a site preserves its Spanner key as long as its owner, relationship and rank within the following group stay the same.
 
 | Row | Identity | Stored position |
 |---|---|---|
@@ -50,9 +52,20 @@ When only the position changes, update the existing key with absolute values. Re
 
 **Upgrade and rollback.** The `/occ1` suffix versions graph and registry receipts together. It invalidates the publication checkpoint and old before-images without changing declaration IDs. Use one writer version per scope and let a stateful writer reconcile the entire scope before resuming stateless writers. The same reconciliation applies on rollback. A stateless writer rejects incompatible receipts. Disabling semantic IDs still requires a clean local rebuild. No DDL change is required.
 
+### File position maps (experimental)
+
+Enable `SPANNERCG_STABLE_IDS=1 SPANNERCG_POSITION_MAPS=1` on the writer to use `/semantic-v1/map1`. For an edit that shifts a whole file by 28 lines, the writer can change one file receipt and leave every existing graph row alone. It still publishes changed source and registry records. SQLite and Git keep physical positions.
+
+- **Logical sites.** Declaration IDs and edge keys stay the same as in `/occ1`. A reference key hashes its unclamped path, owner, name, kind, logical line and column, and an ordinal for duplicates at the same site. Adding another call with the same name no longer forces every later reference to change keys.
+- **One map per owner.** The nullable `files.position_map` column holds `{"v":1,"runs":[[anchor,firstLine,columnDelta],...]}`. Each tagged line is a negative integer below −2³¹. An empty map uses `anchor = (physicalLine - 2³¹) × 1024`. A run starts at its anchor and continues up to the next run. Reconstruct the line as `firstLine + (storedLine - anchor) / 1024` and add the column delta. Endpoints use independent lookups. Missing edge coordinates stay null. Untagged values remain literal.
+- **Publication.** Reconstruct prior anchors from the acknowledged file map and the journal's physical image, or read stored rows directly. Match declarations and edge slots, then use matching reference prefixes and suffixes as hints. Always encode the newly extracted locations. Gaps accommodate insertions. A discontinuity on one line may require residual writes. Compose against original anchors each time. If a gap fills or more than 64 runs are needed, rewrite that file against an empty map. Compaction may change reference IDs. Map and graph mutations use replacement values, so retries do not apply a shift twice.
+- **Queries.** The Spanner store detects tagged rows without a writer flag. It fetches missing maps by source path in batches of up to 512, caches up to 4,096 files per handle and binary-searches at most 64 runs. Invalid or missing maps fail the read. A cold query can need extra RPCs. As with the search shim, keep handles scoped to an immutable published graph. Local publication invalidates the cache. Reopen readers after an external publish. Concurrent in-place publishing and reading has no snapshot guarantee.
+
+**Rollout.** Use a fresh scope or add `position_map STRING(MAX)` to `files` (dedicated) or `pool_files` (shared) before enabling the writer. Upgrade readers first. Direct SQL, GQL and old clients can expose encoded values. Use the decoding store API for locations. Pause readers during migration, finish one full stateful reconciliation and verify the published head before accepting stateless pushes. Roll back by clearing only the map flag and reconciling the entire scope under `/occ1` before switching readers back. A stateless writer rejects mixed versions. Keep the column until all tagged rows are gone.
+
 ## Known limits
 
-A header insertion still writes position columns for every moved site. This trades write volume for an unchanged query path. Full first ingest still constructs a compiler program and writes a complete graph. Bound parallelism by writer memory and backend capacity. Increasing worker count cannot shorten the serial critical path of one repository.
+The literal format still writes positions per moved site. Maps target coherent shifts. Structural edits, sequence changes, compactions and edits with several different column shifts on one line can still cost individual writes. Recovery must finish after interrupted multi-stage publications. Full first ingest still constructs a compiler program and writes a complete graph. Bound parallelism by writer memory and backend capacity. Increasing worker count cannot shorten the serial critical path of one repository.
 
 ## Review gates
 

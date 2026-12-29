@@ -39,7 +39,7 @@ import * as path from 'path';
 import { Node, Edge, FileRecord, type GraphStats } from '../types';
 import type { QueryBuilder } from './queries';
 import { SpannerStore, type PatchStats } from './spanner-store';
-import { symbolIdentity } from '../extraction/extraction-version';
+import { positionMaps, symbolIdentity } from '../extraction/extraction-version';
 import { shouldStoreSource, type SpannerBackendConfig } from './spanner-config';
 import { chunkByBudget } from './batch-budget';
 import { tlog } from '../ui/timing-log';
@@ -143,7 +143,7 @@ export function extractorVersion(): string {
       cachedExtractorVersion = '';
     }
   }
-  return identity && cachedExtractorVersion ? cachedExtractorVersion + '/' + identity + '/occ1' : cachedExtractorVersion ?? '';
+  return identity && cachedExtractorVersion ? cachedExtractorVersion + '/' + identity + (positionMaps() ? '/map1' : '/occ1') : cachedExtractorVersion ?? '';
 }
 
 /** A file's unresolved-reference rows (pending AND failed), for the push. */
@@ -320,7 +320,7 @@ export async function pushGraphToSpanner(opts: {
         ? readBodies(projectRoot, bodyPaths, diff.localByPath, opts.git) : [];
       if (patch && !prior) patch.base = 'remote';
       if (!await store.patchBundles(bundles, bodies, beforeSlab ?? opts.beforeDelete,
-        patch && {prior, removed, bodyPaths, stats: patch})) {
+        patch && {prior, removed, bodyPaths, stats: patch, receipts: remoteByPath})) {
         complete = false;
         break;
       }
