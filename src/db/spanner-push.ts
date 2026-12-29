@@ -41,6 +41,7 @@ import type { QueryBuilder } from './queries';
 import { SpannerStore, type PatchStats } from './spanner-store';
 import { symbolIdentity } from '../extraction/extraction-version';
 import { shouldStoreSource, type SpannerBackendConfig } from './spanner-config';
+import { chunkByBudget } from './batch-budget';
 import { tlog } from '../ui/timing-log';
 import { validatePathWithinRoot } from '../utils';
 
@@ -294,25 +295,39 @@ export async function pushGraphToSpanner(opts: {
   let patch: PatchStats | undefined;
   if (pending && !shard && diff.paths && store.patchBundles && (diff.stage ||
       (!removed.length && allChanged.length <= 16 && allChanged.every(p => remoteByPath.has(p))))) {
-    const bundles = allChanged.map(bundleReader(raw, diff));
-    const existing = new Set([...allChanged.filter(p => remoteByPath.has(p)), ...removed]);
-    let prior = diff.stage && diff.prior?.([...existing]);
-    if (prior && (prior.length !== existing.size || prior.some(({file}) => {
-      const r = remoteByPath.get(file.path);
-      return !existing.has(file.path) || !r || computeFingerprint(r.contentHash, r.extractorVersion, r.scipDocHash) !==
-        computeFingerprint(file.contentHash, file.extractorVersion, file.scipDocHash);
-    }) || new Set(prior.map(b => b.file.path)).size !== existing.size)) prior = undefined;
-    const bodyPaths = prior && opts.git ? allChanged.filter(p =>
-      remoteByPath.get(p)?.contentHash !== diff.localByPath.get(p)?.contentHash) : allChanged;
-    const bodies = shouldStoreSource(projectRoot, storeSource)
-      ? readBodies(projectRoot, bodyPaths, diff.localByPath, opts.git) : [];
-    if (diff.stage) patch = {base: prior ? 'journal' : 'remote', beforeRows: 0, afterRows: 0, upserts: 0,
+    // Edges are interleaved with their owner only. Split by *both*
+    // source inventories before materializing bundles and source text.
+    const parts = chunkByBudget([...allChanged, ...removed], p =>
+      (diff.localByPath.get(p)?.size ?? 0) + (remoteByPath.get(p)?.size ?? 0), 256, 8 << 20);
+    const read = bundleReader(raw, diff);
+    if (diff.stage) patch = {base: 'journal', beforeRows: 0, afterRows: 0, upserts: 0,
       deletes: 0, auxiliary: 0, estimatedBytes: 0, groups: 0};
-    if (await store.patchBundles(bundles, bodies, beforeSlab ?? opts.beforeDelete,
-      patch && {prior, removed, bodyPaths, stats: patch})) {
+    let complete = true;
+    for (const keys of parts) {
+      const changed = keys.filter(p => diff.localByPath.has(p));
+      const removed = keys.filter(p => !diff.localByPath.has(p));
+      const bundles = changed.map(read);
+      const existing = new Set(keys.filter(p => remoteByPath.has(p)));
+      let prior = diff.stage && diff.prior?.([...existing]);
+      if (prior && (prior.length !== existing.size || prior.some(({file}) => {
+        const r = remoteByPath.get(file.path);
+        return !existing.has(file.path) || !r || computeFingerprint(r.contentHash, r.extractorVersion, r.scipDocHash) !==
+          computeFingerprint(file.contentHash, file.extractorVersion, file.scipDocHash);
+      }) || new Set(prior.map(b => b.file.path)).size !== existing.size)) prior = undefined;
+      const bodyPaths = prior && opts.git ? changed.filter(p =>
+        remoteByPath.get(p)?.contentHash !== diff.localByPath.get(p)?.contentHash) : changed;
+      const bodies = shouldStoreSource(projectRoot, storeSource)
+        ? readBodies(projectRoot, bodyPaths, diff.localByPath, opts.git) : [];
+      if (patch && !prior) patch.base = 'remote';
+      if (!await store.patchBundles(bundles, bodies, beforeSlab ?? opts.beforeDelete,
+        patch && {prior, removed, bodyPaths, stats: patch})) {
+        complete = false;
+        break;
+      }
       diff.stage?.(bundles);
-      return { filesPushed: allChanged.length, filesDeleted: removed.length, unchanged, edgesRestored: 0, splitPointsAdded: 0, patch };
     }
+    if (complete) return { filesPushed: allChanged.length, filesDeleted: removed.length, unchanged,
+      edgesRestored: 0, splitPointsAdded: 0, patch };
   }
 
   // Structural path only. Preserve the full recovery plan and aggregate

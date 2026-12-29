@@ -71,5 +71,12 @@ it('indexes and publishes pinned bytes, ignores symlinks, resumes and fences fai
     cg.clear();
     expect((await cg.indexAll({git:{revision:b,paths:[]}})).success).toBe(true);
     expect((await cg.sync({git:{revision:b,paths:[]}})).filesChecked).toBe(0);
+    // A second writer can seal different inputs under exactly the same SHA.
+    const other = await CodeGraph.open(root);
+    try {
+      other.clear();
+      expect((await other.indexAll(options(b))).success).toBe(true);
+      await expect(cg.pushToSpanner()).rejects.toThrow('Unsealed');
+    } finally { other.close(); }
   } finally { cg?.close(); rmSync(root,{recursive:true,force:true}); }
 }, 60000);

@@ -409,3 +409,28 @@ it('prefetches registry keys without issuing a write before the transition and f
   await expect(write()).rejects.toThrow('fenced');
   expect(trace).toEqual(['read']);
 });
+
+it('bounds a Git update before reading bundles and stages every owner only after acceptance', async () => {
+  db.exec('UPDATE files SET size=4194304');
+  const all = queries.getAllFiles().map(file => ({...file, extractorVersion:extractorVersion()}));
+  const accepted: string[] = [];
+  const store = {
+    getFilesByPaths: async () => new Map(all.map(f => [f.path, f])),
+    patchBundles: vi.fn(async (bundles: Array<{file: {path: string}}>) => {
+      expect(bundles).toHaveLength(1);
+      accepted.push(bundles[0]!.file.path);
+      return true;
+    }),
+  } as unknown as SpannerStore;
+  const paths = all.map(f => f.path);
+  const diff = await computePushDiff(db, queries, store, paths, paths);
+  const staged: string[] = [];
+  diff.stage = bundles => {
+    staged.push(...bundles.map(b => b.file.path));
+    expect(staged).toEqual(accepted);
+  };
+  const result = await pushGraphToSpanner({raw:db, queries, store, diff,
+    storeSource:false, projectRoot:'/nope', pendingMetadata:{}});
+  expect(result.filesPushed).toBe(all.length);
+  expect(staged.sort()).toEqual(paths.sort());
+});

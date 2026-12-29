@@ -7,6 +7,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { CodeGraph, loadGrammarsForLanguages } from '../src';
+import { hydrateScratchFromRemote } from '../src/db/spanner-hydrate';
+import { extractorVersion } from '../src/db/spanner-push';
+import type { QueryBuilder } from '../src/db/queries';
+import type { SpannerStore } from '../src/db/spanner-store';
+import { hashContent } from '../src/extraction';
 import { extractFromSource, generateNodeId } from '../src/extraction/tree-sitter';
 
 afterEach(() => { vi.unstubAllEnvs(); });
@@ -63,3 +68,42 @@ it('rejects mixed schemes on sync, partial writes and publication and isolates c
     await expect(graph.sync()).rejects.toMatchObject(rebuild);
   } finally { graph.close(); rmSync(dir, {recursive: true, force: true}); }
 }, 30_000);
+
+it('keeps Drupal hook references attached to their parsed declaration', async () => {
+  vi.stubEnv('SPANNERCG_STABLE_IDS', '1');
+  await loadGrammarsForLanguages(['php']);
+  const g = extractFromSource('demo/demo.module', '<?php\nfunction demo_views_data() { return []; }', 'php', ['drupal']);
+  const owner = g.nodes.find(n => n.name === 'demo_views_data')!;
+  expect(owner.id).not.toBe(generateNodeId(owner.filePath, 'function', owner.name, owner.startLine));
+  expect(g.unresolvedReferences.find(r => r.referenceName === 'hook_views_data')?.fromNodeId).toBe(owner.id);
+});
+
+it('validates every stateless receipt before seeding scratch and carries the identity into sync', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'identity-hydrate-'));
+  const graph = CodeGraph.initSync(dir);
+  const {queries} = graph as unknown as { queries: QueryBuilder };
+  const hydrate = (...versions: string[]) => hydrateScratchFromRemote({
+    projectRoot: dir, queries,
+    store: { getAllFiles: async () => versions.map((v,i) => ({
+      path: i+'.ts', language: 'typescript', size: 0, contentHash: hashContent(''),
+      modifiedAt: 1, indexedAt: 1, nodeCount: 1, extractorVersion: v,
+    })) } as unknown as SpannerStore,
+  });
+  try {
+    vi.stubEnv('SPANNERCG_STABLE_IDS', '0');
+    const legacy = extractorVersion();
+    vi.stubEnv('SPANNERCG_STABLE_IDS', '1');
+    const stable = extractorVersion();
+    const mismatch = {code: 'SPANNERCG_REBUILD_REQUIRED'};
+    await expect(hydrate(stable, legacy)).rejects.toMatchObject(mismatch);
+    expect(queries.getAllFilePaths()).toEqual([]);
+    vi.stubEnv('SPANNERCG_STABLE_IDS', '0');
+    await expect(hydrate(stable)).rejects.toMatchObject(mismatch);
+    vi.stubEnv('SPANNERCG_STABLE_IDS', '1');
+    await hydrate();
+    expect(queries.getMetadata('symbol_identity')).toBe('semantic-v1');
+    writeFileSync(join(dir, '0.ts'), '');
+    expect((await hydrate(stable)).changed).toEqual([]);
+    expect(queries.getAllFilePaths()).toEqual(['0.ts']);
+  } finally { graph.close(); rmSync(dir, {recursive:true, force:true}); }
+}, 30000);

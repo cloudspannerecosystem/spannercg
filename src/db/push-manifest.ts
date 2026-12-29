@@ -144,7 +144,7 @@ export function beginPushManifest(db: SqliteDatabase, pub: Publication): {
       const bind = (diff: PushDiff) => {
         if (!pub.git) return;
         const digest = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
-        const read = db.prepare('SELECT payload,digest FROM push_images WHERE path=?');
+        const read = db.prepare('SELECT payload,digest FROM push_images WHERE path=? AND length(payload)<=524288');
         if (paths && diff.paths) diff.prior = keys => {
           const prior: FileBundle[] = [];
           let bytes = 0;
@@ -170,7 +170,7 @@ export function beginPushManifest(db: SqliteDatabase, pub: Publication): {
             const json = JSON.stringify(b);
             if (Buffer.byteLength(json) > (16 << 20)) continue;
             const data = deflateRawSync(json, {level: 1});
-            if (data.length > 512 * 1024) continue;
+            if (data.length > 512 * 1024 || bytes + data.length > (16 << 20)) continue;
             staged.set(b.file.path, data);
             bytes += data.length;
           }

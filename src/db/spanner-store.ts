@@ -2864,11 +2864,13 @@ export class SpannerStore implements GraphStore {
     const upserts = nodes.upsert.length + edges.upsert.length + refs.upsert.length;
     const deletes = dead.length + edges.missing.length + obsolete.length;
     const auxiliary = files.length + removed.length + vocab.length + absent.length + content.length;
-    if (stats) Object.assign(stats, {
-      beforeRows: before.nodes.length + before.edges.length + before.refs.length,
-      afterRows: current.nodes.length + current.edges.length + current.refs.length,
-      upserts, deletes, auxiliary,
-    });
+    if (stats) {
+      stats.beforeRows += before.nodes.length + before.edges.length + before.refs.length;
+      stats.afterRows += current.nodes.length + current.edges.length + current.refs.length;
+      stats.upserts += upserts;
+      stats.deletes += deletes;
+      stats.auxiliary += auxiliary;
+    }
     if (!upserts && !deletes && !auxiliary) return true;
 
     const stages: SpannerMutationGroup[][] = [];

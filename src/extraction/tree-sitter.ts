@@ -6757,7 +6757,7 @@ export function extractFromSource(
     for (const fw of applicable) {
       if (!fw.extract) continue;
       try {
-        const fwResult = fw.extract(filePath, source);
+        const fwResult = fw.extract(filePath, source, result.nodes);
         result.nodes.push(...fwResult.nodes);
         result.unresolvedReferences.push(...fwResult.references);
       } catch (err) {

@@ -2440,7 +2440,8 @@ export class CodeGraph {
 
   private async publishSnapshot(opts?: { noScip?: boolean; storeSource?: boolean }): Promise<PushResult> {
     const revision = this.queries?.getMetadata?.('git_revision');
-    if ((revision || this.snapshot) && revision !== this.snapshot?.sha) {
+    if (((revision || this.snapshot) && revision !== this.snapshot?.sha) ||
+        (this.snapshot && this.snapshotInputs !== this.queries.getMetadata('git_inputs'))) {
       throw Error('Unsealed Git snapshot. Sync the requested revision or rebuild before publishing.');
     }
     if (this.attachMode) {
