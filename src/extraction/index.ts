@@ -17,7 +17,7 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
-import { deserialize, serialize } from 'node:v8';
+import type { SqliteDatabase } from '../db/sqlite-adapter';
 import { execFileSync } from 'child_process';
 import {
   Language,
@@ -43,8 +43,9 @@ import ignore, { Ignore } from 'ignore';
 import { detectFrameworks } from '../resolution/frameworks';
 import type { ResolutionContext } from '../resolution/types';
 import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
-import { LRUCache } from '../resolution/lru-cache';
-import { EXTRACTION_VERSION } from './extraction-version';
+import { ExtractionFacts } from './facts';
+import type { GitSource } from '../git-source';
+type FileStats = Pick<fs.Stats, 'size' | 'mtimeMs'>;
 
 /**
  * Number of files to read in parallel during indexing.
@@ -1455,40 +1456,34 @@ function resurrectRefFromDroppedEdge(
  * Extraction orchestrator
  */
 export class ExtractionOrchestrator {
+  git?: GitSource;
+  private forced?: ReadonlySet<string>;
+
+  private gitFiles(paths?: readonly string[]) {
+    const source = this.git!;
+    const {extensions, include, exclude} = source.config;
+    const scope = new ScopeIgnore(defaultsOnlyIgnore().add(source.readFile('.gitignore') ?? ''),
+      [], ignore().add(exclude), ignore().add(include));
+    return (paths ?? source.paths()).filter(p => source.fileExists(p) &&
+      isSourceFile(p, extensions) && !scope.ignores(p));
+  }
+
   private rootDir: string;
   private queries: QueryBuilder;
-  private readonly parses = new LRUCache<string, Buffer>(512);
-  readonly cacheStats = { hits: 0, misses: 0 };
+  private facts?: ExtractionFacts;
+  get cacheStats() {
+    return this.facts?.stats ?? { hits: 0, misses: 0, memoryHits: 0, diskHits: 0 };
+  }
 
-  // Cache only pre-resolution facts within this checkout. Paths enter node IDs.
-  // Serializing isolates mutable results and worker buffers, including on reverts.
   private async parseCached(
     file: string, content: string, language: Language, frameworks: string[],
     parse: () => ExtractionResult | Promise<ExtractionResult>
   ): Promise<ExtractionResult> {
-    const env = process.env;
-    if (env.SPANNERCG_EXTRACTION_CACHE !== '1') return parse();
-    const key = JSON.stringify([EXTRACTION_VERSION, file, hashContent(content), language, frameworks,
-      env.SPANNERCG_KERNEL, env.SPANNERCG_KERNEL_PATH, env.SPANNERCG_KERNEL_LANGS,
-      env.SPANNERCG_VALUE_REFS, env.CODEGRAPH_VALUE_REFS,
-      env.SPANNERCG_KERNEL_CCPP_ERROR_EXTRACT, env.CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT]);
-    const cached = this.parses.get(key);
-    if (cached) {
-      this.cacheStats.hits++;
-      const result = deserialize(cached) as ExtractionResult;
-      const now = Date.now();
-      for (const node of result.nodes) node.updatedAt = now;
-      result.durationMs = 0;
-      return result;
-    }
-    this.cacheStats.misses++;
-    const result = await parse();
-    if (!result.errors.length) {
-      const bytes = serialize(result);
-      if (bytes.byteLength <= 128 * 1024) this.parses.set(key, bytes);
-    }
-    return result;
+    if (!this.git && process.env.SPANNERCG_EXTRACTION_CACHE !== '1') return parse();
+    this.facts ??= new ExtractionFacts(this.factsDb);
+    return this.facts.parse(file, hashContent(content), language, frameworks, parse);
   }
+
   /**
    * Names of frameworks detected for this project, populated by indexAll().
    * Passed to extractFromSource so framework-specific extractors (route nodes,
@@ -1497,7 +1492,7 @@ export class ExtractionOrchestrator {
    */
   private detectedFrameworkNames: string[] | null = null;
 
-  constructor(rootDir: string, queries: QueryBuilder) {
+  constructor(rootDir: string, queries: QueryBuilder, private readonly factsDb?: SqliteDatabase) {
     this.rootDir = rootDir;
     this.queries = queries;
   }
@@ -1520,6 +1515,7 @@ export class ExtractionOrchestrator {
       getAllFiles: () => files,
       getProjectRoot: () => rootDir,
       fileExists: (relativePath: string) => {
+        if (this.git) return this.git.fileExists(relativePath) || this.git.directoryExists(relativePath);
         const full = validatePathWithinRoot(rootDir, relativePath);
         if (!full) return false;
         try {
@@ -1529,6 +1525,7 @@ export class ExtractionOrchestrator {
         }
       },
       readFile: (relativePath: string) => {
+        if (this.git) return this.git.readFile(relativePath) ?? null;
         const full = validatePathWithinRoot(rootDir, relativePath);
         if (!full) return null;
         try {
@@ -1542,6 +1539,7 @@ export class ExtractionOrchestrator {
       // packages/<sub>/package.json when the root manifest is just a
       // workspace declaration). Matches the resolver-context shape.
       listDirectories: (relativePath: string) => {
+        if (this.git) return this.git.list(relativePath).filter(e => e.isDirectory()).map(e => e.name);
         const target =
           relativePath === '.' || relativePath === ''
             ? rootDir
@@ -1563,9 +1561,14 @@ export class ExtractionOrchestrator {
    * scan if none are provided). Cached on the orchestrator so repeat calls
    * inside a single run don't re-scan.
    */
+  frameworkInputs(refresh = false) {
+    if (refresh) this.detectedFrameworkNames = null;
+    return JSON.stringify(this.ensureDetectedFrameworks());
+  }
+
   private ensureDetectedFrameworks(files?: string[]): string[] {
     if (this.detectedFrameworkNames !== null) return this.detectedFrameworkNames;
-    const fileList = files ?? scanDirectory(this.rootDir);
+    const fileList = files ?? (this.git ? this.gitFiles() : scanDirectory(this.rootDir));
     const context = this.buildDetectionContext(fileList);
     this.detectedFrameworkNames = detectFrameworks(context).map((r) => r.name);
     return this.detectedFrameworkNames;
@@ -1604,7 +1607,7 @@ export class ExtractionOrchestrator {
     // Custom extension → language overrides from the project's spannercg.json.
     // Threaded into language detection so custom-extension files load the right
     // grammar and store under the mapped language.
-    const overrides = loadExtensionOverrides(this.rootDir);
+    const overrides = this.git?.config.extensions ?? loadExtensionOverrides(this.rootDir);
 
     const log = verbose
       ? (msg: string) => { console.log(`[worker] ${msg}`); }
@@ -1621,7 +1624,7 @@ export class ExtractionOrchestrator {
     // early-run 5-10s single stalls were observed on 95k-file repos but never
     // attributed — these labels settle scan vs framework-detect vs grammars.
     const tScan = Date.now();
-    const files = await scanDirectoryAsync(this.rootDir, (current, file) => {
+    const files = this.git ? this.gitFiles() : await scanDirectoryAsync(this.rootDir, (current, file) => {
       onProgress?.({
         phase: 'scanning',
         current,
@@ -1765,7 +1768,7 @@ export class ExtractionOrchestrator {
     const windowSize = pool ? Math.max(4, pool.size * 4) : 1;
     const inFlight = new Set<Promise<void>>();
     const completed = new Map<number,
-      | { ok: true; filePath: string; content: string; stats: fs.Stats; result: ExtractionResult }
+      | { ok: true; filePath: string; content: string; stats: FileStats; result: ExtractionResult }
       | { ok: false; filePath: string; err: unknown }>();
     let nextSeq = 0;       // file-order sequence assigned at dispatch
     let nextToStore = 0;   // cursor: next sequence to commit
@@ -1777,7 +1780,7 @@ export class ExtractionOrchestrator {
     // the #850 watchdog heartbeat on slow hardware.
     const commitYield = createYielder();
 
-    const storeResult = async (filePath: string, content: string, stats: fs.Stats, result: ExtractionResult): Promise<void> => {
+    const storeResult = async (filePath: string, content: string, stats: FileStats, result: ExtractionResult): Promise<void> => {
       processed++;
 
       // WAL hard-cap backstop: between files (never mid-transaction), pause
@@ -1896,7 +1899,7 @@ export class ExtractionOrchestrator {
     // Dispatch one file's parse (parses run concurrently across the pool), tagged
     // with its file-order sequence so flushOrdered commits results in order. The
     // backpressure below bounds how far parsing runs ahead of the in-order commit.
-    const feed = async (filePath: string, content: string, stats: fs.Stats): Promise<void> => {
+    const feed = async (filePath: string, content: string, stats: FileStats): Promise<void> => {
       const seq = nextSeq++;
       const p = (async () => {
         try {
@@ -1928,10 +1931,12 @@ export class ExtractionOrchestrator {
       if (signal?.aborted) { aborted = true; break; }
 
       const batch = files.slice(i, i + FILE_IO_BATCH_SIZE);
+      this.git?.preload(batch);
 
       // Read files in parallel (with path validation before any I/O)
       const fileContents = await Promise.all(
         batch.map(async (fp) => {
+          if (this.git) return this.git.file(fp);
           try {
             // Indexing read: follow in-root symlinks the directory walk already
             // descended into (the `../` guard still applies) so files reached
@@ -1939,13 +1944,13 @@ export class ExtractionOrchestrator {
             const fullPath = validatePathWithinRoot(this.rootDir, fp, { allowSymlinkEscape: true });
             if (!fullPath) {
               logWarn('Path traversal blocked in batch reader', { filePath: fp });
-              return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: new Error('Path traversal blocked') };
+              return { filePath: fp, content: null as string | null, stats: null as FileStats | null, error: new Error('Path traversal blocked') };
             }
             const content = await fsp.readFile(fullPath, 'utf-8');
             const stats = await fsp.stat(fullPath);
             return { filePath: fp, content, stats, error: null as Error | null };
           } catch (err) {
-            return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: err as Error };
+            return { filePath: fp, content: null as string | null, stats: null as FileStats | null, error: err as Error };
           }
         })
       );
@@ -2093,7 +2098,7 @@ export class ExtractionOrchestrator {
         try {
           const fullPath = validatePathWithinRoot(this.rootDir, filePath);
           if (!fullPath) continue;
-          content = await fsp.readFile(fullPath, 'utf-8');
+          content = this.git ? this.git.file(filePath).content : await fsp.readFile(fullPath, 'utf-8');
         } catch {
           continue;
         }
@@ -2108,7 +2113,7 @@ export class ExtractionOrchestrator {
 
         if (result.nodes.length > 0 || result.errors.length === 0) {
           const language = detectLanguage(filePath, content, overrides);
-          const stats = await fsp.stat(path.join(this.rootDir, filePath));
+          const stats = this.git?.file(filePath).stats ?? await fsp.stat(path.join(this.rootDir, filePath));
           await this.storeExtractionResult(filePath, content, language, stats, result, commitYield);
 
           const idx = errors.indexOf(errEntry);
@@ -2137,7 +2142,7 @@ export class ExtractionOrchestrator {
           try {
             const fullPath = validatePathWithinRoot(this.rootDir, filePath);
             if (!fullPath) continue;
-            fullContent = await fsp.readFile(fullPath, 'utf-8');
+            fullContent = this.git ? this.git.file(filePath).content : await fsp.readFile(fullPath, 'utf-8');
           } catch {
             continue;
           }
@@ -2158,7 +2163,7 @@ export class ExtractionOrchestrator {
 
           if (result.nodes.length > 0 || result.errors.length === 0) {
             const language = detectLanguage(filePath, fullContent, overrides);
-            const stats = await fsp.stat(path.join(this.rootDir, filePath));
+            const stats = this.git?.file(filePath).stats ?? await fsp.stat(path.join(this.rootDir, filePath));
             await this.storeExtractionResult(filePath, fullContent, language, stats, result, commitYield);
 
             const idx = errors.indexOf(errEntry);
@@ -2255,7 +2260,7 @@ export class ExtractionOrchestrator {
 
     // Read file content and stats
     let content: string;
-    let stats: fs.Stats;
+    let stats: FileStats;
     try {
       stats = await fsp.stat(fullPath);
       content = await fsp.readFile(fullPath, 'utf-8');
@@ -2286,7 +2291,7 @@ export class ExtractionOrchestrator {
   async indexFileWithContent(
     relativePath: string,
     content: string,
-    stats: fs.Stats
+    stats: FileStats
   ): Promise<ExtractionResult> {
     // Path budget first — a PK component in every store; see MAX_FILE_PATH_BYTES.
     if (Buffer.byteLength(relativePath, 'utf8') > MAX_FILE_PATH_BYTES) {
@@ -2306,7 +2311,7 @@ export class ExtractionOrchestrator {
 
     // Prevent `../` traversal; follow in-root symlinks like the directory walk (#935).
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
-    if (!fullPath) {
+    if (!this.git && !fullPath) {
       logWarn('Path traversal blocked in indexFileWithContent', { relativePath });
       return {
         nodes: [],
@@ -2338,7 +2343,7 @@ export class ExtractionOrchestrator {
     }
 
     // Detect language (honoring the project's spannercg.json extension overrides)
-    const language = detectLanguage(relativePath, content, loadExtensionOverrides(this.rootDir));
+    const language = detectLanguage(relativePath, content, this.git?.config.extensions ?? loadExtensionOverrides(this.rootDir));
     if (!isLanguageSupported(language)) {
       this.trackUnindexedFile(relativePath, content, stats, []);
       return {
@@ -2391,9 +2396,15 @@ export class ExtractionOrchestrator {
   private trackUnindexedFile(
     relativePath: string,
     content: string,
-    stats: fs.Stats,
+    stats: FileStats,
     errors: ExtractionResult['errors']
   ): void {
+    // A checkout may keep a good prior parse while its editor is writing.
+    // A sealed Git revision cannot claim old nodes for a different blob.
+    if (this.git) {
+      throw Object.assign(new Error('Cannot retain an unindexed Git blob: ' + relativePath),
+        { code: 'SPANNERCG_REBUILD_REQUIRED' });
+    }
     try {
       const tracked = this.queries.getFileByPath(relativePath);
       if (tracked && tracked.nodeCount > 0) return;
@@ -2410,7 +2421,7 @@ export class ExtractionOrchestrator {
   private collectPopulationDiff(file: string, newNodes: Node[]): void {
     const sink = this.syncChangedNames;
     if (!sink) return;
-    const incremental = process.env.SPANNERCG_INCREMENTAL_RESOLUTION === '1';
+    const incremental = this.git || process.env.SPANNERCG_INCREMENTAL_RESOLUTION === '1';
     const contrib = (nodes: Node[]): Map<string, string> => {
       const byName = new Map<string, string[]>();
       for (const n of nodes) {
@@ -2437,7 +2448,7 @@ export class ExtractionOrchestrator {
     filePath: string,
     content: string,
     language: Language,
-    stats: fs.Stats,
+    stats: FileStats,
     result: ExtractionResult,
     onYield?: MaybeYield
   ): Promise<void> {
@@ -2452,8 +2463,14 @@ export class ExtractionOrchestrator {
 
     // Check if file already exists and hasn't changed
     const existingFile = this.queries.getFileByPath(filePath);
-    if (existingFile && existingFile.contentHash === contentHash) {
-      return; // No changes
+    if (existingFile?.contentHash === contentHash) {
+      if (!this.forced?.has(filePath)) return;
+      const bundle = this.buildFreshStoreBundle(filePath, content, language, stats, result);
+      const ids = new Set(this.queries.getNodesByFile(filePath).map(n => n.id));
+      if (!result.errors.length && ids.size === bundle.nodes.length && bundle.nodes.every(n => ids.has(n.id))) {
+        this.queries.storeFileBundle(bundle, true);
+        return;
+      }
     }
 
     this.collectPopulationDiff(filePath, result.nodes);
@@ -2597,7 +2614,7 @@ export class ExtractionOrchestrator {
     filePath: string,
     content: string,
     language: Language,
-    stats: fs.Stats,
+    stats: FileStats,
     nodeCount: number,
     resultErrors: ExtractionResult['errors'],
     precomputedHash?: string
@@ -2621,7 +2638,7 @@ export class ExtractionOrchestrator {
     filePath: string,
     content: string,
     language: Language,
-    stats: fs.Stats,
+    stats: FileStats,
     result: ExtractionResult
   ): StoreBundle {
     return finalizeStoreBundle(
@@ -2695,13 +2712,16 @@ export class ExtractionOrchestrator {
      * set is not exactly known (directory removals, event overflow): the full
      * scan-diff remains the ground truth those cases need (#1285).
      */
-    scopedPaths?: string[]
+    scopedPaths?: string[],
+    forced?: ReadonlySet<string>
   ): Promise<SyncResult> {
+    this.forced = forced;
     this.syncChangedNames = new Set();
     try {
       return await this.syncInner(onProgress, scopedPaths);
     } finally {
       this.syncChangedNames = null;
+      this.forced = undefined;
     }
   }
 
@@ -2737,14 +2757,15 @@ export class ExtractionOrchestrator {
     const tSyncScan = Date.now();
     let currentFiles: string[];
     let trackedFiles: FileRecord[];
-    if (scopedPaths && scopedPaths.length > 0) {
+    if (scopedPaths && (this.git || scopedPaths.length > 0)) {
       // Scoped reconcile: stat only the reported paths. filesChecked counts
       // the PATHS examined (not the files found) — it must stay non-zero even
       // when every scoped path was a deletion, because CodeGraph.watch()
       // reads `filesChecked === 0 && durationMs === 0` as the
       // lock-unavailable signature (#449).
       const unique = [...new Set(scopedPaths)];
-      currentFiles = unique.filter((p) => fs.existsSync(path.join(this.rootDir, p)));
+      currentFiles = this.git ? this.gitFiles(unique) : unique.filter((p) => fs.existsSync(path.join(this.rootDir, p)));
+      this.git?.preload(currentFiles);
       trackedFiles = [];
       for (const p of unique) {
         const rec = this.queries.getFileByPath(p);
@@ -2774,7 +2795,7 @@ export class ExtractionOrchestrator {
     // below (see SYNC_RECONCILE_YIELD_INTERVAL / issue #905).
     let reconcileChecks = 0;
     for (const tracked of trackedFiles) {
-      if (!currentSet.has(tracked.path) || !fs.existsSync(path.join(this.rootDir, tracked.path))) {
+      if (!currentSet.has(tracked.path) || (!this.git && !fs.existsSync(path.join(this.rootDir, tracked.path)))) {
         // Before the cascade deletes them, resurrect incoming cross-file
         // resolution edges as their original refs (#1240 removal case): the
         // callers live in files this sync will NOT revisit, so this is their
@@ -2816,7 +2837,7 @@ export class ExtractionOrchestrator {
       // change that preserves both exactly is the blind spot every mtime-based
       // incremental tool accepts; `index --force` is the escape hatch. Git bumps
       // mtime on every file it writes during checkout/merge, so pulls are caught.)
-      if (tracked) {
+      if (tracked && !this.git && !this.forced?.has(filePath)) {
         try {
           const stat = fs.statSync(fullPath);
           if (stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)) {
@@ -2831,8 +2852,9 @@ export class ExtractionOrchestrator {
       // New, or size/mtime changed — read + hash to confirm a real content change.
       let content: string;
       try {
-        content = fs.readFileSync(fullPath, 'utf-8');
+        content = this.git ? this.git.file(filePath).content : fs.readFileSync(fullPath, 'utf-8');
       } catch (error) {
+        if (this.git) throw error;
         logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
         continue;
       }
@@ -2842,7 +2864,7 @@ export class ExtractionOrchestrator {
         filesToIndex.push(filePath);
         changedFilePaths.push(filePath);
         filesAdded++;
-      } else if (tracked.contentHash !== contentHash) {
+      } else if (tracked.contentHash !== contentHash || this.forced?.has(filePath)) {
         filesToIndex.push(filePath);
         changedFilePaths.push(filePath);
         filesModified++;
@@ -2851,7 +2873,7 @@ export class ExtractionOrchestrator {
 
     // Load only grammars needed for changed files
     if (filesToIndex.length > 0) {
-      const overrides = loadExtensionOverrides(this.rootDir);
+      const overrides = this.git?.config.extensions ?? loadExtensionOverrides(this.rootDir);
       const neededLanguages = [...new Set(filesToIndex.map((f) => detectLanguage(f, undefined, overrides)))];
       // .h files default to 'c' but may be C++ — ensure cpp grammar is loaded
       if (neededLanguages.includes('c') && !neededLanguages.includes('cpp')) {
@@ -2871,7 +2893,8 @@ export class ExtractionOrchestrator {
         currentFile: filePath,
       });
 
-      const result = await this.indexFile(filePath);
+      const blob = this.git?.file(filePath);
+      const result = blob ? await this.indexFileWithContent(filePath, blob.content, blob.stats) : await this.indexFile(filePath);
       nodesUpdated += result.nodes.length;
     }
 

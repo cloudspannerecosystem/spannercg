@@ -13,6 +13,7 @@
  */
 
 import * as fs from 'fs';
+import type { GitSource } from '../git-source';
 import * as path from 'path';
 import { createHash } from 'node:crypto';
 import { Language, Node, UnresolvedReference, Edge } from '../types';
@@ -37,13 +38,15 @@ import { loadWorkspacePackages, type WorkspacePackages } from './workspace-packa
 import { logDebug } from '../errors';
 import type { ReExport } from './types';
 import { LRUCache } from './lru-cache';
+import { TypeScriptCalls, type TypeScriptOptions } from './typescript';
+export type { TypeScriptOptions } from './typescript';
 
 // The import resolver depends on files outside the indexed source set. A
 // changed mapping can move a winner without changing a single source byte.
-export function resolutionInputs(root: string): string {
-  const packages = loadWorkspacePackages(root);
+export function resolutionInputs(root: string, source?: GitSource): string {
+  const packages = loadWorkspacePackages(root, source);
   return createHash('sha256').update(JSON.stringify([
-    loadProjectAliases(root), loadGoModule(root),
+    loadProjectAliases(root, source), loadGoModule(root, source),
     [...packages?.byName ?? []], [...packages?.entryByName ?? []],
   ])).digest('hex');
 }
@@ -225,10 +228,29 @@ const CPP_BUILT_INS = new Set([
  * Orchestrates reference resolution using multiple strategies.
  */
 export class ReferenceResolver {
+  git?: GitSource;
   private projectRoot: string;
   private queries: QueryBuilder;
   private context: ResolutionContext;
   private frameworks: FrameworkResolver[] = [];
+  private tsOptions?: TypeScriptOptions;
+  private tsCalls?: TypeScriptCalls;
+
+  setTypeScript(options?: TypeScriptOptions): void {
+    this.tsOptions = options;
+    this.tsCalls = undefined;
+  }
+
+  typeScriptImports(): Iterable<[string,string]> {
+    return this.tsOptions ? (this.tsCalls ??= new TypeScriptCalls(this.context, this.tsOptions)).importPairs() : [];
+  }
+
+  typeScriptDependents(changed: readonly string[]): string[] {
+    if (!this.tsOptions || !changed.length) return [];
+    const roots = this.git ? changed.filter(p => this.git!.fileExists(p)) : changed;
+    return (this.tsCalls ??= new TypeScriptCalls(this.context, this.tsOptions, roots)).dependents(changed);
+  }
+
   // Chained static-factory/fluent call refs the first pass couldn't resolve,
   // collected in-memory (the batched resolver deletes unresolved refs from the
   // DB, so they can't be re-read). Drained by resolveChainedCallsViaConformance
@@ -437,6 +459,7 @@ export class ReferenceResolver {
 
   /** `readFile` through the LRU content cache (null = read failed, also cached). */
   private readFileCached(filePath: string): string | null {
+    if (this.git) return this.git.readFile(filePath) ?? null;
     if (this.fileCache.has(filePath)) {
       return this.fileCache.get(filePath)!;
     }
@@ -565,6 +588,7 @@ export class ReferenceResolver {
       iterateNodesByKind: (kind: Node['kind']) => this.queries.iterateNodesByKind(kind),
 
       fileExists: (filePath: string) => {
+        if (this.git) return this.git.fileExists(filePath) || this.git.directoryExists(filePath);
         // Check pre-built known files set first (O(1))
         if (this.knownFiles) {
           const normalized = filePath.replace(/\\/g, '/');
@@ -600,6 +624,7 @@ export class ReferenceResolver {
       },
 
       listDirectories: (relativePath: string) => {
+        if (this.git) return this.git.list(relativePath).filter(e=>e.isDirectory()).map(e=>e.name);
         const target = relativePath === '.' || relativePath === ''
           ? this.projectRoot
           : path.join(this.projectRoot, relativePath);
@@ -679,21 +704,21 @@ export class ReferenceResolver {
 
       getProjectAliases: () => {
         if (this.projectAliases === undefined) {
-          this.projectAliases = loadProjectAliases(this.projectRoot);
+          this.projectAliases = loadProjectAliases(this.projectRoot, this.git);
         }
         return this.projectAliases;
       },
 
       getGoModule: () => {
         if (this.goModule === undefined) {
-          this.goModule = loadGoModule(this.projectRoot);
+          this.goModule = loadGoModule(this.projectRoot, this.git);
         }
         return this.goModule;
       },
 
       getWorkspacePackages: () => {
         if (this.workspacePackages === undefined) {
-          this.workspacePackages = loadWorkspacePackages(this.projectRoot);
+          this.workspacePackages = loadWorkspacePackages(this.projectRoot, this.git);
         }
         return this.workspacePackages;
       },
@@ -720,7 +745,8 @@ export class ReferenceResolver {
       },
 
       getCppIncludeDirs: () => {
-        return loadCppIncludeDirs(this.projectRoot);
+        // A local compile_commands.json can describe an unrelated revision.
+        return this.git ? [] : loadCppIncludeDirs(this.projectRoot);
       },
     };
   }
@@ -887,6 +913,9 @@ export class ReferenceResolver {
    * Resolve a single reference
    */
   resolveOne(ref: UnresolvedRef): ResolvedRef | null {
+    if (this.tsOptions && ref.referenceKind === 'calls' && (ref.language === 'typescript' || ref.language === 'tsx')) {
+      return (this.tsCalls ??= new TypeScriptCalls(this.context, this.tsOptions)).resolve(ref);
+    }
     // Skip built-in/external references
     if (this.isBuiltInOrExternal(ref)) {
       return null;
@@ -1610,7 +1639,7 @@ export class ReferenceResolver {
     let poolEngageTried = false;
     const createPool = (t0: number, why: string): ResolverPool | null => {
       poolEngageTried = true;
-      if (!parallel) return null;
+      if (!parallel || this.tsOptions || this.git) return null;
       const p = ResolverPool.tryCreate(parallel.dbPath, this.projectRoot);
       p?.ready().then(
         () => {

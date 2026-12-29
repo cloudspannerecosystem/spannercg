@@ -14,6 +14,10 @@
  */
 
 import * as path from 'path';
+import { createHash } from 'node:crypto';
+import { GitSource, type GitInput } from './git-source';
+import type { TypeScriptOptions } from './resolution';
+import { affectedFiles, recordDependencies } from './resolution/invalidation';
 import {
   Node,
   NodeKind,
@@ -139,6 +143,10 @@ export interface OpenOptions {
  * Options for indexing
  */
 export interface IndexOptions {
+  /** Read tracked blobs from a pinned local Git revision instead of the working tree. */
+  git?: GitInput;
+  /** Resolve TypeScript call targets with the optional compiler. */
+  typeScript?: TypeScriptOptions;
   /** Progress callback */
   onProgress?: (progress: IndexProgress) => void;
 
@@ -178,6 +186,8 @@ export class CodeGraph {
    *  for the SQLite-specific indexing internals. */
   private store!: GraphStore;
   private projectRoot: string;
+  private snapshot?: GitSource;
+  get gitStats() { return this.snapshot?.stats; }
   // Assigned via wireLayers() from the constructor (and again on reopen) — the
   // `!` tells TS these are definitely set even though the assignment is one
   // method call away from the constructor body.
@@ -283,7 +293,7 @@ export class CodeGraph {
       // Best-effort: ranking still works without it.
     }
     this.store = new SqliteStore(this.queries);
-    this.orchestrator = new ExtractionOrchestrator(this.projectRoot, this.queries);
+    this.orchestrator = new ExtractionOrchestrator(this.projectRoot, this.queries, this.db.getDb());
     this.resolver = createResolver(this.projectRoot, this.queries);
     this.graphManager = new GraphQueryManager(this.store);
     this.traverser = new GraphTraverser(this.store);
@@ -629,6 +639,43 @@ export class CodeGraph {
   // Indexing
   // ===========================================================================
 
+  // Mark first and seal last. A failed sync must never advance the
+  // revision, publish partial rows or reuse an invalidated object map.
+  private startRevision(options: IndexOptions, fresh: boolean) {
+    const prior = this.queries.getMetadata('git_revision');
+    if (options.git && hasScipInput(options.scipIndexPath)) {
+      throw Error('A local SCIP artifact cannot be verified against a Git object snapshot.');
+    }
+    const spec = options.git;
+    const types = options.typeScript?.declarations;
+    const signature = JSON.stringify([spec?.paths, EXTRACTION_VERSION,
+      types && createHash('sha256').update(JSON.stringify([...types])).digest('hex'), options.typeScript &&
+      [require('typescript').version, options.typeScript.config, options.typeScript.conditions]]);
+    const inputs = this.queries.getMetadata('git_inputs');
+    if ((fresh && prior && prior !== 'cleared' && !spec) || !fresh && (Boolean(prior) !== Boolean(spec) || prior === 'pending' || prior === 'cleared' ||
+      ((spec || options.typeScript || inputs) && inputs !== signature))) {
+      throw Object.assign(new Error('Index source or compiler settings changed. Rebuild the index.'),
+        { code: 'SPANNERCG_REBUILD_REQUIRED' });
+    }
+    if (spec) this.queries.setMetadata('git_revision', 'pending');
+    else if (prior) this.queries.setMetadata('git_revision', '');
+    const source = spec ? new GitSource(this.projectRoot, spec, fresh ? undefined : prior!, this.snapshot) : undefined;
+    this.snapshot = this.resolver.git = this.orchestrator.git = source;
+    this.resolver.setTypeScript(options.typeScript && (source
+      ? { ...options.typeScript, source: source.compilerSource() } : options.typeScript));
+    if (fresh && (source || options.typeScript || inputs)) {
+      this.queries.setMetadata('git_inputs', source || options.typeScript ? signature : '');
+    }
+    if (source) this.resolver.initialize();
+    return source;
+  }
+
+  private finishRevision(source: GitSource, touched?: readonly string[]) {
+    recordDependencies(this.db.getDb(), this.projectRoot, touched, source, this.resolver.typeScriptImports());
+    if (!touched) this.queries.setMetadata('git_frameworks', this.orchestrator.frameworkInputs());
+    this.queries.setMetadata('git_revision', source.sha);
+  }
+
   /**
    * Index all files in the project
    *
@@ -696,6 +743,10 @@ export class CodeGraph {
         walValve.start();
       }
       try {
+        if (options.git && this.queries.getAllFilePaths().length) {
+          throw Error('Git full index requires an empty graph. Use sync or clear before rebuilding.');
+        }
+        const source = this.startRevision(options, true);
         const before = this.queries.getNodeAndEdgeCount();
         // Mark the index as in-flight BEFORE any writes: a run killed
         // mid-index (OOM, SIGKILL, the #850 liveness watchdog) leaves this
@@ -894,9 +945,9 @@ export class CodeGraph {
         // engine produces richer extraction than the one on disk. Only on a
         // real full index — a sync touches a subset, so it must NOT advance the
         // extraction stamp (the bulk would still be stale). See extraction-version.ts.
-        if (result.success && result.filesIndexed > 0) {
-          if (freshDb && process.env.SPANNERCG_INCREMENTAL_RESOLUTION === '1') {
-            this.queries.setMetadata('resolution_inputs', resolutionInputs(this.projectRoot));
+        if (result.success && (source || result.filesIndexed > 0)) {
+          if (freshDb && (source || process.env.SPANNERCG_INCREMENTAL_RESOLUTION === '1')) {
+            this.queries.setMetadata('resolution_inputs', resolutionInputs(this.projectRoot, source));
           }
           try {
             this.queries.setMetadata('indexed_with_version', CodeGraphPackageVersion);
@@ -935,6 +986,9 @@ export class CodeGraph {
           }
         } catch { /* metadata is advisory — never fail an index over it */ }
 
+        if (source && result.success && !result.filesErrored && this.queries.getMetadata('index_state') === 'complete') {
+          this.finishRevision(source);
+        }
         return result;
       } finally {
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
@@ -1035,13 +1089,28 @@ export class CodeGraph {
           try { return this.queries.isNameSegmentVocabEmpty(); } catch { return false; }
         })();
 
-        const incremental = process.env.SPANNERCG_INCREMENTAL_RESOLUTION === '1';
-        if (incremental && (this.queries.getMetadata('resolution_inputs') !== resolutionInputs(this.projectRoot)
+        const source = this.startRevision(options, false);
+        const incremental = source || process.env.SPANNERCG_INCREMENTAL_RESOLUTION === '1';
+        if (incremental && (this.queries.getMetadata('resolution_inputs') !== resolutionInputs(this.projectRoot, source)
             || this.queries.getMetadata('indexed_with_extraction_version') !== String(EXTRACTION_VERSION))) {
           throw Object.assign(new Error('Resolution inputs changed or unverified. Rebuild with spannercg index --force.'),
             { code: 'SPANNERCG_REBUILD_REQUIRED' });
         }
-        const result = await this.orchestrator.sync(options.onProgress, options.paths);
+        // Alias, workspace and Go mappings are compared above. Manifest churn
+        // alone need not invalidate every file if the detected frameworks agree.
+        if (source && (source.changed.some(p => p === '.gitignore' || p === 'spannercg.json' ||
+            (options.typeScript && (p === options.typeScript.config || /(?:\.jsonc?|\.d\.[cm]?ts)$/i.test(p)))) ||
+            (source.layoutChanged && this.queries.getMetadata('git_frameworks') !== this.orchestrator.frameworkInputs(true)))) {
+          throw Object.assign(new Error('Project inputs changed. Rebuild the index.'), {code:'SPANNERCG_REBUILD_REQUIRED'});
+        }
+        const changed = source?.changed ?? options.paths;
+        const affected = new Set(source ? affectedFiles(this.db.getDb(), this.projectRoot, source.changed, source,
+          options.typeScript ? paths => this.resolver.typeScriptDependents(paths) : undefined) : []);
+        if (!source && options.typeScript && changed) {
+          for (const p of this.resolver.typeScriptDependents(changed)) affected.add(p);
+        }
+        const touched = changed && [...new Set([...changed, ...affected])];
+        const result = await this.orchestrator.sync(options.onProgress, touched, affected);
 
         // Marker-first SCIP memo invalidation: ANY sync that re-extracted or
         // removed files (with or without --scip) drops `scip_corpus_hash`
@@ -1240,7 +1309,7 @@ export class CodeGraph {
           }
           const rb = this.queries.rebindNameMatchedEdges(
             rebindNames,
-            result.changedFilePaths ?? []
+            result.changedFilePaths ?? [], Boolean(incremental)
           );
           if (rb.rebound > 0) {
             console.log(`re-binding: ${rb.rebound} name-matched edges from ${rb.dirtyFiles.length} unchanged files re-resolved in ${Date.now() - tRebind}ms`);
@@ -1368,6 +1437,7 @@ export class CodeGraph {
           }
         } catch { /* vocab is advisory — never fail a sync over it */ }
 
+        if (source) this.finishRevision(source, touched);
         return result;
       } finally {
         // Mirror indexAll's teardown: stop the valve, then restore the
@@ -2340,6 +2410,19 @@ export class CodeGraph {
    * no local graph to push.
    */
   async pushToSpanner(opts?: { noScip?: boolean; storeSource?: boolean }): Promise<PushResult> {
+    const publish = () => CodeGraph.prototype.publishSnapshot.call(this, opts);
+    if (!this.snapshot) return publish();
+    return this.indexMutex.withLock(async () => {
+      this.fileLock.acquire();
+      try { return await publish(); } finally { this.fileLock.release(); }
+    });
+  }
+
+  private async publishSnapshot(opts?: { noScip?: boolean; storeSource?: boolean }): Promise<PushResult> {
+    const revision = this.queries?.getMetadata?.('git_revision');
+    if ((revision || this.snapshot) && revision !== this.snapshot?.sha) {
+      throw Error('Unsealed Git snapshot. Sync the requested revision or rebuild before publishing.');
+    }
     if (this.attachMode) {
       throw new Error('This clone is attached (read-only) — push runs from a writer clone.');
     }
@@ -2362,6 +2445,8 @@ export class CodeGraph {
       tlog(`[push-timing] graph store open: ${Date.now() - tOpen}ms`);
     }
     const raw = this.db.getDb();
+    // Publication policy is controlled by the writer. Never inherit it from a dirty checkout.
+    const storeSource = opts?.storeSource ?? (this.snapshot ? false : undefined);
     // Vouch for SCIP only if this instance's last run applied an artifact AND
     // the local corpus memo is still intact: any other local writer (e.g. the
     // MCP daemon's watcher or git-hook `sync --quiet`) that re-extracted files
@@ -2386,7 +2471,7 @@ export class CodeGraph {
       // single-target push, unchanged.
       return pushGraphToSpanner({
         raw, queries: this.queries, store: this.spannerStore, projectRoot: this.projectRoot,
-        storeSource: opts?.storeSource,
+        storeSource, git: this.snapshot,
       });
     }
 
@@ -2424,7 +2509,7 @@ export class CodeGraph {
       }
       tlog(`[push-timing] ensure repo: ${Date.now() - tEnsure}ms`);
       const tAncestry = Date.now();
-      const targetSha = gitHead(this.projectRoot);
+      const targetSha = this.snapshot?.sha ?? gitHead(this.projectRoot);
       // F16 restored at the layer that HAS git topology (the registry cannot
       // order shas; the fused CLI can): refuse to move the shared graph to a
       // non-descendant of head_sha — a deliberate rollback goes through
@@ -2541,7 +2626,7 @@ export class CodeGraph {
       const recover = !manifest.paths && myEpoch > 1
         ? await regStore.interruptedGraphFiles(regCfg.repoId) : claim.plannedHeal;
       const diff = await computePushDiff(raw, this.queries, this.spannerStore, manifest.paths,
-        [...(manifest.owners ?? []), ...recover]);
+        [...(this.snapshot && !manifest.paths ? this.queries.getAllFilePaths() : manifest.owners ?? []), ...recover]);
       diff.fanIn = manifest.fanIn;
       tlog(`[push-timing] remote inventory + diff: ${Date.now() - tDiff}ms (${diff.remoteByPath.size} remote files)`);
       const tPlan = Date.now();
@@ -2578,7 +2663,7 @@ export class CodeGraph {
       const result = await pushGraphToSpanner({
         pendingMetadata, beforeDelete: fenceCheck,
         raw, queries: this.queries, store: this.spannerStore, projectRoot: this.projectRoot,
-        beforeSlab: guard, diff, storeSource: opts?.storeSource,
+        beforeSlab: guard, diff, storeSource, git: this.snapshot,
         onStats: handle.supportsSummary ? (stats) => {
           summary = encodeStatusSummary(raw, stats, myEpoch, targetSha, cfg.database, regCfg.repoId);
         } : undefined,
@@ -2664,7 +2749,10 @@ export class CodeGraph {
    */
   clear(): void {
     this.runCarriedScip = false;
+    if (this.indexMutex.isLocked()) throw Error('Cannot clear an active index.');
+    if (this.queries.getMetadata('git_revision')) this.queries.setMetadata('git_revision', 'cleared');
     this.queries.clear();
+    this.snapshot = this.orchestrator.git = this.resolver.git = undefined;
     this.dropScipCorpusMemo();
   }
 

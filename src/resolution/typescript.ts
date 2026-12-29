@@ -1,0 +1,165 @@
+/**
+ * Copyright 2026 Google LLC
+ *
+ * Use of this source code is governed by an MIT-style
+ * license that can be found in the LICENSE file or at
+ * https://opensource.org/licenses/MIT.
+ */
+import * as path from 'node:path';
+import type * as TS from 'typescript';
+import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
+
+export interface TypeScriptOptions {
+  /** Project-relative tsconfig and additional package export conditions. */
+  config?: string;
+  conditions?: readonly string[];
+  /** Pinned external typings at virtual project-relative node_modules paths. */
+  declarations?: ReadonlyMap<string,string>;
+  /** Snapshot-relative reads. When supplied, never mix in the local checkout. */
+  source?: {
+    readFile(file: string): string | undefined;
+    fileExists(file: string): boolean;
+    directoryExists(dir: string): boolean;
+    preload?(paths: readonly string[]): void;
+  };
+}
+
+/** One semantic view per snapshot. Only explicit callers require TypeScript. */
+export class TypeScriptCalls {
+  private readonly ts: typeof TS = require('typescript');
+  private readonly root: string;
+  private readonly program: TS.Program;
+  private readonly imports = new Map<string, Set<string>>();
+  private readonly sites = new WeakMap<TS.SourceFile, Map<number, TS.CallExpression[]>>();
+
+  constructor(private readonly context: ResolutionContext, options: TypeScriptOptions, changed: readonly string[] = []) {
+    this.root = context.getProjectRoot();
+    const { ts, root } = this;
+    const { source, config, conditions } = options;
+    // Explicit inputs only. Resolving an import must never consult a dirty
+    // checkout or the compiler process's own ambient node_modules tree.
+    const extra = new Map(options.declarations);
+    if (!source && extra.size) throw Error('Pinned typings require a snapshot source');
+    const dirs = new Set<string>();
+    for (const file of extra.keys()) {
+      if (!file.startsWith('node_modules/') || path.posix.normalize(file) !== file ||
+          !/(?:\.d\.[cm]?ts|\/package\.json)$/.test(file)) throw Error('Invalid declaration path: '+file);
+      for (let dir=path.posix.dirname(file); dir!=='.' && !dirs.has(dir); dir=path.posix.dirname(dir)) dirs.add(dir);
+    }
+    const lib = path.dirname(ts.getDefaultLibFilePath({}));
+    const reads = {
+      getCurrentDirectory: () => root,
+      ...(source && {
+        readFile: (f: string) => f.startsWith(lib + path.sep) ? ts.sys.readFile(f) : source.readFile(this.relative(f)) ?? extra.get(this.relative(f)),
+        fileExists: (f: string) => f.startsWith(lib + path.sep) ? ts.sys.fileExists(f) : source.fileExists(this.relative(f)) || extra.has(this.relative(f)),
+        directoryExists: (dir: string) => dir === lib || dir === root || source.directoryExists(this.relative(dir)) || dirs.has(this.relative(dir)),
+        realpath: (f: string) => f, getDirectories: () => [], readDirectory: () => [],
+      }),
+    };
+    const system = { ...ts.sys, ...reads };
+    const roots = [...new Set([...context.getAllFiles(), ...changed])]
+      .filter(f => /\.[cm]?tsx?$/i.test(f)).map(f => path.resolve(root, f)).filter(system.fileExists);
+    source?.preload?.(roots.map(f => this.relative(f)));
+    const file = path.resolve(root, config ?? 'tsconfig.json');
+    let settings: TS.CompilerOptions = { module: ts.ModuleKind.NodeNext, target: ts.ScriptTarget.ES2022 };
+    if (config || system.fileExists(file)) {
+      const diagnostic = (d: TS.Diagnostic) => { throw new Error(ts.flattenDiagnosticMessageText(d.messageText, '\n')); };
+      const parsed = ts.getParsedCommandLineOfConfigFile(file, {}, {
+        ...system, readDirectory: () => roots, onUnRecoverableConfigFileDiagnostic: diagnostic,
+      });
+      if (parsed?.errors.length) diagnostic(parsed.errors[0]!);
+      if (parsed) settings = parsed.options;
+    }
+    if (conditions) settings.customConditions = [...(settings.customConditions ?? []), ...conditions];
+    const host = Object.assign(ts.createCompilerHost(settings, true), reads);
+    const cache = ts.createModuleResolutionCache(root, host.getCanonicalFileName, settings);
+    host.resolveModuleNameLiterals = (names, fileName, redirect, opts, sf) => {
+      const results = names.map(name => ts.resolveModuleName(name.text, fileName, opts, host, cache, redirect,
+        ts.getModeForUsageLocation(sf, name, opts)));
+      const targets: string[] = [];
+      for (const {resolvedModule} of results) {
+        if (!resolvedModule) continue;
+        const target = this.relative(resolvedModule.resolvedFileName);
+        if (target.startsWith('../') || path.isAbsolute(target)) continue;
+        targets.push(target);
+        if (!this.imports.has(target)) this.imports.set(target, new Set());
+        this.imports.get(target)!.add(this.relative(fileName));
+      }
+      source?.preload?.(targets);
+      return results;
+    };
+    this.program = ts.createProgram(roots, settings, host);
+  }
+
+  private relative(file: string): string {
+    return path.relative(this.root, file).split(path.sep).join('/');
+  }
+
+  *importPairs(): Iterable<[string,string]> {
+    for (const [target, callers] of this.imports) for (const file of callers) yield [file, target];
+  }
+
+  /** Follow actual module imports through barrels, including cycles. */
+  dependents(changed: readonly string[]): string[] {
+    const indexed = new Set(this.context.getAllFiles());
+    for (const file of changed) indexed.delete(file);
+    const seen = new Set(changed);
+    for (const file of seen) for (const caller of this.imports.get(file) ?? []) seen.add(caller);
+    return [...seen].filter(f => indexed.has(f));
+  }
+
+  resolve(ref: UnresolvedRef): ResolvedRef | null {
+    const {ts, program} = this;
+    const source = program.getSourceFile(path.resolve(this.root, ref.filePath));
+    const start = source?.getLineStarts()[ref.line - 1];
+    if (!source || start === undefined) return null;
+    // Nested calls can start at the same offset, e.g. client.send().then().
+    let calls = this.sites.get(source);
+    if (!calls) {
+      const map = new Map<number, TS.CallExpression[]>();
+      const visit = (node: TS.Node): void => {
+        if (ts.isCallExpression(node)) {
+          const pos = node.getStart(source);
+          if (!map.has(pos)) map.set(pos, []);
+          map.get(pos)!.push(node);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+      this.sites.set(source, calls = map);
+    }
+    const matches = calls.get(start + ref.column)?.filter(c => {
+      const name = c.expression;
+      return ts.isPropertyAccessExpression(name) ? name.name.text === ref.referenceName.split('.').at(-1)
+        : name.getText(source) === ref.referenceName;
+    });
+    if (matches?.length !== 1) return null;
+    const call = matches[0]!, checker = program.getTypeChecker();
+    const callee = ts.isPropertyAccessExpression(call.expression) ? call.expression.name : call.expression;
+    let symbol = checker.getSymbolAtLocation(callee);
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    // The signature of a callable getter describes its return type. The edge
+    // belongs to the getter itself. For overloads bind the unique implementation.
+    const defs = symbol?.getDeclarations()?.filter(d => !ts.isSetAccessorDeclaration(d) &&
+      (!(ts.isMethodDeclaration(d) || ts.isFunctionDeclaration(d)) || !!d.body));
+    if (defs?.length !== 1) return null;
+    const declaration = defs[0] as TS.NamedDeclaration;
+    const name = declaration.name;
+    if (!name || !ts.isIdentifier(name)) return null;
+    const file = name.getSourceFile(), relative = this.relative(file.fileName);
+    // The extractor anchors const/object arrows at the initializer. Restrict
+    // other starts to the declaration prefix so enclosing names cannot win.
+    const init = ts.isVariableDeclaration(declaration) || ts.isPropertyAssignment(declaration)
+      ? declaration.initializer : undefined;
+    const arrow = init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init));
+    const from = (arrow ? init : declaration).getStart(file);
+    const to = arrow ? from : name.getStart(file);
+    const lines = file.getLineStarts();
+    const targets = this.context.getNodesInFile(relative).filter(n => {
+      const start = lines[n.startLine - 1]! + n.startColumn;
+      return n.name === name.text && n.kind !== 'file' && n.kind !== 'import' && from <= start && start <= to;
+    });
+    return targets.length === 1
+      ? { original: ref, targetNodeId: targets[0]!.id, confidence: 1, resolvedBy: 'typescript' } : null;
+  }
+}

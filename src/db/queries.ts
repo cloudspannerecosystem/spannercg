@@ -517,9 +517,14 @@ export class QueryBuilder {
     edges: Edge[];
     refs: UnresolvedReference[];
     file: FileRecord;
-  }): void {
+  }, referencesOnly = false): void {
     this.db.transaction(() => {
-      this.insertNodes(bundle.nodes);
+      if (referencesOnly) {
+        // Keep node identity, incoming edges and file order. The publication
+        // journal can then cancel identical outgoing rows and retry records.
+        this.db.prepare('DELETE FROM edges WHERE source IN (SELECT id FROM nodes WHERE file_path=?)').run(bundle.file.path);
+        this.db.prepare('DELETE FROM unresolved_refs WHERE file_path=?').run(bundle.file.path);
+      } else this.insertNodes(bundle.nodes);
       if (bundle.edges.length > 0) {
         const rows: unknown[][] = [];
         for (const edge of bundle.edges) {
@@ -541,7 +546,7 @@ export class QueryBuilder {
         );
       }
       if (bundle.refs.length > 0) this.insertUnresolvedRefsBatch(bundle.refs);
-      this.upsertFile(bundle.file);
+      if (!referencesOnly) this.upsertFile(bundle.file);
     })();
   }
 
@@ -2804,7 +2809,8 @@ export class QueryBuilder {
    * needs them as an explicit dirty set, since their file fingerprints are
    * unchanged and the remote comparison would otherwise skip them.
    */
-  rebindNameMatchedEdges(names: string[], excludeFiles: string[]): {
+  rebindNameMatchedEdges(names: string[], excludeFiles: string[],
+    indexed = process.env.SPANNERCG_INCREMENTAL_RESOLUTION === '1'): {
     rebound: number;
     dirtyFiles: string[];
     /** Exact identities of the deleted stale edges — the stateless writer
@@ -2819,7 +2825,6 @@ export class QueryBuilder {
     const exclude = new Set(excludeFiles);
     // Build once on the first real population change. SQLite maintains this
     // local reverse lookup with edge writes, including cascades and rollback.
-    const indexed = process.env.SPANNERCG_INCREMENTAL_RESOLUTION === '1';
     const ref = "CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.refName') END";
     if (indexed) this.db.exec(`CREATE INDEX IF NOT EXISTS idx_edges_ref_name
       ON edges(${ref}) WHERE metadata IS NOT NULL AND kind NOT IN ('contains', 'exports')`);

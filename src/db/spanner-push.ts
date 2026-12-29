@@ -243,6 +243,7 @@ export async function pushGraphToSpanner(opts: {
   diff?: PushDiff;
   onStats?: (stats: GraphStats) => void;
   /** Explicit override for whether to store source bodies in `file_contents`. */
+  git?: import('../git-source').GitSource;
   storeSource?: boolean;
   /** Deletions can run before the first slab or be the only graph writes. */
   beforeDelete?: () => Promise<void>;
@@ -258,7 +259,10 @@ export async function pushGraphToSpanner(opts: {
   // Stage timing lines (CLI-only path): the tier report showed a flat
   // ~6.5-min floor for a 5-slab push — attribute it instead of guessing.
   const tDiff = Date.now();
-  const diff = opts.diff ?? (await computePushDiff(raw, queries, store));
+  // Without a registry journal there is no receipt for unchanged owners
+  // whose call targets moved. Reconcile them explicitly in Git mode.
+  const diff = opts.diff ?? (await computePushDiff(raw, queries, store, undefined,
+    opts.git ? queries.getAllFilePaths() : []));
   tlog(`[push-timing] diff ${opts.diff ? 'reused' : 'computed'} in ${Date.now() - tDiff}ms`);
   const { remoteByPath, removed, unchanged } = diff;
   let { allChanged } = diff;
@@ -285,7 +289,7 @@ export async function pushGraphToSpanner(opts: {
       allChanged.every(p => remoteByPath.has(p)) && store.patchBundles) {
     const bundles = allChanged.map(bundleReader(raw, diff));
     const bodies = shouldStoreSource(projectRoot, storeSource)
-      ? readBodies(projectRoot, allChanged, diff.localByPath) : [];
+      ? readBodies(projectRoot, allChanged, diff.localByPath, opts.git) : [];
     if (await store.patchBundles(bundles, bodies, beforeSlab)) {
       return { filesPushed: allChanged.length, filesDeleted: 0, unchanged, edgesRestored: 0, splitPointsAdded: 0 };
     }
@@ -408,7 +412,7 @@ export async function pushGraphToSpanner(opts: {
   //     small, task #50); hash-verify against the authoritative content hash
   //     and skip on mismatch (a mid-edit race) rather than store a lie.
   const tBodies = Date.now();
-  await pushFileContents(store, projectRoot, myChanged, diff.localByPath, { storeSource });
+  await pushFileContents(store, projectRoot, myChanged, diff.localByPath, { storeSource, git: opts.git });
   tlog(`[push-timing] source bodies stored in ${Date.now() - tBodies}ms`);
 
   // 3. Restore cross-file edges INTO the changed files from UNCHANGED files
@@ -638,13 +642,14 @@ export async function pushFileContents(
   projectRoot: string,
   paths: string[],
   localByPath: Map<string, FileRecord>,
-  opts?: { storeSource?: boolean }
+  opts?: { storeSource?: boolean; git?: import('../git-source').GitSource }
 ): Promise<void> {
   if (!shouldStoreSource(projectRoot, opts?.storeSource) || paths.length === 0) return;
-  await store.putFileContents(readBodies(projectRoot, paths, localByPath));
+  await store.putFileContents(readBodies(projectRoot, paths, localByPath, opts?.git));
 }
 
-function readBodies(projectRoot: string, paths: string[], localByPath: Map<string, FileRecord>) {
+function readBodies(projectRoot: string, paths: string[], localByPath: Map<string, FileRecord>, git?: import('../git-source').GitSource) {
+  git?.preload(paths);
   const entries: Array<{ path: string; content: string; contentHash: string }> = [];
   for (const p of paths) {
     const rec = localByPath.get(p);
@@ -653,19 +658,23 @@ function readBodies(projectRoot: string, paths: string[], localByPath: Map<strin
     // to a checkout-free consumer must never carry out-of-root bytes reached
     // through an in-root symlink escape — that would persist a #527 leak into
     // the shared store. Skip such files (their graph rows still index).
-    const abs = validatePathWithinRoot(projectRoot, p);
+    const abs = git ? p : validatePathWithinRoot(projectRoot, p);
     if (abs === null) continue;
     let text: string;
     try {
-      text = fs.readFileSync(abs, 'utf-8');
-    } catch {
+      text = git ? git.file(p).content : fs.readFileSync(abs, 'utf-8');
+    } catch (err) {
+      if (git) throw err;
       continue; // file gone/unreadable at push time — no body stored
     }
     if (MAX_STORED_CONTENT_BYTES && Buffer.byteLength(text, 'utf8') > MAX_STORED_CONTENT_BYTES) continue;
     // Truthfulness gate: only store bytes that match the hash the graph rows
     // were derived from. Same sha256-over-utf8 as extraction's hashContent.
     const hash = createHash('sha256').update(text).digest('hex');
-    if (hash !== rec.contentHash) continue;
+    if (hash !== rec.contentHash) {
+      if (git) throw Error('Indexed source mismatch for ' + p);
+      continue;
+    }
     entries.push({ path: p, content: text, contentHash: rec.contentHash });
   }
   return entries;
@@ -760,6 +769,7 @@ export async function stampMetadata(
   // Mirror the local lifecycle metadata (index_state, versions, …) so
   // attached clones see the same status surface, then add push provenance.
   for (const [key, value] of Object.entries(queries.getAllMetadata())) {
+    if (key === 'git_revision' || key === 'git_inputs' || key === 'git_frameworks') continue;
     if (key === 'push_manifest_job' || key.startsWith('writer_epoch:')) continue;
     if (key === 'push_dirty_files' || key === 'push_dirty_deleted' || key === 'resolution_inputs') continue; // Local work queues.
     await store.setMetadata(key, value);
@@ -767,7 +777,7 @@ export async function stampMetadata(
   await store.setMetadata('schema_version', String(SPANNER_GRAPH_SCHEMA_VERSION));
   await store.setMetadata('indexed_at', String(Date.now()));
   await store.setMetadata('store_source', shouldStoreSource(projectRoot, opts?.storeSource) ? '1' : '0');
-  const head = gitHead(projectRoot);
+  const head = opts?.git?.sha ?? gitHead(projectRoot);
   if (head) await store.setMetadata('indexed_commit_sha', head);
   // Per-graph aggregate constants, precomputed from the LOCAL graph (the
   // reference implementation) so attached readers never run the expensive
