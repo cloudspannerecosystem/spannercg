@@ -7,8 +7,10 @@
  */
 
 import { Readable } from 'node:stream';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { SpannerStore } from '../src/db/spanner-store';
+
+afterEach(() => { vi.unstubAllEnvs(); });
 
 type Bundle = Parameters<SpannerStore['patchBundles']>[0][number];
 function bundle(id = 'a'): Bundle {
@@ -23,7 +25,7 @@ function bundle(id = 'a'): Bundle {
 
 // Record SDK calls, retaining the production serializer, byte meter and retries.
 function fixture(...codes: number[]) {
-  class Group { upsert = vi.fn(); deleteRows = vi.fn(); }
+  class Group { update = vi.fn(); upsert = vi.fn(); deleteRows = vi.fn(); }
   const write = vi.fn((groups: Group[]) =>
     Readable.from([{ indexes: groups.map((_, i) => i), status: { code: codes.shift() ?? 0, message: 'write failed' } }]));
   const prior = [{ id: 'a', file_path: 'a.ts', kind: 'function', name: 'a', docstring: null }];
@@ -74,7 +76,8 @@ function plan(prior: Bundle[], removed: string[] = []): NonNullable<Parameters<S
     upserts: 0, deletes: 0, auxiliary: 0, groups: 0, estimatedBytes: 0}};
 }
 
-it('charges the delta even in a large file, ignores extraction time and preserves occurrence order', async () => {
+it.each([false, true])('charges only changed keys and preserves occurrence order (stable=%s)', async stable => {
+  vi.stubEnv('SPANNERCG_STABLE_IDS', stable ? '1' : '0');
   const {store, write, read} = fixture();
   const before = bundle();
   before.nodes = Array.from({length: 512}, (_, i) => ({...before.nodes[0]!, id: String(i)}));
@@ -89,9 +92,10 @@ it('charges the delta even in a large file, ignores extraction time and preserve
   const job = plan([before]);
   expect(await store.patchBundles([after], [], undefined, job)).toBe(true);
   expect(read).not.toHaveBeenCalled();
-  expect(job.stats).toMatchObject({beforeRows: 2112, afterRows: 2111, upserts: 2, deletes: 1, auxiliary: 0, groups: 1});
+  expect(job.stats).toMatchObject({beforeRows: 2112, afterRows: 2111, upserts: stable ? 0 : 2,
+    relocations: stable ? 2 : 0, deletes: 1, auxiliary: 0, groups: 1});
   const group = write.mock.calls[0]![0][0]!;
-  expect(group.upsert.mock.calls).toEqual([['nodes', [expect.objectContaining({id:'511', file_seq:510}),
+  expect(group[stable ? 'update' : 'upsert'].mock.calls).toEqual([['nodes', [expect.objectContaining({id:'511', file_seq:510}),
     expect.objectContaining({id:'510', file_seq:511})]]]);
   expect(group.deleteRows.mock.calls).toEqual([['unresolved_refs', [SpannerStore.deterministicRefId(before.refs[0]!,1599)]]]);
 });
@@ -169,4 +173,99 @@ it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('patches owned 
   } finally {
     await store.close();
   }
+}, 30000);
+
+function repeatedSites(): Bundle {
+  const b = bundle();
+  const e = {source: 'a', target: 'a', kind: 'calls' as const, provenance: 'scip' as const};
+  // Unordered, missing coordinates, a repeated exact edge and two columns on one line.
+  b.edges = [{...e,line:9,column:7}, {...e,line:9,column:0}, e, {...e,line:9,column:7}];
+  const r = {fromNodeId:'a', filePath:'a.ts', referenceName:'π', referenceKind:'call' as const, line:9, column:0};
+  b.refs = [{...r, line:20}, r, {...r}];
+  return b;
+}
+
+it('rewrites only coordinates for moves, preserving sibling keys and queue order on retry', async () => {
+  vi.stubEnv('SPANNERCG_STABLE_IDS', '1');
+  const {store, write, read} = fixture(14, 0);
+  const before = repeatedSites(), after = structuredClone(before);
+  Object.assign(after.nodes[0]!, {startLine: 8, endLine: 9, startColumn: 3, endColumn: 17});
+  for (const e of after.edges.reverse()) if (e.line) { e.line += 10; e.column! += 4; }
+  for (const r of after.refs.reverse()) r.line += 11;
+  const job = plan([before]);
+  expect(await store.patchBundles([after], [], undefined, job)).toBe(true);
+  expect(job.stats).toMatchObject({upserts:0, deletes:0, relocations:6, groups:1});
+  expect(read).not.toHaveBeenCalled();
+  const g = write.mock.calls[0]![0][0]!;
+  expect(write.mock.calls[1]![0][0]).toBe(g);
+  expect(g.upsert).not.toHaveBeenCalled();
+  expect(g.deleteRows).not.toHaveBeenCalled();
+  const updates = Object.fromEntries(g.update.mock.calls);
+  expect(updates.nodes).toEqual([{id:'a', start_line:8, start_column:3, end_line:9, end_column:17, file_seq:0, updated_at:1}]);
+  expect(updates.edges).toEqual([2,1].map((slot,i) => ({
+    id:'a', target:'a', kind:'calls', line_key:slot, col_key:-2, line:19, col:i ? 4 : 11,
+  })));
+  expect(updates.unresolved_refs).toEqual([0,1,2].map(i => ({
+    ref_id:SpannerStore.deterministicRefId(before.refs[0]!, i), line:i === 2 ? 31 : 20, col:0,
+  })));
+});
+
+it('keeps real edits, duplicate multiplicity and the legacy ID format distinct', async () => {
+  const {store, write} = fixture();
+  const before = repeatedSites(), after = structuredClone(before);
+  const ref = before.refs[0]!;
+  vi.stubEnv('SPANNERCG_STABLE_IDS', '0');
+  const legacy = SpannerStore.deterministicRefId(ref);
+  expect(legacy).not.toBe(SpannerStore.deterministicRefId({...ref, line: 21}));
+  vi.stubEnv('SPANNERCG_STABLE_IDS', '1');
+  const id = SpannerStore.deterministicRefId(ref);
+  expect(id).not.toBe(legacy);
+  expect(id).toBe(SpannerStore.deterministicRefId({...ref, line: 21, column: 18}));
+  after.refs.pop();
+  after.refs[0]!.candidates = ['pkg.π'];
+  after.edges[0]!.metadata = {newTarget: true};
+  const job = plan([before]);
+  await store.patchBundles([after], [], undefined, job);
+  expect(job.stats).toMatchObject({upserts:2, deletes:1, relocations:0});
+  expect(write.mock.calls[0]![0][0]!.update).not.toHaveBeenCalled();
+
+  const b = bundle();
+  b.refs = [{...ref, filePath: undefined}, {...ref, filePath: ''}];
+  await store.storeFileBundles([b]);
+  const refs = write.mock.calls[1]![0][0]!.upsert.mock.calls.find(([table]) => table === 'unresolved_refs')![1];
+  expect(new Set(refs.map((r: {ref_id:string}) => r.ref_id)).size).toBe(2);
+});
+
+it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('reconstructs exact locations through scoped reads, replay, append and deletion', async () => {
+  vi.stubEnv('SPANNERCG_STABLE_IDS', '1');
+  const store = await SpannerStore.create({backend:'cloud', instance:process.env.SPANNERCG_SPANNER_TEST_INSTANCE!,
+    gcpProjectId:process.env.SPANNERCG_SPANNER_TEST_PROJECT, database:'shared:pool-site-' + Date.now(), repoId:'org/site'});
+  try {
+    const before = repeatedSites(), after = structuredClone(before);
+    await store.storeFileBundles([before]);
+    const refs = await store.getUnresolvedRefs();
+    const keys = () => store.getOutgoingEdges('a').then(es => es.map(e => [e.line, e.column]));
+    expect(await keys()).toEqual([[undefined,undefined],[9,0],[9,7]]);
+    after.nodes[0]!.startLine = 3;
+    after.nodes[0]!.endLine = 39;
+    for (const e of after.edges) if (e.line) e.line += 15;
+    for (const r of after.refs) r.column += 8;
+    for (const prior of [[before], [before], undefined]) {
+      const job = plan([]);
+      job.prior = prior;
+      expect(await store.patchBundles([after], [], undefined, job)).toBe(true);
+      expect(await keys()).toEqual([[undefined,undefined],[24,0],[24,7]]);
+      expect(await store.getIncomingEdges('a')).toEqual(await store.getOutgoingEdges('a'));
+      expect(await store.getNodeById('a')).toMatchObject({startLine:3,endLine:39});
+      expect(await store.getUnresolvedRefs()).toEqual(refs.map(r => ({...r, column:8})));
+      expect(job.stats.relocations).toBe(prior ? 6 : 0);
+    }
+    for (let i=0; i<2; i++) {
+      await store.insertEdges([{source:'a',target:'a',sourceFilePath:'a.ts',kind:'calls',line:5,column:2}]);
+      expect(await keys()).toEqual([[undefined,undefined],[5,2],[24,0],[24,7]]);
+    }
+    await store.deleteFiles(['a.ts']);
+    expect(await keys()).toEqual([]);
+    expect(await store.getUnresolvedRefs()).toEqual([]);
+  } finally { await store.close(); }
 }, 30000);

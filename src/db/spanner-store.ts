@@ -39,6 +39,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
+import { symbolIdentity } from '../extraction/extraction-version';
 import {
   Node,
   Edge,
@@ -323,11 +324,33 @@ export interface PatchStats {
   beforeRows: number;
   afterRows: number;
   upserts: number;
+  /** Existing keys rewritten with locations only, excluded from upserts. */
+  relocations?: number;
   deletes: number;
   auxiliary: number;
   estimatedBytes: number;
   groups: number;
   fallback?: string;
+}
+
+// Disjoint from legacy nonnegative columns and the -1 NULL sentinel.
+const OCCURRENCE_TAG = -2;
+const relationship = (e: Edge) => JSON.stringify([e.source, e.target, e.kind]);
+
+// Assign ranks in source order, independent of SQL scan order. Keep the input
+// order intact for queue cursors and stable ties between duplicate references.
+function occurrenceSlots<T extends {line?: number; column?: number}>(rows: T[], group: (r: T) => string) {
+  const next = new Map<string, number>();
+  const slots = new Array<number>(rows.length);
+  const order = rows.map((_, i) => i).sort((i, j) =>
+    (rows[i]!.line ?? -1) - (rows[j]!.line ?? -1) || (rows[i]!.column ?? -1) - (rows[j]!.column ?? -1));
+  for (const i of order) {
+    const key = group(rows[i]!);
+    const n = next.get(key) ?? 0;
+    slots[i] = n;
+    next.set(key, n + 1);
+  }
+  return slots;
 }
 
 export class SpannerStore implements GraphStore {
@@ -2445,16 +2468,16 @@ export class SpannerStore implements GraphStore {
    * and bound bytes separately. Indexed cascades have unknown fan-out, so
    * node deletes must never go through this packer.
    */
-  private async upsertStage(tables: Parameters<SpannerStore['upsertGroups']>[0]): Promise<void> {
-    const groups = this.upsertGroups(tables);
+  private async upsertStage(tables: Parameters<SpannerStore['writeGroups']>[0]): Promise<void> {
+    const groups = this.writeGroups(tables);
     const parallelism = SpannerStore.envConcurrency('SPANNERCG_BATCHWRITE_CONCURRENCY', 1);
     await this.batchWrite(groups, Math.ceil(groups.length / parallelism));
   }
 
-  private upsertGroups(tables: Partial<Record<
+  private writeGroups(tables: Partial<Record<
     'nodes' | 'edges' | 'unresolved_refs' | 'name_segment_vocab' | 'files' | 'file_contents',
     Record<string, unknown>[]
-  >>): SpannerMutationGroup[] {
+  >>, operation: 'upsert' | 'update' = 'upsert'): SpannerMutationGroup[] {
     const parallelism = SpannerStore.envConcurrency('SPANNERCG_BATCHWRITE_CONCURRENCY', 1);
     const maxBytes = Math.min(resolveByteBudget(), 2 * 1024 * 1024);
     const overhead = 128 + Buffer.byteLength(this.repoId ?? '');
@@ -2464,7 +2487,7 @@ export class SpannerStore implements GraphStore {
     const flush = () => {
       if (!pending.size) return;
       groups.push(this.group(g => {
-        for (const [table, rows] of pending) g.upsert(table, rows);
+        for (const [table, rows] of pending) g[operation](table, rows);
       }));
       pending.clear();
       mods = bytes = 0;
@@ -2638,7 +2661,7 @@ export class SpannerStore implements GraphStore {
     return splitIdentifierSegments(name).map((segment) => ({ segment, name }));
   }
 
-  private static edgeToRow(edge: Edge, sourceFilePath?: string): Record<string, unknown> {
+  private static edgeToRow(edge: Edge, sourceFilePath?: string, slot?: number): Record<string, unknown> {
     const sfp = sourceFilePath ?? edge.sourceFilePath;
     if (!sfp) {
       // NOT NULL column: every writer must know the source's file. Bundles
@@ -2650,8 +2673,8 @@ export class SpannerStore implements GraphStore {
       id: edge.source, // interleave parent key = source node id
       target: edge.target,
       kind: edge.kind,
-      line_key: Math.trunc(edge.line ?? -1),
-      col_key: Math.trunc(edge.column ?? -1),
+      line_key: slot ?? Math.trunc(edge.line ?? -1),
+      col_key: slot === undefined ? Math.trunc(edge.column ?? -1) : OCCURRENCE_TAG,
       line: edge.line == null ? null : Math.trunc(edge.line),
       col: edge.column == null ? null : Math.trunc(edge.column),
       provenance: edge.provenance ?? null,
@@ -2660,14 +2683,24 @@ export class SpannerStore implements GraphStore {
     };
   }
 
-  private static edgeIdentity(edge: Edge): string {
-    return `${edge.source}|${edge.target}|${edge.kind}|${edge.line ?? -1}|${edge.column ?? -1}`;
+  private static edgeRows(edges: Edge[], sourceFilePath?: string) {
+    // Match SQLite's exact-site dedup before numbering repeated relationships.
+    const seen = new Set<string>();
+    const unique = edges.filter(e => {
+      const key = JSON.stringify([e.source, e.target, e.kind, e.line ?? -1, e.column ?? -1]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    const slots = symbolIdentity() ? occurrenceSlots(unique, relationship) : undefined;
+    return unique.map((edge, i) => SpannerStore.edgeToRow(edge, sourceFilePath, slots?.[i]));
   }
 
   /**
    * Deterministic 36-char UUIDv8-shaped key for an `unresolved_refs` row.
-   * Computed over unclamped `(filePath, fromNodeId, referenceName, referenceKind,
-   * line, col, dupOrdinal)` so:
+   * Hash the unclamped owner and reference. In semantic mode the ordinal
+   * identifies an occurrence within that group. Legacy mode also hashes the
+   * coordinates and only numbers exact duplicates. This ensures:
    *  1. Replaying a `MutationGroup` or re-pushing an un-receipted file after
    *     a Stage-1 crash hits the exact same PK via `upsert()` (zero
    *     `ALREADY_EXISTS` and zero duplicate rows).
@@ -2681,8 +2714,7 @@ export class SpannerStore implements GraphStore {
       .update(ref.fromNodeId).update('\0')
       .update(ref.referenceName).update('\0')
       .update(ref.referenceKind).update('\0')
-      .update(String(Math.trunc(ref.line))).update('\0')
-      .update(String(Math.trunc(ref.column))).update('\0')
+      .update(symbolIdentity() ? 'occ1\0' : `${Math.trunc(ref.line)}\0${Math.trunc(ref.column)}\0`)
       .update(String(dupOrdinal))
       .digest();
     // Stamp RFC 9562 version 8 (custom deterministic) + variant 10xx bits.
@@ -2749,6 +2781,8 @@ export class SpannerStore implements GraphStore {
     const refs: Record<string, unknown>[] = [];
     const vocabSeen = new Set<string>();
     const refTupleCounts = new Map<string, number>();
+    const edges: Record<string, unknown>[] = [];
+    const stable = symbolIdentity();
     for (const bundle of bundles) {
       bundle.nodes.forEach((node, i) => {
         nodes.push(SpannerStore.nodeToRow(node, i));
@@ -2759,26 +2793,21 @@ export class SpannerStore implements GraphStore {
           vocab.push(row);
         }
       });
-      for (const ref of bundle.refs) {
+      const slots = stable && occurrenceSlots(bundle.refs, r =>
+        JSON.stringify([r.filePath ?? '', r.fromNodeId, r.referenceName, r.referenceKind]));
+      bundle.refs.forEach((ref, i) => {
+        if (slots) {
+          refs.push(this.refToRow(ref, slots[i]));
+          return;
+        }
         const sig =
           `${ref.filePath ?? ''}\0${ref.fromNodeId}\0${ref.referenceName}\0` +
           `${ref.referenceKind}\0${Math.trunc(ref.line)}\0${Math.trunc(ref.column)}`;
         const dupOrdinal = refTupleCounts.get(sig) ?? 0;
         refTupleCounts.set(sig, dupOrdinal + 1);
         refs.push(this.refToRow(ref, dupOrdinal));
-      }
-    }
-    // --- stage 2: edges (dedup on the identity PK first — SQLite's
-    // INSERT OR IGNORE via idx_edges_identity, done client-side) ---
-    const edges: Record<string, unknown>[] = [];
-    const seenEdge = new Set<string>();
-    for (const bundle of bundles) {
-      for (const edge of bundle.edges) {
-        const key = SpannerStore.edgeIdentity(edge);
-        if (seenEdge.has(key)) continue;
-        seenEdge.add(key);
-        edges.push(SpannerStore.edgeToRow(edge, bundle.file.path));
-      }
+      });
+      for (const row of SpannerStore.edgeRows(bundle.edges, bundle.file.path)) edges.push(row);
     }
     return {nodes, vocab, refs, edges, files: bundles.map(b => SpannerStore.fileToRow(b.file, b.nodes.length))};
   }
@@ -2839,19 +2868,39 @@ export class SpannerStore implements GraphStore {
     }
     // Preserve the last actual node update time on extraction-only refreshes.
     // file_seq is observable in search tie breaks. Reference seq is synthetic.
-    const diff = (old: Row[], next: Row[], key: (row: Row) => unknown) => {
+    const stable = symbolIdentity();
+    const diff = (old: Row[], next: Row[], key: (row: Row) => unknown,
+      project?: (row: Row) => Row) => {
+      const moved: Row[] = [];
       const missing = new Map(old.map(r => [key(r), r]));
       const upsert = next.filter(row => {
         const k = key(row), prev = missing.get(k);
         missing.delete(k);
-        return !prev || Object.keys(prev).some(f => f !== 'updated_at' && f !== 'seq' && prev[f] !== row[f]);
+        if (!prev) return true;
+        let location = false;
+        for (const f in prev) {
+          if (f === 'updated_at' || f === 'seq' || prev[f] === row[f]) continue;
+          if (!stable || !project || !locationFields.has(f)) return true;
+          location = true;
+        }
+        if (location && project) moved.push(project(row));
+        return false;
       });
-      return {upsert, missing: [...missing.values()]};
+      return {upsert, moved, missing: [...missing.values()]};
     };
     const edgeKey = (e: Row) => [e.id, e.target, e.kind, e.line_key, e.col_key] as (string | number)[];
-    const nodes = diff(before.nodes, current.nodes, n => n.id);
-    const edges = diff(before.edges, current.edges, e => JSON.stringify(edgeKey(e)));
-    const refs = diff(before.refs, current.refs, r => r.ref_id);
+    // Use absolute replacement values, never increments. BatchWrite can
+    // deliver a group more than once. The existing covering columns let all
+    // SQL, graph and hydration readers continue to use literal coordinates.
+    const locationFields = new Set(['line', 'col', 'start_line', 'end_line', 'start_column', 'end_column', 'file_seq']);
+    const nodes = diff(before.nodes, current.nodes, n => n.id,
+      ({id, start_line, end_line, start_column, end_column, file_seq, updated_at}) =>
+        ({id, start_line, end_line, start_column, end_column, file_seq, updated_at}));
+    const edges = diff(before.edges, current.edges, e => JSON.stringify(edgeKey(e)),
+      ({id, target, kind, line_key, col_key, line, col}) => ({id, target, kind, line_key, col_key, line, col}));
+    const refs = diff(before.refs, current.refs, r => r.ref_id, ({ref_id, line, col}) => ({ref_id, line, col}));
+    const moves = {nodes: nodes.moved, edges: edges.moved, unresolved_refs: refs.moved};
+    const relocations = nodes.moved.length + edges.moved.length + refs.moved.length;
     const files = diff(before.files ?? [], current.files, f => f.path).upsert;
     // Vocab is append-only. A new or renamed symbol needs its segments.
     const names = new Set(before.nodes.filter(n => n.kind !== 'file' && n.kind !== 'import').map(n => n.name));
@@ -2868,13 +2917,14 @@ export class SpannerStore implements GraphStore {
       stats.beforeRows += before.nodes.length + before.edges.length + before.refs.length;
       stats.afterRows += current.nodes.length + current.edges.length + current.refs.length;
       stats.upserts += upserts;
+      stats.relocations = (stats.relocations ?? 0) + relocations;
       stats.deletes += deletes;
       stats.auxiliary += auxiliary;
     }
-    if (!upserts && !deletes && !auxiliary) return true;
+    if (!upserts && !relocations && !deletes && !auxiliary) return true;
 
     const stages: SpannerMutationGroup[][] = [];
-    const cost = 32 * (upserts + deletes + auxiliary) + 96 * (nodes.upsert.length + dead.length);
+    const cost = 32 * (upserts + relocations + deletes + auxiliary) + 96 * (nodes.upsert.length + nodes.moved.length + dead.length);
     if (cost <= 60_000) {
       // Count every cascaded edge against the budget, but let Spanner
       // remove it with the source. No delete ever targets a retained node.
@@ -2888,6 +2938,7 @@ export class SpannerStore implements GraphStore {
         if (vocab.length) g.upsert('name_segment_vocab', vocab);
         if (edges.upsert.length) g.upsert('edges', edges.upsert);
         if (refs.upsert.length) g.upsert('unresolved_refs', refs.upsert);
+        for (const [table, rows] of Object.entries(moves)) if (rows.length) g.update(table, rows);
         if (removed.length) g.deleteRows('files', removed);
         if (files.length) g.upsert('files', files);
         if (content.length) g.upsert('file_contents', content);
@@ -2902,16 +2953,17 @@ export class SpannerStore implements GraphStore {
       stages.push([
         ...this.deleteGroups('edges', edges.missing.map(edgeKey)),
         ...this.deleteGroups('unresolved_refs', obsolete),
-        ...this.upsertGroups({nodes: nodes.upsert, name_segment_vocab: vocab, unresolved_refs: refs.upsert}),
+        ...this.writeGroups(moves, 'update'),
+        ...this.writeGroups({nodes: nodes.upsert, name_segment_vocab: vocab, unresolved_refs: refs.upsert}),
       ], [
         ...this.deleteGroups('nodes', dead),
-        ...this.upsertGroups({edges: edges.upsert}),
+        ...this.writeGroups({edges: edges.upsert}),
       ], [
         ...this.deleteGroups('files', removed),
-        ...this.upsertGroups({files}),
+        ...this.writeGroups({files}),
       ], [
         ...this.deleteGroups('file_contents', absent),
-        ...this.upsertGroups({file_contents: content}),
+        ...this.writeGroups({file_contents: content}),
       ]);
     }
 
@@ -3091,18 +3143,42 @@ export class SpannerStore implements GraphStore {
    * the identity PK = SQLite's `INSERT OR IGNORE` against
    * idx_edges_identity. Returns how many DISTINCT edges were written.
    */
-  async insertEdges(edges: Edge[]): Promise<number> {
-    if (edges.length === 0) return 0;
-    const rows: Record<string, unknown>[] = [];
-    const seen = new Set<string>();
-    for (const edge of edges) {
-      const key = SpannerStore.edgeIdentity(edge);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      rows.push(SpannerStore.edgeToRow(edge));
+  async insertEdges(edges: Edge[], options?: { completeGroups: true }): Promise<number> {
+    if (!edges.length) return 0;
+    // A standalone append can insert a site before slot zero. Merge with
+    // existing siblings and renumber atomically so retries cannot lose one.
+    // The normal fan-in restore has whole groups and needs no read.
+    if (symbolIdentity() && !options?.completeGroups) {
+      await this.ensureReady();
+      const groups = new Map<string, Edge[]>();
+      for (const edge of edges) {
+        const k = relationship(edge);
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k)!.push(edge);
+      }
+      let count = 0;
+      for (const added of groups.values()) {
+        const {source, target, kind} = added[0]!;
+        const query = this.statement(`SELECT ${EDGE_COLS}, source_file_path, col_key FROM edges
+          WHERE id=@src AND target=@tgt AND kind=@kind`, { src: source, tgt: target, kind });
+        await this.db.runTransactionAsync(async txn => {
+          const [prior] = await txn.run({ ...query, json: true });
+          const old = prior.map(r => {
+            if (r.col_key !== OCCURRENCE_TAG) throw Error('Reconcile legacy edge keys before appending');
+            return {...rowToEdge(r as unknown as SpannerEdgeRow), sourceFilePath: r.source_file_path as string};
+          });
+          const rows = SpannerStore.edgeRows([...added, ...old]);
+          if (this.repoId) txn.upsert('pool_edges', rows.map(r => ({...r, repo_id: this.repoId})));
+          else txn.upsert('edges', rows);
+          await txn.commit();
+        });
+        count += SpannerStore.edgeRows(added).length;
+      }
+      return count;
     }
+    const rows = SpannerStore.edgeRows(edges);
     await this.upsertStage({ edges: rows });
-    return seen.size;
+    return rows.length;
   }
 
   /** Read unresolved refs in `(seq, ref_id)` order. Pass `afterRefId` alongside

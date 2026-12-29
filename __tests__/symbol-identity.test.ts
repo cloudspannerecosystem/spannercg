@@ -95,6 +95,8 @@ it('validates every stateless receipt before seeding scratch and carries the ide
     vi.stubEnv('SPANNERCG_STABLE_IDS', '1');
     const stable = extractorVersion();
     const mismatch = {code: 'SPANNERCG_REBUILD_REQUIRED'};
+    expect(stable).toBe(legacy + '/semantic-v1/occ1');
+    await expect(hydrate(legacy + '/semantic-v1')).rejects.toMatchObject(mismatch);
     await expect(hydrate(stable, legacy)).rejects.toMatchObject(mismatch);
     expect(queries.getAllFilePaths()).toEqual([]);
     vi.stubEnv('SPANNERCG_STABLE_IDS', '0');

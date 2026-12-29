@@ -143,7 +143,7 @@ export function extractorVersion(): string {
       cachedExtractorVersion = '';
     }
   }
-  return identity && cachedExtractorVersion ? cachedExtractorVersion + '/' + identity : cachedExtractorVersion ?? '';
+  return identity && cachedExtractorVersion ? cachedExtractorVersion + '/' + identity + '/occ1' : cachedExtractorVersion ?? '';
 }
 
 /** A file's unresolved-reference rows (pending AND failed), for the push. */
@@ -772,7 +772,7 @@ export async function restoreIncomingEdges(
       incoming.push(sqliteRowToEdge(r));
     }
   }
-  return incoming.length > 0 ? await store.insertEdges(incoming) : 0;
+  return incoming.length > 0 ? await store.insertEdges(incoming, { completeGroups: true }) : 0;
 }
 
 /**

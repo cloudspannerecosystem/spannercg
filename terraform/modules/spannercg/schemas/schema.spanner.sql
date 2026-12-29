@@ -16,8 +16,9 @@
 --     outgoing edges. Incoming cross-file edges are cleaned up explicitly at
 --     delete-by-file time via idx_edges_target_kind.
 --   * the edge identity key (source, target, kind, line_key, col_key) IS the
---     primary key — replaces AUTOINCREMENT id + idx_edges_identity; line_key/
---     col_key are the client-written COALESCE(line,-1)/COALESCE(col,-1).
+--     primary key. Legacy writers coalesce missing coordinates to -1.
+--     Semantic occurrence writers store (source-order ordinal, -2) here.
+--     Read line and col for literal source locations in both formats.
 --   * FTS5 + triggers are replaced by TOKENLIST generated columns + a search
 --     index that maintains itself.
 --   * expression/partial indexes become stored generated columns

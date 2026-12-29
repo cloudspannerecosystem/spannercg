@@ -337,7 +337,8 @@ it.each(['safe','dirty','mixed','receipt','positive','dangling','other','recover
   expect(result.filesPushed).toBe(mode === 'safe' ? 1 : 2);
   if (mode === 'safe') {
     expect(store.deleteFiles).toHaveBeenCalledWith(['changed']);
-    expect(store.insertEdges).toHaveBeenCalledWith([expect.objectContaining({source:'old',target:'replacement',metadata:{confidence:1}})]);
+    expect(store.insertEdges).toHaveBeenCalledWith(
+      [expect.objectContaining({source:'old',target:'replacement',metadata:{confidence:1}})], {completeGroups: true});
   }
 });
 

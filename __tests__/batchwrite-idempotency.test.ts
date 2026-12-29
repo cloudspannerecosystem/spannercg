@@ -377,7 +377,7 @@ describe('T1: every BatchWrite path emits ONLY idempotent upsert/deleteRows muta
         column: 2,
         sourceFilePath: 'pkg/handler.go',
       },
-    ]);
+    ], {completeGroups: true});
     await graphStore.putFileContents([
       { path: 'pkg/handler.go', content: 'package pkg\n', contentHash: 'abc123' },
     ]);
