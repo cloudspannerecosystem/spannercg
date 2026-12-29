@@ -15,7 +15,7 @@
  * language. No ledger involvement: phase 3 adds claims/fencing around this.
  */
 import type { QueryBuilder } from '../db/queries';
-import { computeFingerprint, localSlabContext } from '../db/spanner-push';
+import { computeFingerprint, localSlabContext, MAX_MANIFEST_PATHS, type PushDiff } from '../db/spanner-push';
 import { parseScipSymbol, symbolHash } from './symbol-parser';
 import { RegistryStore, RegistryFileBundle } from './registry-store';
 
@@ -34,7 +34,7 @@ export interface RegistryPushResult {
   skippedNodeIds?: number;
 }
 
-export async function pushRegistry(opts: {
+interface RegistryPushOptions {
   raw: RawSqlite;
   queries: QueryBuilder;
   store: RegistryStore;
@@ -48,31 +48,46 @@ export async function pushRegistry(opts: {
    *  Removes the registry inventory pull (~1 min at IntelliJ) from the
    *  critical path. */
   receiptsPromise?: Promise<Map<string, string>>;
-}): Promise<RegistryPushResult> {
-  const { raw, queries, store, repoId, graphDatabase, beforeRequest, receiptsPromise } = opts;
-  const tPush = Date.now();
-  void raw;
+  /** A claimed writer supplied the local snapshot after verifying repo placement. */
+  diff?: PushDiff;
+  /** Immutable graph scopes require the complete receipt delta at commit. */
+  segments?: boolean;
+}
 
-  await store.ensureRepo(repoId, { graphDatabase });
+export interface RegistryReceipts {
+  upserts: ReadonlyMap<string, string>;
+  removed: string[];
+}
+
+export async function pushRegistry(opts: RegistryPushOptions): Promise<RegistryPushResult> {
+  const plan = await prepareRegistryPush(opts);
+  await plan.write();
+  return plan.result();
+}
+
+export async function prepareRegistryPush(opts: RegistryPushOptions) {
+  const { raw, queries, store, repoId, graphDatabase, beforeRequest, receiptsPromise, diff } = opts;
+  const tPush = Date.now();
+
+  // A claimed push already verified placement before taking the lease.
+  if (!diff && !opts.segments) await store.ensureRepo(repoId, { graphDatabase });
 
   // Local truth: every file's expected fingerprint (identical composite to
   // the graph push) — then diff against the REGISTRY's receipts.
-  const { localFiles, scipHashByPath, version } = localSlabContext(
-    raw as Parameters<typeof localSlabContext>[0],
-    queries
-  );
-  const expected = new Map(
-    localFiles.map((f) => [f.path, computeFingerprint(f.contentHash, version, scipHashByPath.get(f.path))])
-  );
-  const receipts = await (receiptsPromise ?? store.getRegistryFiles(repoId));
-  const changed = [...expected.entries()]
-    .filter(([p, fp]) => receipts.get(p) !== fp)
-    .map(([p]) => p);
-  const removed = [...receipts.keys()].filter((p) => !expected.has(p));
-  const unchanged = localFiles.length - changed.length;
-  if (changed.length === 0 && removed.length === 0) {
-    return { filesPushed: 0, filesRemoved: 0, defRows: 0, refRows: 0, unchanged, durationMs: Date.now() - tPush };
+  const { localByPath, scipHashByPath, version } = diff ?? localSlabContext(raw, queries);
+  const receipts = await (receiptsPromise ?? store.getRegistryFiles(repoId, diff?.paths));
+  const expected = new Map<string, string>();
+  const changed: string[] = [];
+  for (const [p, f] of localByPath) {
+    const fp = computeFingerprint(f.contentHash, version, scipHashByPath.get(p));
+    if (receipts.get(p) !== fp) {
+      expected.set(p, fp);
+      changed.push(p);
+    }
   }
+  const removed = (diff?.paths ?? [...receipts.keys()]).filter((p) => receipts.has(p) && !localByPath.has(p));
+  const unchanged = (diff ? diff.unchanged + diff.allChanged.length : localByPath.size) - changed.length;
+  const count = changed.length + removed.length;
 
   // Bundle the changed files from the overlay's persisted tables. Files with
   // no scip rows (uncovered, or no artifact at all) still get their receipt —
@@ -101,14 +116,21 @@ export async function pushRegistry(opts: {
       }
       const parsed = parseScipSymbol(r.symbolFull);
       if (!parsed) return [];
-      return [{ symbolHash: symbolHash(parsed.symbolNorm), symbolNorm: parsed.symbolNorm, symbolFull: r.symbolFull, edgeKind: r.edgeKind, nodeId: r.nodeId, occCount: r.occCount, firstLine: r.firstLine }];
+      const versionRef = parsed.version && parsed.version !== '.' && parsed.version.length <= 128 ? parsed.version : null;
+      return [{ symbolHash: symbolHash(parsed.symbolNorm), symbolNorm: parsed.symbolNorm, symbolFull: r.symbolFull, versionRef, edgeKind: r.edgeKind, nodeId: r.nodeId, occCount: r.occCount, firstLine: r.firstLine }];
     });
-    // One row per (file, hash[, kind]) — PK discipline: distinct symbol_fulls
-    // can normalize to one hash (they can't here, but cheap insurance).
+    // Distinct versions normalize to one key. A conflict cannot support
+    // a version-specific match, even if the first row has a concrete version.
     const seenDef = new Set<string>();
     const dedupDefs = defs.filter((d) => { const k = d.symbolHash.toString('hex'); if (seenDef.has(k)) return false; seenDef.add(k); return true; });
-    const seenRef = new Set<string>();
-    const dedupRefs = refs.filter((r) => { const k = `${r.symbolHash.toString('hex')}|${r.edgeKind}`; if (seenRef.has(k)) return false; seenRef.add(k); return true; });
+    const seenRef = new Map<string, typeof refs[number]>();
+    for (const ref of refs) {
+      const key = `${ref.symbolHash.toString('hex')}|${ref.edgeKind}`;
+      const prior = seenRef.get(key);
+      if (!prior) seenRef.set(key, ref);
+      else if (prior.versionRef !== ref.versionRef) prior.versionRef = null;
+    }
+    const dedupRefs = [...seenRef.values()];
     defRows += dedupDefs.length;
     refRows += dedupRefs.length;
     return { path: p, fingerprint: expected.get(p)!, defs: dedupDefs, refs: dedupRefs };
@@ -119,15 +141,24 @@ export async function pushRegistry(opts: {
 
   // Pre-read existing keys for changed+removed (feeds in-group keyed deletes).
   const existing = await store.getExistingSymbolKeys(repoId, [...changed, ...removed]);
-  await store.pushFileBundles(repoId, bundles, removed, existing, beforeRequest);
-
+  // Row writers retain the 32-file fast path. A bounded segment writer
+  // commits every receipt with its root or rejects the whole snapshot.
+  const inline = !count || (count <= (opts.segments ? MAX_MANIFEST_PATHS : 32) && !defRows && !refRows &&
+    existing?.defKeys.size === 0 && existing.refKeys.size === 0 &&
+    !process.env.SPANNERCG_REGISTRY_GROUPS && process.env.SPANNERCG_TEST_REGISTRY_FAIL_AFTER === undefined);
   return {
-    filesPushed: changed.length,
-    filesRemoved: removed.length,
-    defRows,
-    refRows,
-    unchanged,
-    durationMs: Date.now() - tPush,
-    ...(skippedNodeIds > 0 ? { skippedNodeIds } : {}),
+    receipts: inline ? { upserts: expected, removed } : undefined,
+    write: async () => {
+      if (count) await store.pushFileBundles(repoId, bundles, removed, existing, beforeRequest);
+    },
+    result: (): RegistryPushResult => ({
+      filesPushed: changed.length,
+      filesRemoved: removed.length,
+      defRows,
+      refRows,
+      unchanged,
+      durationMs: Date.now() - tPush,
+      ...(skippedNodeIds > 0 ? { skippedNodeIds } : {}),
+    }),
   };
 }

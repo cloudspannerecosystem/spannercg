@@ -30,3 +30,9 @@
  * in the product is load-bearing").
  */
 export const EXTRACTION_VERSION = 25;
+
+/** Empty for legacy indexes. Changing schemes requires a clean rebuild. */
+export const symbolIdentity = () => process.env.SPANNERCG_STABLE_IDS === '1' ? 'semantic-v1' : '';
+
+/** Only stable declaration and occurrence keys can carry positions across edits. */
+export const positionMaps = () => !!symbolIdentity() && process.env.SPANNERCG_POSITION_MAPS === '1';
