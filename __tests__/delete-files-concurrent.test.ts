@@ -37,7 +37,7 @@ afterEach(() => {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-type RecordedGroup = { table: string; key: unknown };
+type RecordedGroup = { table: string; keys: unknown[] };
 type BatchCall = { groups: RecordedGroup[]; at: number };
 
 /** Fake store exposing exactly the surface deleteFiles touches. */
@@ -58,30 +58,31 @@ function makeFakeStore(opts?: {
     statsCache: null as unknown,
     dominantCache: null as unknown,
     dropSearchShim() {},
+    async readPrefixes() { return null; }, // exercise the scoped SQL fallback
     group(build: (g: { deleteRows: (t: string, keys: unknown[]) => void }) => void): RecordedGroup {
-      let rec: RecordedGroup = { table: '', key: null };
-      build({ deleteRows: (table, keys) => { rec = { table, key: keys[0] }; } });
+      let rec: RecordedGroup = { table: '', keys: [] };
+      build({ deleteRows: (table, keys) => { rec = { table, keys }; } });
       return rec;
     },
-    async q(sql: string, params: { paths?: string[]; ids?: string[] }) {
+    async q(sql: string, params: { keys: string[] }) {
       await sleep(1 + (seq++ % 3));
       if (sql.includes('FROM nodes')) {
         // Chunk entry point — the first read a chunk performs.
         activeChunks++;
         maxActiveChunks = Math.max(maxActiveChunks, activeChunks);
-        return params.paths!.flatMap((p) => [{ id: `${p}#a` }, { id: `${p}#b` }]);
+        return params.keys.flatMap((p) => [{ id: `${p}#a` }, { id: `${p}#b` }]);
       }
       if (sql.includes('FROM edges')) {
         // One cross-file incoming edge per doomed node, plus one edge whose
         // source also dies in this chunk (filtered out by the caller).
-        return params.ids!.flatMap((id) => [
+        return params.keys.flatMap((id) => [
           { id: `survivor.ts#x`, target: id, kind: 'calls', line_key: 1, col_key: 1 },
           { id, target: id, kind: 'references', line_key: 2, col_key: 2 },
         ]);
       }
       if (sql.includes('FROM unresolved_refs')) {
         perChunkRefQueries++;
-        return params.paths!.map((p) => ({ ref_id: `ref:${p}` }));
+        return params.keys.map((p) => ({ ref_id: `ref:${p}` }));
       }
       throw new Error(`unexpected query: ${sql}`);
     },
@@ -92,15 +93,14 @@ function makeFakeStore(opts?: {
         // Marker-last invariant, checked at ISSUE time: the same paths' data
         // stage must already have resolved.
         expect(tables.size).toBe(1); // never mixed with data rows
-        for (const g of groups) {
-          const p = g.key as string;
+        for (const p of groups.flatMap(g => g.keys as string[])) {
           if (!dataResolvedForPath.has(p)) markerIssuedWithUnresolvedData.push(p);
           if (opts?.failDataForPath && p === opts.failDataForPath) failedMarkerPaths.push(p);
         }
       }
       await sleep(1 + (seq++ % 3));
       if (!isMarker && tables.has('nodes')) {
-        const paths = groups.filter((g) => g.table === 'nodes').map((g) => (g.key as string).replace(/#[ab]$/, ''));
+        const paths = groups.filter((g) => g.table === 'nodes').flatMap(g => g.keys as string[]).map(key => key.replace(/#[ab]$/, ''));
         if (opts?.failDataForPath && paths.includes(opts.failDataForPath)) {
           throw new Error('injected data-stage failure');
         }
@@ -117,7 +117,7 @@ function makeFakeStore(opts?: {
       failedMarkerPaths,
     }),
   };
-  return fake;
+  return Object.assign(Object.create(SpannerStore.prototype), fake) as typeof fake;
 }
 
 function runDeleteFiles(fake: ReturnType<typeof makeFakeStore>, paths: string[]) {
@@ -148,7 +148,7 @@ describe('deleteFiles concurrent dispatch', () => {
     // Every path's marker was deleted exactly once, and every path's data rows landed.
     const markerPaths = s.batchCalls
       .filter((c) => c.groups.some((g) => g.table === 'files'))
-      .flatMap((c) => c.groups.map((g) => g.key as string))
+      .flatMap((c) => c.groups.flatMap(g => g.keys as string[]))
       .sort();
     expect(markerPaths).toEqual([...all].sort());
     // No BatchWrite ever mixes marker rows with data rows.
@@ -169,7 +169,7 @@ describe('deleteFiles concurrent dispatch', () => {
     const s = fake.stats();
     const markerPaths = s.batchCalls
       .filter((c) => c.groups.some((g) => g.table === 'files'))
-      .flatMap((c) => c.groups.map((g) => g.key as string));
+      .flatMap((c) => c.groups.flatMap(g => g.keys as string[]));
     expect(markerPaths.length).toBe(1000); // every file actually deleted
     expect(s.markerIssuedWithUnresolvedData).toEqual([]);
   });
@@ -185,7 +185,7 @@ describe('deleteFiles concurrent dispatch', () => {
     expect(fake.stats().markerIssuedWithUnresolvedData).toEqual([]);
   });
 
-  it('queries unresolved_refs per chunk via indexed WHERE file_path IN UNNEST(@paths) without full-table scans', async () => {
+  it('queries unresolved_refs per chunk via indexed WHERE file_path IN UNNEST(@keys) without full-table scans', async () => {
     const ddl = getSpannerSchemaDDL();
     expect(
       ddl.some((stmt) =>

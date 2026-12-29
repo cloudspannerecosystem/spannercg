@@ -14,7 +14,8 @@
  * killed drop re-runs to convergence), then the graph database wholesale,
  * then any LEGACY spanner/registry blocks in spannercg.json (repoId and the
  * census-curated `exclude` corpus policy is deliberately PRESERVED so a
- * re-index uses the same corpus).
+ * re-index uses the same corpus). For a pooled graph, delete its rows first
+ * under the registry marker and leave the physical database in place.
  *
  * Split as plan (reads) / execute (writes) so the CLI can show exactly what
  * dies and gate on a typed confirmation, and so tests drive both halves
@@ -22,8 +23,11 @@
  * in depth, not just prompt-layer politeness.
  */
 
+import { releaseTransaction } from '../db/spanner-client';
 import { RegistryStore } from './registry-store';
+import { SHARED_PURGE } from './job-ledger';
 import { SpannerStore } from '../db/spanner-store';
+import { graphPlacement } from '../db/shared-graph';
 import type { SpannerBackendConfig } from '../db/spanner-config';
 import { removeConfigKeys } from '../project-config';
 
@@ -42,6 +46,7 @@ export interface DropPlan {
    *  config's database (covers the killed-mid-drop re-run). */
   graphDatabase: string | null;
   headSha: string | null;
+  writerEpoch?: number;
   counts: { files: number; defs: number; refs: number; jobs: number };
   /** Non-terminal job with a FRESH heartbeat → refuse to drop. */
   liveWriter: { jobId: string; state: string; heartbeatAgeSec: number } | null;
@@ -69,6 +74,7 @@ export async function planDropRepo(
     repoRowExists: row !== null,
     graphDatabase: row?.graph_database ?? opts?.localGraphDatabase ?? null,
     headSha: row?.head_sha ?? null,
+    writerEpoch: row?.writer_epoch,
     counts,
     liveWriter,
   };
@@ -76,7 +82,7 @@ export async function planDropRepo(
 
 export interface DropResult {
   registry: { refs: number; defs: number; files: number; jobs: number } | null; // null = no row (already purged)
-  graphDatabase: 'dropped' | 'not-found' | 'skipped';
+  graphDatabase: 'dropped' | 'purged' | 'not-found' | 'skipped';
   unboundKeys: string[];
 }
 
@@ -102,6 +108,37 @@ export async function executeDropRepo(deps: {
     );
   }
 
+  // Keep the registry pointer until a shared purge has completed. A retry
+  // after interruption must find the same pool, including on another host.
+  const shared = plan.graphDatabase && graphPlacement(plan.graphDatabase, plan.repoId).repoId;
+  if (plan.repoRowExists || shared) {
+    // Serialize the confirmation against writer claims. Keep the marker
+    // through registry cleanup so a failed purge can be retried safely.
+    await reg.runTransaction(async txn => {
+      const [[row]] = await txn.run({
+        sql: 'SELECT graph_database, writer_epoch, active_job_id FROM repos WHERE repo_id = @repo',
+        params: { repo: plan.repoId }, json: true,
+      });
+      if (!row || row.graph_database !== plan.graphDatabase || row.writer_epoch !== plan.writerEpoch ||
+          (shared && row.active_job_id && row.active_job_id !== SHARED_PURGE)) {
+        await releaseTransaction(txn);
+        throw new Error('Graph placement or writer changed. Recheck the repository before dropping it.');
+      }
+      if (!shared) return releaseTransaction(txn);
+      txn.update('repos', { repo_id: plan.repoId, active_job_id: SHARED_PURGE, updated_at: 'spanner.commit_timestamp()' });
+      await txn.commit();
+    });
+  }
+  if (shared && plan.graphDatabase) {
+    const graph = await deps.openGraph(plan.graphDatabase);
+    try {
+      await graph.purgeSharedGraph(plan.repoId);
+      onProgress?.('graph', 'repository rows purged from shared graph');
+    } finally {
+      await graph.close().catch(() => undefined);
+    }
+  }
+
   // 1 · Registry rows — children first, concurrent, repos row last.
   let registry: DropResult['registry'] = null;
   if (plan.repoRowExists || plan.counts.files + plan.counts.defs + plan.counts.refs + plan.counts.jobs > 0) {
@@ -124,6 +161,7 @@ export async function executeDropRepo(deps: {
   // 2 · Graph database — wholesale. NOT_FOUND is a normal branch (a killed
   //     earlier drop, or a repo that never finished its first push).
   let graphDatabase: DropResult['graphDatabase'] = 'skipped';
+  if (shared) return { registry, graphDatabase: 'purged', unboundKeys: finishUnbind() };
   if (plan.graphDatabase) {
     const store = await deps.openGraph(plan.graphDatabase);
     try {

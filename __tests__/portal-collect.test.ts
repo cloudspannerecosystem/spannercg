@@ -12,8 +12,12 @@
  * status derivation, the instance rollup, the compiler-verified split, and the
  * graceful-degrade path when a repo's graph DB is unreachable.
  */
-import { describe, it, expect } from 'vitest';
-import { buildPortalData, type PortalSources, type GraphSample } from '../src/portal/collect';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { encodeStatusSummary } from '../src/registry/status-summary';
+import { RegistryStore } from '../src/registry/registry-store';
+import { SpannerStore } from '../src/db/spanner-store';
+import { instanceStatusJson, renderInstanceStatus } from '../src/portal/text-status';
+import { buildPortalData, collectPortalData, type PortalSources, type GraphSample } from '../src/portal/collect';
 import type { RegistryRepoRow, RegistryJobRow } from '../src/registry/registry-store';
 import type { GraphStats } from '../src/types';
 
@@ -199,5 +203,108 @@ describe('buildPortalData', () => {
     expect(data.instance.project).toBeNull();
     expect(data.instance.edition).toBe('OMNI');
     expect(data.instance.processingUnits).toBeNull();
+  });
+});
+
+describe('registry-backed status', () => {
+  const cfg = { registry: { backend: 'cloud' as const, instance: 'fake', gcpProjectId: 'fake' }, project: 'fake', nowMs: NOW };
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  function published(over: Partial<RegistryRepoRow> = {}) {
+    const row = repoRow();
+    const status_summary = encodeStatusSummary({ prepare: () => ({ all: () => [{ n: 1800 }] }) },
+      stats(), row.writer_epoch, row.head_sha, row.graph_database, row.repo_id);
+    return { ...row, status_summary, status_published_at: job().finished_at, ...over };
+  }
+
+  it('renders the same instance JSON as live detail without a graph, job or timeline read', async () => {
+    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+    const db = new DatabaseSync(':memory:');
+    db.exec(`CREATE TABLE edges (kind TEXT, provenance TEXT);
+      INSERT INTO edges VALUES ('calls','scip'), ('references','scip'), ('contains','scip'), ('calls',NULL);`);
+    const row = repoRow();
+    const graph = stats({ edgesByKind: { calls: 2, references: 1, contains: 1 } as GraphStats['edgesByKind'] });
+    const summary = encodeStatusSummary(db, graph, row.writer_epoch, row.head_sha, row.graph_database, row.repo_id);
+    db.close();
+    expect(JSON.parse(summary).verified).toBe(66.7); // two SCIP edges out of three calls and references
+    const sampleGraph = vi.fn(), listRecentJobs = vi.fn(), getJobEvents = vi.fn();
+    const data = await buildPortalData(sources({
+      listRepos: async () => [published()], sampleGraph, listRecentJobs, getJobEvents,
+    }), true);
+    const live = await buildPortalData(sources());
+    expect(instanceStatusJson(data, '1')).toEqual(instanceStatusJson(live, '1'));
+    expect(renderInstanceStatus(data)).toEqual(renderInstanceStatus(live));
+    for (const read of [sampleGraph, listRecentJobs, getJobEvents]) expect(read).not.toHaveBeenCalled();
+  });
+
+  it('falls back to live reads for stale, uncommitted and legacy rows with at most eight graph clients', async () => {
+    const rows = [repoRow(), published({ writer_epoch: 2 }), published({ active_job_id: 'next' }),
+      published({ repo_id: 'different' }), published({ head_sha: 'new' }), published({ graph_database: 'moved' }), published({ status_summary: '{' }),
+      published({ status_published_at: null }), ...Array.from({ length: 10 }, () => repoRow())];
+    let open = 0, peak = 0;
+    const sampleGraph = vi.fn(async () => {
+      peak = Math.max(peak, ++open);
+      await Promise.resolve();
+      open--;
+      return sample();
+    });
+    const data = await buildPortalData(sources({ listRepos: async () => rows, sampleGraph,
+      listRecentJobs: async () => [job({ state: 'FAILED' }), job()] }), true);
+    expect(data.instance.reposByStatus.failed).toBe(rows.length);
+    expect(sampleGraph).toHaveBeenCalledTimes(rows.length);
+    expect(peak).toBe(8);
+  });
+
+  it('reads only the requested card and never redirects a missing ID to another repo', async () => {
+    const getRepo = vi.fn(async (name: string) => name === 'acme/app' ? published() : null);
+    const listRecentJobs = vi.fn(async () => [job()]);
+    vi.spyOn(RegistryStore, 'open').mockReturnValue({
+      getRepo, listRecentJobs, getJobEvents: async () => [], close: async () => {},
+    } as unknown as RegistryStore);
+    const graph = vi.spyOn(SpannerStore, 'open').mockImplementation(() => { throw new Error('offline'); });
+    const data = await collectPortalData({ ...cfg, repoId: 'acme/app', overview: true });
+    expect(data.repos[0]!.jobs).toHaveLength(1);
+    expect((await collectPortalData({ ...cfg, repoId: 'app' })).repos).toEqual([]);
+    expect(listRecentJobs.mock.calls).toEqual([['acme/app']]);
+    expect(graph).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a legacy registry without summary columns and propagates unrelated errors', async () => {
+    const read = vi.fn().mockRejectedValueOnce({ code: 5, message: 'Column not found: status_summary' })
+      .mockResolvedValueOnce([[repoRow()]]).mockRejectedValueOnce({ code: 7, message: 'denied' });
+    const store = Object.assign(Object.create(RegistryStore.prototype), {
+      profile: cfg.registry, db: { table: () => ({ read }) },
+    }) as RegistryStore;
+    await expect(store.listStatusPage('a', 3)).resolves.toEqual([repoRow()]);
+    expect(read.mock.calls[0]![0]).toMatchObject({ limit: 3, ranges: [{ startOpen: ['a'], endClosed: [] }] });
+    expect(read.mock.calls[0]![0].columns).toContain('status_summary');
+    expect(read.mock.calls[1]![0].columns).not.toContain('status_summary');
+    await expect(store.listStatusPage('a', 3)).rejects.toMatchObject({ code: 7 });
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it('uses one extra row for the next-page cursor, never in the totals', async () => {
+    const listStatusPage = vi.fn(async () => [published(), published({ repo_id: 'beta/app' })]);
+    vi.spyOn(RegistryStore, 'open').mockReturnValue({ listStatusPage, close: async () => {} } as unknown as RegistryStore);
+    const data = await collectPortalData({ ...cfg, overview: true, limit: 1, after: 'aaa' });
+    expect(listStatusPage).toHaveBeenCalledWith('aaa', 2);
+    expect(instanceStatusJson(data, '1')).toMatchObject({
+      page: { limit: 1, nextAfter: 'acme/app' }, instance: { totalNodes: 1000, repoCount: 1 },
+    });
+    expect(renderInstanceStatus(data)).toContain('--limit 1 --after acme/app');
+  });
+
+  it('uses the default page size for a cursor, and no page metadata without one', async () => {
+    const listStatusPage = vi.fn(async () => []);
+    const listRepos = vi.fn(async () => [published()]);
+    vi.spyOn(RegistryStore, 'open').mockReturnValue({ listStatusPage, listRepos, close: async () => {} } as unknown as RegistryStore);
+    const data = await collectPortalData({ ...cfg, overview: true, after: 'z' });
+    expect(listStatusPage).toHaveBeenCalledWith('z', 101);
+    expect(data.page).toEqual({ limit: 100, nextAfter: null });
+    expect(renderInstanceStatus(data)).toContain('No more repos.');
+    const all = await collectPortalData({ ...cfg, overview: true });
+    expect(listRepos).toHaveBeenCalledWith(true);
+    expect(instanceStatusJson(all, '1')).not.toHaveProperty('page');
+    expect(all.instance.totalNodes).toBe(1000);
   });
 });

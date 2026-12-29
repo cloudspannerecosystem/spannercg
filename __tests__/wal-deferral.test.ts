@@ -79,6 +79,65 @@ describe('DatabaseConnection WAL helpers', () => {
     db.close();
   });
 
+  it('reuses one worker across folds and maintenance with ordered concurrent replies', async () => {
+    const db = openDb();
+    try {
+      writeRows(db, 4);
+      await db.runMaintenance();
+      const worker = db['walWorker'];
+      expect(worker).toBeDefined();
+      writeRows(db, 4);
+      const [passive, , truncate] = await Promise.all([
+        db.checkpointWalPassive(), db.runMaintenance(), db.checkpointWalTruncate(),
+      ]);
+      expect(passive!.log).toBeGreaterThan(0);
+      expect(truncate).toEqual({ busy: 0, log: 0, checkpointed: 0 });
+      expect(db.getWalSizeBytes()).toBe(0);
+      expect(db['walWorker']).toBe(worker);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('settles interrupted work, restarts after worker loss and stays closed after shutdown', async () => {
+    const db = openDb();
+    try {
+      await db.runMaintenance();
+      const worker = db['walWorker']!;
+      // Suppress replies so exit always happens with two pending requests.
+      worker.removeAllListeners('message');
+      const pending = [db.checkpointWalPassive(), db.checkpointWalTruncate()];
+      await worker.terminate();
+      expect(await Promise.all(pending)).toEqual([null, null]);
+      expect(await db.checkpointWalPassive()).not.toBeNull();
+    } finally {
+      db.close();
+    }
+    expect(await db.checkpointWalPassive()).toBeNull();
+  });
+
+  it('respects pinned WAL snapshots and folds after the reader releases its lock', async () => {
+    const db = openDb();
+    const reader = DatabaseConnection.open(path.join(tmpDir, 'test.db'));
+    try {
+      db.setWalAutocheckpoint(0);
+      writeRows(db, 4);
+      reader.getDb().exec('BEGIN; SELECT * FROM t');
+      writeRows(db, 4);
+      const valve = new WalCheckpointValve(db, 0.001);
+      await valve.backpressure();
+      expect(db.getWalSizeBytes()).toBeGreaterThan(0);
+      expect(reader.getDb().prepare('SELECT COUNT(*) AS n FROM t').get().n).toBe(4);
+      reader.getDb().exec('COMMIT');
+      await valve.foldNow();
+      expect(db.getWalSizeBytes()).toBe(0);
+      expect(reader.getDb().prepare('SELECT COUNT(*) AS n FROM t').get().n).toBe(8);
+    } finally {
+      reader.close();
+      db.close();
+    }
+  });
+
   it('checkpointWalPassive backfills the WAL from a worker connection and reports the result', async () => {
     const db = openDb();
     db.setWalAutocheckpoint(0);
