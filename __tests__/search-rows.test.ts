@@ -26,11 +26,12 @@ function reader(rows: unknown[], repoId?: string) {
   const read = vi.fn(async () => [rows]);
   const table = vi.fn(() => ({ read }));
   const q = vi.fn(async () => [node]);
+  const positions = new Map<string, number[][]>();
   const store: SpannerStore = Object.assign(Object.create(SpannerStore.prototype), {
-    profile: { backend: 'cloud' }, db: { table }, repoId, q,
+    profile: { backend: 'cloud' }, db: { table }, repoId, q, positions,
     getMetadata: async () => null, projectNameTokens: new Set<string>(),
   });
-  return { store, read, table, q };
+  return { store, read, table, q, positions };
 }
 
 afterEach(() => vi.unstubAllEnvs());
@@ -81,6 +82,19 @@ it('does not retry an expired read as a second full scan', async () => {
   } finally {
     log.mockRestore();
   }
+});
+
+it('reconstructs both endpoints before indexing packed search rows', async () => {
+  vi.stubEnv('SPANNERCG_SEARCH_ROW_V1', '1');
+  const anchor = (1 - 2 ** 31) * 1024;
+  const encoded = {...node, start_line: anchor, end_line: anchor + 1024};
+  const row = JSON.stringify(columns.map(key => encoded[key as keyof typeof encoded]));
+  const {store, positions, q} = reader([{search_row_v1: row}], 'org/repo');
+  positions.set('a.ts', [[anchor, 29, 2], [anchor + 1024, 32, 3]]);
+  expect((await store.searchNodes('run'))[0]?.node).toMatchObject({
+    startLine: 29, startColumn: 2, endLine: 32, endColumn: 8,
+  });
+  expect(q).not.toHaveBeenCalled();
 });
 
 it('closes the SQLite shim on eviction, including an in-flight build', async () => {
