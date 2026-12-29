@@ -22,10 +22,11 @@ export const HEARTBEAT_STALE_SEC = 90;
  *  independent of any git-drift signal. 14 days. */
 export const STALE_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
-/** Spanner JSON mode returns TIMESTAMP as an ISO string; be liberal. */
-export function tsToMs(iso: string | null | undefined): number | null {
+/** The Spanner client can return PreciseDate even in JSON mode. Parsing its
+ *  string representation drops milliseconds, unlike getTime(). */
+export function tsToMs(iso: string | Date | null | undefined): number | null {
   if (!iso) return null;
-  const ms = Date.parse(iso);
+  const ms = iso instanceof Date ? iso.getTime() : Date.parse(iso);
   return Number.isFinite(ms) ? ms : null;
 }
 

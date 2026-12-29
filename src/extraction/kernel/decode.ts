@@ -24,6 +24,7 @@ import type {
   UnresolvedReference,
 } from '../../types';
 import { NODE_KINDS, EDGE_KINDS } from '../../types';
+import { semanticIds } from '../tree-sitter-helpers';
 import type { KernelBuffers } from './loader';
 import {
   EDGE,
@@ -87,14 +88,13 @@ export function decodeExtractBuffers(
   const nodes: Node[] = new Array(nodeCount);
   // Node-table row index → node id, for edge/ref endpoint resolution.
   const idByRow: string[] = new Array(nodeCount);
+  const ids = semanticIds();
 
   for (let i = 0; i < nodeCount; i++) {
     const row = buffers.nodes.subarray(i * NODE_ROW_SIZE, (i + 1) * NODE_ROW_SIZE);
-    const id = str(arena, row, NODE.id)!;
-    idByRow[i] = id;
     const flags = row.readUInt16LE(NODE.flags);
     const node: Node = {
-      id,
+      id: str(arena, row, NODE.id)!,
       kind: NODE_KINDS[row.readUInt8(NODE.kind)] as NodeKind,
       name: str(arena, row, NODE.name)!,
       qualifiedName: str(arena, row, NODE.qualifiedName)!,
@@ -128,6 +128,8 @@ export function decodeExtractBuffers(
     if (returnType !== undefined) node.returnType = returnType;
     const extraJson = str(arena, row, NODE.extraJson);
     if (extraJson !== undefined) Object.assign(node, JSON.parse(extraJson) as Partial<Node>);
+    if (ids && node.kind !== 'file') node.id = ids(node);
+    idByRow[i] = node.id;
     nodes[i] = node;
   }
 

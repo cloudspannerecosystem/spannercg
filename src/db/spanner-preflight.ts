@@ -39,6 +39,7 @@ import {
   recordProfileRpcError,
 } from './spanner-client';
 import { SpannerStore } from './spanner-store';
+import { graphPlacement } from './shared-graph';
 
 export interface SpannerPreflightResult {
   /** Network checks ran (false when skipped via env). */
@@ -154,7 +155,7 @@ export async function preflightSpanner(cfg: SpannerBackendConfig): Promise<Spann
       out.error = classifySpannerError({ code: GRPC.NOT_FOUND }, cfg);
       return out;
     }
-    const db = inst.database(cfg.database);
+    const db = inst.database(graphPlacement(cfg.database, cfg.repoId).database);
     const [dbExists] = db.exists ? await db.exists() : [false];
     out.databaseExists = dbExists;
     if (dbExists) {

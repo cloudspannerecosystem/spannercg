@@ -74,11 +74,11 @@ describeOmni('job ledger against local Omni', () => {
       // artifact-carrying DONE self-configures artifact_policy → 'required'.
       expect(await ledger.transition(h2, 'PENDING', 'PUSH_GRAPH')).toBe(true);
       expect(await ledger.transition(h2, 'PUSH_GRAPH', 'PUSH_REGISTRY')).toBe(true);
-      expect(await ledger.commitPoint(h2, { targetSha: 'sha-2', artifactCarried: true })).toBe(true);
-      const repoRow = (await (store as unknown as { q<T>(s: string, p?: object): Promise<T[]> })
-        .q<{ head_sha: string; artifact_policy: string; active_job_id: string | null }>(
-          'SELECT head_sha, artifact_policy, active_job_id FROM repos WHERE repo_id = @r', { r: REPO }
-        ))[0]!;
+      const summary = JSON.stringify({ epoch: h2.epoch, head: 'sha-2' });
+      expect(await ledger.commitPoint(h2, { targetSha: 'sha-2', artifactCarried: true, summary })).toBe(true);
+      const repoRow = (await store.listStatusPage('', 1))[0]!;
+      expect(repoRow.status_summary).toBe(summary);
+      expect(repoRow.status_published_at).toEqual((await store.listRecentJobs(REPO, 1))[0]!.finished_at);
       expect(repoRow.head_sha).toBe('sha-2');
       expect(repoRow.artifact_policy).toBe('required');
       expect(repoRow.active_job_id).toBeNull();

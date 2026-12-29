@@ -138,10 +138,10 @@ function normalizeExtKey(raw: string): string | null {
  * Every failure mode degrades to the zero-config default — a missing file, bad
  * JSON, or a typo'd value never throws.
  */
-function parseConfig(file: string): ParsedConfig {
+export function parseConfig(file: string, content?: string): ParsedConfig {
   let raw: string;
   try {
-    raw = fs.readFileSync(file, 'utf-8');
+    raw = content ?? fs.readFileSync(file, 'utf-8');
   } catch {
     return EMPTY_CONFIG;
   }
