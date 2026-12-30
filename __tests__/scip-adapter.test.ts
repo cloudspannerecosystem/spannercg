@@ -172,14 +172,36 @@ describe('parseSymbolName', () => {
     expect(parseSymbolName(symbol)).toEqual({ name, shape: 'method' });
   });
 
+  it.each([
+    ['scip-typescript npm app 1.0.0 `src/lib/Button.svelte`/', 'Button'],
+    ['scip-typescript npm app 1.0.0 src/lib/`Button.svelte`/', 'Button'],
+    ['scip-typescript npm app 1.0.0 `Button.svelte`/', 'Button'],
+    ['scip-typescript npm app 1.0.0 `src/routes/+page.svelte`/', '+page'],
+    ['scip-typescript npm app 1.0.0 `src/routes/+layout.svelte`/', '+layout'],
+    ['scip-typescript npm app 1.0.0 `src/routes/[id]/+page.svelte`/', '+page'],
+    ['scip-typescript npm app 1.0.0 src/routes/`[id]`/`+page.svelte`/', '+page'],
+    ['scip-typescript npm app 1.0.0 `src/routes/(app)/settings/+page.svelte`/', '+page'],
+    ['scip-typescript npm app 1.0.0 `src/lib/My Button.svelte`/', 'My Button'],
+    ['scip-typescript npm app 1.0.0 `src/lib/foo``bar.svelte`/', 'foo`bar'],
+    ['scip-typescript npm app 1.0.0 src/lib/Button.svelte/', 'Button'],
+  ])('parses the Svelte component name in %s', (symbol, name) => {
+    expect(parseSymbolName(symbol)).toEqual({ name, shape: 'term' });
+  });
+
   it('rejects locals, packages and empty method names', () => {
     expect(parseSymbolName('impl#[Store]().')).toBeNull();
     expect(parseSymbolName('local 4')).toBeNull();
     expect(parseSymbolName('okhttp3/')).toBeNull();
+    expect(parseSymbolName('scip-typescript npm app 1.0.0 `a.ts`/')).toBeNull();
+    expect(parseSymbolName('scip-typescript npm app 1.0.0 `foo.svelte.ts`/')).toBeNull();
+    expect(parseSymbolName('scip-typescript npm app 1.0.0 `.svelte`/')).toBeNull();
+    expect(parseSymbolName('scip-typescript npm app 1.0.0 `src/lib/.svelte`/')).toBeNull();
+    expect(parseSymbolName('scip-typescript npm app 1.0.0 ``/')).toBeNull();
   });
 
   it('unescapes backticked names', () => {
     expect(parseSymbolName('pkg/`weird name`().')).toEqual({ name: 'weird name', shape: 'method' });
+    expect(parseSymbolName('pkg/`a``b`().')).toEqual({ name: 'a`b', shape: 'method' });
   });
 });
 
@@ -248,6 +270,80 @@ describe('multi-input loading (mixed-language repos)', () => {
 });
 
 describe('applyScipOverlay (write-time partition)', () => {
+  it('binds Svelte module descriptors to component nodes across .svelte and .ts files', async () => {
+    const dir = createTempDir();
+    fs.mkdirSync(path.join(dir, 'src/lib'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'src/routes/[id]'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src/lib/Button.svelte'), `<script lang="ts">type Button = string;</script>
+<button>Click</button>
+`);
+    fs.writeFileSync(path.join(dir, 'src/routes/+layout.svelte'), `<script lang="ts">
+import Button from '../lib/Button.svelte';
+</script>
+<Button />
+`);
+    fs.writeFileSync(path.join(dir, 'src/routes/[id]/+page.svelte'), `<script lang="ts">
+import Button from '../../lib/Button.svelte';
+</script>
+<Button />
+`);
+    fs.writeFileSync(path.join(dir, 'src/lib/helper.ts'), `import Button from './Button.svelte';
+export function getButton() {
+  return Button;
+}
+`);
+    const buttonSym = 'scip-typescript npm app 1.0.0 `src/lib/Button.svelte`/';
+    const layoutSym = 'scip-typescript npm app 1.0.0 `src/routes/+layout.svelte`/';
+    const pageSym = 'scip-typescript npm app 1.0.0 `src/routes/[id]/+page.svelte`/';
+    const extModalSym = 'scip-typescript npm ui-lib 1.0.0 `dist/Modal.svelte`/';
+    const scipPath = path.join(dir, 'index.scip');
+    fs.writeFileSync(scipPath, index([
+      document('src/lib/Button.svelte', [occurrence(0, 0, 0, buttonSym, 1)]),
+      document('src/routes/+layout.svelte', [
+        occurrence(0, 0, 0, layoutSym, 1),
+        occurrence(3, 1, 7, buttonSym),
+      ]),
+      document('src/routes/[id]/+page.svelte', [
+        occurrence(0, 0, 0, pageSym, 1),
+        occurrence(3, 1, 7, buttonSym),
+        occurrence(3, 1, 7, extModalSym),
+      ]),
+      document('src/lib/helper.ts', [
+        occurrence(2, 9, 15, buttonSym),
+      ]),
+    ]));
+    const cg = await CodeGraph.init(dir, { index: false });
+    cleanups.push(() => { cg.destroy(); fs.rmSync(dir, { recursive: true, force: true }); });
+    await cg.indexAll({ scipIndexPath: scipPath });
+
+    const queries = (cg as unknown as { queries: import('../src/db/queries').QueryBuilder }).queries;
+    const buttonComp = queries.getNodesByFile('src/lib/Button.svelte').find((n) => n.kind === 'component' && n.name === 'Button')!;
+    const layoutComp = queries.getNodesByFile('src/routes/+layout.svelte').find((n) => n.kind === 'component' && n.name === '+layout')!;
+    const pageComp = queries.getNodesByFile('src/routes/[id]/+page.svelte').find((n) => n.kind === 'component' && n.name === '+page')!;
+    const getButtonFn = queries.getNodesByFile('src/lib/helper.ts').find((n) => n.kind === 'function' && n.name === 'getButton')!;
+
+    expect(queries.getScipDefsByFile('src/lib/Button.svelte')).toMatchObject([
+      { symbolFull: buttonSym, nodeId: buttonComp.id, kind: 'component' },
+    ]);
+    expect(queries.getScipDefsByFile('src/routes/+layout.svelte')).toMatchObject([
+      { symbolFull: layoutSym, nodeId: layoutComp.id, kind: 'component' },
+    ]);
+    expect(queries.getScipDefsByFile('src/routes/[id]/+page.svelte')).toMatchObject([
+      { symbolFull: pageSym, nodeId: pageComp.id, kind: 'component' },
+    ]);
+
+    const layoutRefs = (await cg.getOutgoingEdges(layoutComp.id)).filter((e) => e.kind === 'references' && e.target === buttonComp.id);
+    const pageRefs = (await cg.getOutgoingEdges(pageComp.id)).filter((e) => e.kind === 'references' && e.target === buttonComp.id);
+    const tsRefs = (await cg.getOutgoingEdges(getButtonFn.id)).filter((e) => e.kind === 'references' && e.target === buttonComp.id);
+    expect(layoutRefs).toMatchObject([{ target: buttonComp.id, provenance: 'scip' }]);
+    expect(pageRefs).toMatchObject([{ target: buttonComp.id, provenance: 'scip' }]);
+    expect(tsRefs).toMatchObject([{ target: buttonComp.id, provenance: 'scip' }]);
+
+    expect(queries.getScipExtRefsByFile('src/routes/[id]/+page.svelte')).toMatchObject([
+      { symbolFull: extModalSym, nodeId: pageComp.id, edgeKind: 'references', occCount: 1 },
+    ]);
+  });
+
   it('binds a Rust call to the impl method through SCIP', async () => {
     const dir = createTempDir();
     fs.writeFileSync(path.join(dir, 'lib.rs'), `struct Store;
