@@ -1173,7 +1173,7 @@ program
  */
 program
   .command('drop-repo <repoId> [path]')
-  .description("Delete a repo's remote codebase knowledge: its registry records and its graph database (the local repoId and corpus settings are kept)")
+  .description("Delete a repo's remote codebase knowledge: its registry records and graph data (the local repoId and corpus settings are kept)")
   .option('-y, --yes', 'Skip the typed confirmation (for scripts)')
   .action(async (repoId: string, pathArg: string | undefined, options: { yes?: boolean }) => {
     const projectPath = resolveProjectPath(pathArg);
@@ -1227,7 +1227,7 @@ program
 
         const n = (x: number) => x.toLocaleString('en-US');
         clack.note(
-          `graph database   ${plan.graphDatabase ?? '(none recorded)'}\n` +
+          `${plan.graphDatabase?.startsWith('shared:') ? 'repository rows in' : 'graph database'}   ${plan.graphDatabase ?? '(none recorded)'}\n` +
           `registry rows    ${n(plan.counts.files)} files · ${n(plan.counts.defs)} defs · ${n(plan.counts.refs)} refs · ${n(plan.counts.jobs)} jobs of history\n` +
           `${plan.headSha ? `last indexed     ${plan.headSha.slice(0, 12)}\n` : ''}` +
           `local spannercg.json keeps its repoId and excludes — a re-index reuses them\n\n` +
@@ -1251,7 +1251,7 @@ program
 
         const result = await executeDropRepo({
           reg,
-          openGraph: graphOpener({ ...fromConnectionProfile(profile), database: 'placeholder' }),
+          openGraph: graphOpener({ ...fromConnectionProfile(profile), repoId, database: 'placeholder' }),
           // The drop-verification (zombie-burn) loop compensates for Spanner
           // Omni's lazy DropDatabase, which can resurrect old storage on a
           // same-name create. Real Cloud Spanner drops durably, so the
@@ -1798,7 +1798,6 @@ async function runStatusPortal(
   options: { html?: string | boolean; dashboard?: boolean; port?: number },
 ): Promise<void> {
   const { resolveRegistryCoords } = await import('../db/attach-resolver');
-  const { fromConnectionProfile, toConnectionProfile } = await import('../db/connection-profile');
   const registryConfig = resolveRegistryCoords();
   if (!registryConfig) {
     error(
@@ -1810,50 +1809,41 @@ async function runStatusPortal(
   }
 
   const { collectPortalData } = await import('../portal/collect');
-  const collect = () =>
-    collectPortalData({ registry: registryConfig, project: registryConfig.gcpProjectId ?? null, nowMs: Date.now() });
+  // Offline HTML needs all details up front. The dashboard loads them on expansion.
+  const collect = (repoId?: string) => collectPortalData({
+    registry: registryConfig, project: registryConfig.gcpProjectId ?? null, nowMs: Date.now(),
+    overview: options.dashboard, repoId,
+  });
 
   if (options.dashboard) {
     const { startDashboard } = await import('../portal/dashboard');
-    const { SpannerStore } = await import('../db/spanner-store');
+    const { RepoRouter } = await import('../mcp/repo-router');
     const { searchSymbol, suggestSymbols, getFileForViewer, buildSymbolGraph, expandCallers, popularSymbolHint } = await import('../portal/code-search');
     const port = Number.isFinite(options.port) ? (options.port as number) : 7317;
 
-    // The search bar's runners: straight SpannerStore reads against the
-    // selected repo's graph database (no CLI child, no daemon) — symbol
-    // search and autocomplete are index-backed queries answering in
-    // milliseconds. One cached store per graph database, closed on Ctrl-C.
-    const searchStores = new Map<string, ReturnType<typeof SpannerStore.open>>();
-    const hintCache = new Map<string, Promise<{ symbol: string | null }>>();
-    const storeFor = (db: string) => {
-      let st = searchStores.get(db);
-      if (!st) {
-        st = SpannerStore.open({
-          ...fromConnectionProfile(toConnectionProfile(registryConfig)),
-          database: db,
-        });
-        searchStores.set(db, st);
-      }
-      return st;
-    };
+    // Share the MCP router's bounded, generation-aware leases. A refreshed
+    // publication gets a fresh search index, while in-flight reads finish.
+    const router = new RepoRouter(registryConfig);
+    type Store = import('../portal/code-search').CodeSearchStore;
+    const hints = new WeakMap<Store, Promise<{ symbol: string | null }>>();
+    const read = <T>(repo: import('../mcp/repo-router').RepoInfo, fn: (s: Store) => Promise<T>) =>
+      router.withHandles(async () => fn((await router.open(repo)).getAttachedSearchStore()));
 
     let handle;
     try {
       handle = await startDashboard({
         port, collect,
-        search: (db, symbol, offset) => searchSymbol(storeFor(db), symbol, { offset }),
-        suggest: (db, prefix) => suggestSymbols(storeFor(db), prefix),
-        fileView: (db, filePath, symbol) => getFileForViewer(storeFor(db), filePath, symbol),
-        graph: (db, req) => req.nodeId
-          ? expandCallers(storeFor(db), req.nodeId)
-          : buildSymbolGraph(storeFor(db), req.symbol ?? ''),
-        // The placeholder example aggregates over all edges — cache it per
-        // database for the process lifetime so it runs once, not per view.
-        hint: (db) => {
-          let p = hintCache.get(db);
-          if (!p) { p = popularSymbolHint(storeFor(db)).then((symbol) => ({ symbol })); hintCache.set(db, p); }
-          return p;
-        },
+        search: (_, symbol, offset, repo) => read(repo, s => searchSymbol(s, symbol, { offset })),
+        suggest: (_, prefix, repo) => read(repo, s => suggestSymbols(s, prefix)),
+        fileView: (_, path, symbol, repo) => read(repo, s => getFileForViewer(s, path, symbol)),
+        graph: (_, req, repo) => read(repo, async s => req.nodeId
+          ? expandCallers(s, req.nodeId)
+          : buildSymbolGraph(s, req.symbol ?? '')),
+        hint: (_, repo) => read(repo, s => {
+          const hint = hints.get(s) ?? popularSymbolHint(s).then(symbol => ({ symbol }));
+          hints.set(s, hint);
+          return hint;
+        }),
       });
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === 'EADDRINUSE') {
@@ -1874,7 +1864,7 @@ async function runStatusPortal(
     await new Promise<void>((resolve) => {
       const stop = () => {
         void handle.close()
-          .then(() => Promise.allSettled([...searchStores.values()].map((st) => st.close())))
+          .then(() => router.closeAll())
           .finally(resolve);
       };
       process.on('SIGINT', stop);
@@ -1901,11 +1891,22 @@ program
   .description('Show the shared instance: every indexed repo and its stats')
   .option('-j, --json', 'Output as JSON')
   .option('--repo <name>', 'Show one repo on the shared instance in detail (lenient name match, no checkout needed)')
+  .option('--limit <n>', 'Show a page of 1–1000 repos in ID order, with page totals', Number)
+  .option('--after <repo-id>', 'Resume the overview after this ID (default page size 100)')
   .option('--html [file]', 'Write an HTML status portal for the whole instance (every repo) and print its path')
   .option('--dashboard', 'Serve a live status portal on localhost (auto-refreshes)')
   .option('--port <n>', 'Port for --dashboard (default 7317)', (v: string) => parseInt(v, 10))
-  .action(async (pathArg: string | undefined, options: { json?: boolean; repo?: string; html?: string | boolean; dashboard?: boolean; port?: number }) => {
+  .action(async (pathArg: string | undefined, options: { json?: boolean; repo?: string; limit?: number; after?: string; html?: string | boolean; dashboard?: boolean; port?: number }) => {
     const projectPath = resolveProjectPath(pathArg);
+    const paged = options.limit !== undefined || options.after !== undefined;
+    if (paged && (options.repo || options.html !== undefined || options.dashboard)) {
+      error('--limit and --after apply to the instance overview only.');
+      process.exit(1);
+    }
+    if (options.limit !== undefined && (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 1000)) {
+      error('Expected --limit between 1 and 1000.');
+      process.exit(1);
+    }
 
     // Instance-level status portal (all repos on the shared Spanner instance),
     // distinct from the text views below.
@@ -1926,6 +1927,10 @@ program
       const { resolveRegistryCoords } = await import('../db/attach-resolver');
       const { formatSpannerBackendLabel } = await import('../db/connection-profile');
       const coords = resolveRegistryCoords();
+      if (!coords && paged) {
+        error('Paged status requires a shared instance.');
+        process.exit(1);
+      }
       if (!coords && options.repo) {
         error('No shared instance is configured — `--repo` reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
         process.exit(1);
@@ -1936,7 +1941,10 @@ program
         const { renderInstanceStatus, renderRepoDetail, matchRepo, instanceStatusJson } = await import('../portal/text-status');
         let data;
         try {
-          data = await collectPortalData({ registry: coords, project: coords.gcpProjectId ?? null, nowMs: Date.now() });
+          data = await collectPortalData({
+            registry: coords, project: coords.gcpProjectId ?? null, nowMs: Date.now(),
+            overview: !options.repo, limit: options.limit, after: options.after,
+          });
         } catch (err) {
           const { authErrorHint } = await import('../db/spanner-preflight');
           const msg = authErrorHint(err) ?? (err instanceof Error ? err.message : String(err));
@@ -1968,7 +1976,7 @@ program
         let exampleRepo: string | null = null;
         const { attachRepoIdentity } = await import('../db/attach-resolver');
         const identity = attachRepoIdentity(projectPath);
-        if (identity) {
+        if (identity && !paged) {
           const here = matchRepo(data.repos, identity);
           if (here.ok) {
             // The Explore block below carries the copy-pastable commands for
@@ -1978,7 +1986,7 @@ program
           } else {
             localNote = `This directory ("${identity}") isn't on the shared instance yet — \`spannercg index\` onboards it.`;
           }
-        } else if (isInitialized(projectPath)) {
+        } else if (!paged && isInitialized(projectPath)) {
           // A checkout with no identity (no committed repoId, no git origin)
           // can't be matched to an instance row — don't claim it isn't there.
           localNote = `This directory isn't linked to the shared instance — commit a "repoId" in spannercg.json to attach it, or \`spannercg index\` to onboard it.`;

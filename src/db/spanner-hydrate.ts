@@ -62,6 +62,8 @@ import * as path from 'path';
 import { createHash } from 'crypto';
 import type { QueryBuilder } from './queries';
 import type { SpannerStore } from './spanner-store';
+import { extractorVersion } from './spanner-push';
+import { symbolIdentity } from '../extraction/extraction-version';
 import type { Node, Edge, UnresolvedReference } from '../types';
 
 export interface HydrateResult {
@@ -221,6 +223,14 @@ export async function hydrateScratchFromRemote(opts: {
   const inventory = await sem.run(() => store.getAllFiles());
   timings.push({ name: 'files', ms: Date.now() - tInv, keys: 0, chunks: 1, rows: inventory.length, queueMs: 0, procMs: 0 });
   sampleRss();
+  // Unchanged files are hydrated only partially. A format change would make
+  // the publisher replace their complete remote bundles with partial rows.
+  const version = extractorVersion();
+  if (inventory.some(f => !version || f.extractorVersion !== version)) {
+    throw Object.assign(new Error('Remote extraction format differs or is missing. Run a full index before stateless sync.'),
+      { code: 'SPANNERCG_REBUILD_REQUIRED' });
+  }
+  queries.setMetadata('symbol_identity', symbolIdentity());
   for (const f of inventory) {
     queries.upsertFile({
       path: f.path,

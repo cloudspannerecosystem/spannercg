@@ -13,7 +13,10 @@
  */
 
 import * as fs from 'fs';
+import type { FunctionCheckpoint } from './function-reuse';
+import type { GitSource } from '../git-source';
 import * as path from 'path';
+import { createHash } from 'node:crypto';
 import { Language, Node, UnresolvedReference, Edge } from '../types';
 import { QueryBuilder } from '../db/queries';
 import {
@@ -36,6 +39,18 @@ import { loadWorkspacePackages, type WorkspacePackages } from './workspace-packa
 import { logDebug } from '../errors';
 import type { ReExport } from './types';
 import { LRUCache } from './lru-cache';
+import { TypeScriptCalls, type TypeScriptOptions } from './typescript';
+export type { TypeScriptOptions } from './typescript';
+
+// The import resolver depends on files outside the indexed source set. A
+// changed mapping can move a winner without changing a single source byte.
+export function resolutionInputs(root: string, source?: GitSource): string {
+  const packages = loadWorkspacePackages(root, source);
+  return createHash('sha256').update(JSON.stringify([
+    loadProjectAliases(root, source), loadGoModule(root, source),
+    [...packages?.byName ?? []], [...packages?.entryByName ?? []],
+  ])).digest('hex');
+}
 
 /** Node kinds that can declare supertypes (extends/implements). */
 const SUPERTYPE_BEARING_KINDS = new Set<Node['kind']>([
@@ -214,10 +229,57 @@ const CPP_BUILT_INS = new Set([
  * Orchestrates reference resolution using multiple strategies.
  */
 export class ReferenceResolver {
+  git?: GitSource;
   private projectRoot: string;
   private queries: QueryBuilder;
   private context: ResolutionContext;
   private frameworks: FrameworkResolver[] = [];
+  private tsOptions?: TypeScriptOptions;
+  checkpoint?: FunctionCheckpoint;
+  private tsCalls?: TypeScriptCalls;
+  private previousCalls?: TypeScriptCalls;
+
+  // Only a sealed Git transition supplies a complete delta (including
+  // non-indexed dependencies) and matching compiler options and typings.
+  setTypeScript(options?: TypeScriptOptions, continuous = false): void {
+    this.tsOptions = options;
+    const reuse = continuous && options && this.git;
+    if (reuse && !reuse.changed.length) return;
+    this.previousCalls = reuse ? this.tsCalls : undefined;
+    this.tsCalls = undefined;
+  }
+
+  private compiler(roots: readonly string[] = []): TypeScriptCalls {
+    if (!this.tsCalls) {
+      this.tsCalls = new TypeScriptCalls(this.context, this.tsOptions!, roots, this.previousCalls, this.git?.changed, this.checkpoint);
+      this.previousCalls = undefined;
+    }
+    return this.tsCalls;
+  }
+
+  saveFunctions() { this.tsCalls?.saveFunctions(); }
+
+  get functionCuts() {
+    const reuse = this.tsCalls?.functions;
+    return reuse?.ready ? reuse.cuts : undefined;
+  }
+
+  typeScriptImports(): Iterable<[string,string]> {
+    if (!this.tsOptions) return [];
+    const compiler = this.compiler();
+    this.queries.setMetadata('typescript_ambient', compiler.ambientKey());
+    return compiler.importPairs();
+  }
+
+  typeScriptDependents(changed: readonly string[], roots: readonly string[] = changed): string[] {
+    if (!this.tsOptions) return [];
+    const compiler = this.compiler(roots);
+    if (this.git && this.queries.getMetadata('typescript_ambient') !== compiler.ambientKey()) {
+      return this.context.getAllFiles().filter(p => /\.[cm]?tsx?$/i.test(p));
+    }
+    return compiler.dependents(changed);
+  }
+
   // Chained static-factory/fluent call refs the first pass couldn't resolve,
   // collected in-memory (the batched resolver deletes unresolved refs from the
   // DB, so they can't be re-read). Drained by resolveChainedCallsViaConformance
@@ -319,8 +381,10 @@ export class ReferenceResolver {
    * Initialize the resolver (detect frameworks, etc.)
    */
   initialize(): void {
-    this.frameworks = detectFrameworks(this.context);
+    this.projectAliases = this.goModule = this.workspacePackages = undefined;
+    this.razorUsingsCache.clear();
     this.clearCaches();
+    this.frameworks = detectFrameworks(this.context);
   }
 
   /**
@@ -424,6 +488,7 @@ export class ReferenceResolver {
 
   /** `readFile` through the LRU content cache (null = read failed, also cached). */
   private readFileCached(filePath: string): string | null {
+    if (this.git) return this.git.readFile(filePath) ?? null;
     if (this.fileCache.has(filePath)) {
       return this.fileCache.get(filePath)!;
     }
@@ -552,6 +617,7 @@ export class ReferenceResolver {
       iterateNodesByKind: (kind: Node['kind']) => this.queries.iterateNodesByKind(kind),
 
       fileExists: (filePath: string) => {
+        if (this.git) return this.git.fileExists(filePath) || this.git.directoryExists(filePath);
         // Check pre-built known files set first (O(1))
         if (this.knownFiles) {
           const normalized = filePath.replace(/\\/g, '/');
@@ -587,6 +653,7 @@ export class ReferenceResolver {
       },
 
       listDirectories: (relativePath: string) => {
+        if (this.git) return this.git.list(relativePath).filter(e=>e.isDirectory()).map(e=>e.name);
         const target = relativePath === '.' || relativePath === ''
           ? this.projectRoot
           : path.join(this.projectRoot, relativePath);
@@ -666,21 +733,21 @@ export class ReferenceResolver {
 
       getProjectAliases: () => {
         if (this.projectAliases === undefined) {
-          this.projectAliases = loadProjectAliases(this.projectRoot);
+          this.projectAliases = loadProjectAliases(this.projectRoot, this.git);
         }
         return this.projectAliases;
       },
 
       getGoModule: () => {
         if (this.goModule === undefined) {
-          this.goModule = loadGoModule(this.projectRoot);
+          this.goModule = loadGoModule(this.projectRoot, this.git);
         }
         return this.goModule;
       },
 
       getWorkspacePackages: () => {
         if (this.workspacePackages === undefined) {
-          this.workspacePackages = loadWorkspacePackages(this.projectRoot);
+          this.workspacePackages = loadWorkspacePackages(this.projectRoot, this.git);
         }
         return this.workspacePackages;
       },
@@ -707,7 +774,8 @@ export class ReferenceResolver {
       },
 
       getCppIncludeDirs: () => {
-        return loadCppIncludeDirs(this.projectRoot);
+        // A local compile_commands.json can describe an unrelated revision.
+        return this.git ? [] : loadCppIncludeDirs(this.projectRoot);
       },
     };
   }
@@ -874,6 +942,9 @@ export class ReferenceResolver {
    * Resolve a single reference
    */
   resolveOne(ref: UnresolvedRef): ResolvedRef | null {
+    if (this.tsOptions && ref.referenceKind === 'calls' && (ref.language === 'typescript' || ref.language === 'tsx')) {
+      return this.compiler().call(ref);
+    }
     // Skip built-in/external references
     if (this.isBuiltInOrExternal(ref)) {
       return null;
@@ -1597,7 +1668,7 @@ export class ReferenceResolver {
     let poolEngageTried = false;
     const createPool = (t0: number, why: string): ResolverPool | null => {
       poolEngageTried = true;
-      if (!parallel) return null;
+      if (!parallel || this.tsOptions || this.git) return null;
       const p = ResolverPool.tryCreate(parallel.dbPath, this.projectRoot);
       p?.ready().then(
         () => {

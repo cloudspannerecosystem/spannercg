@@ -18,6 +18,7 @@
  *
  * Incremental by construction: the remote `files` table's content hashes are
  * diffed against the local ones, and only changed/removed files transfer.
+ * Claimed Git deltas patch exact owner keys. Reconciliation works as follows.
  *   1. deleteFiles(changed ∪ removed)   — cascades outgoing edges, cleans
  *      incoming cross-file edges into the doomed nodes
  *   2. storeFileBundles(changed)        — three-stage flush
@@ -35,19 +36,22 @@ import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Node, Edge, FileRecord } from '../types';
+import { Node, Edge, FileRecord, type GraphStats } from '../types';
 import type { QueryBuilder } from './queries';
-import { SpannerStore } from './spanner-store';
+import { SpannerStore, type PatchStats } from './spanner-store';
+import { positionMaps, symbolIdentity } from '../extraction/extraction-version';
 import { shouldStoreSource, type SpannerBackendConfig } from './spanner-config';
+import { chunkByBudget } from './batch-budget';
 import { tlog } from '../ui/timing-log';
 import { validatePathWithinRoot } from '../utils';
 
 /** Rows the push reads straight off the local SQLite handle. */
 interface RawSqlite {
-  prepare(sql: string): { all(...args: unknown[]): unknown[] };
+  prepare(sql: string): { all(...args: unknown[]): unknown[]; run?(...args: unknown[]): unknown };
 }
 
 export interface PushResult {
+  patch?: PatchStats;
   filesPushed: number;
   filesDeleted: number;
   edgesRestored: number;
@@ -129,15 +133,17 @@ export function gitHead(projectRoot: string): string | null {
  */
 let cachedExtractorVersion: string | null = null;
 /** package.json version — the extractor-logic component of the push fingerprint. */
-function extractorVersion(): string {
-  if (cachedExtractorVersion !== null) return cachedExtractorVersion;
-  try {
-    cachedExtractorVersion =
-      (JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'package.json'), 'utf8')) as { version?: string }).version ?? '';
-  } catch {
-    cachedExtractorVersion = '';
+export function extractorVersion(): string {
+  const identity = symbolIdentity();
+  if (cachedExtractorVersion === null) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'package.json'), 'utf8'));
+      cachedExtractorVersion = pkg.version ?? '';
+    } catch {
+      cachedExtractorVersion = '';
+    }
   }
-  return cachedExtractorVersion;
+  return identity && cachedExtractorVersion ? cachedExtractorVersion + '/' + identity + (positionMaps() ? '/map1' : '/occ1') : cachedExtractorVersion ?? '';
 }
 
 /** A file's unresolved-reference rows (pending AND failed), for the push. */
@@ -156,8 +162,9 @@ function loadFileRefs(raw: RawSqlite, filePath: string): Array<Record<string, un
         status: (r.status as string) ?? 'pending',
         nameTail: (r.name_tail as string) ?? '',
       }));
-  } catch {
-    return [];
+  } catch (err) {
+    if (err instanceof Error && /no such table: unresolved_refs/i.test(err.message)) return [];
+    throw err; // A failed read cannot prove that all previously stored refs disappeared.
   }
 }
 
@@ -241,26 +248,114 @@ export async function pushGraphToSpanner(opts: {
    *  remote files-inventory pull — the claim + fence guarantee nothing
    *  wrote between the caller's diff and this push. */
   diff?: PushDiff;
+  onStats?: (stats: GraphStats) => void;
   /** Explicit override for whether to store source bodies in `file_contents`. */
+  git?: import('../git-source').GitSource;
   storeSource?: boolean;
+  /** Deletions can run before the first slab or be the only graph writes. */
+  beforeDelete?: () => Promise<void>;
+  /** The claimed writer publishes these entries together under its fence. */
+  pendingMetadata?: Record<string, string>;
 }): Promise<PushResult> {
   const { raw, queries, store, projectRoot, shard, beforeSlab, storeSource } = opts;
-  const isSingleton = !shard || shard.index === 0; // pre-split + metadata owner
+  const leader = !shard || shard.index === 0;
+  const isSingleton = leader && !opts.pendingMetadata; // Stamps directly for unclaimed pushes.
   const inMyShard = (path: string): boolean =>
     !shard || shardOfPath(path, shard.count) === shard.index;
 
   // Stage timing lines (CLI-only path): the tier report showed a flat
   // ~6.5-min floor for a 5-slab push — attribute it instead of guessing.
   const tDiff = Date.now();
-  const diff = opts.diff ?? (await computePushDiff(raw, queries, store));
+  // Without a registry journal there is no receipt for unchanged owners
+  // whose call targets moved. Reconcile them explicitly in Git mode.
+  const diff = opts.diff ?? (await computePushDiff(raw, queries, store, undefined,
+    opts.git ? queries.getAllFilePaths() : []));
   tlog(`[push-timing] diff ${opts.diff ? 'reused' : 'computed'} in ${Date.now() - tDiff}ms`);
-  const { remoteByPath, removed, allChanged, unchanged } = diff;
-  const changedSet = new Set(allChanged);
+  const { remoteByPath, removed, unchanged } = diff;
+  let { allChanged } = diff;
+
+  // Stage metadata alongside the plan instead of writing directly on a no-op.
+  // The claimed writer publishes it only after both stores acknowledge the data.
+  const pending = opts.pendingMetadata;
+  if (pending) {
+    const sink = { async setMetadata(key: string, value: string) { pending[key] = value; } };
+    await stampMetadata(sink, queries, projectRoot, [...allChanged, ...removed], opts);
+  }
 
   if (allChanged.length === 0 && removed.length === 0) {
-    if (isSingleton) await stampMetadata(store, queries, projectRoot, [], { storeSource });
+    if (isSingleton) await stampMetadata(store, queries, projectRoot, [], opts);
     return { filesPushed: 0, filesDeleted: removed.length, edgesRestored: 0, unchanged, splitPointsAdded: 0 };
   }
+
+  // Unclaimed writers can change files without advancing the registry epoch.
+  if (!pending) await store.setMetadata('push_manifest_job', '');
+
+  // Only a continuous claimed journal covers every owner of changed
+  // incoming edges. A missing bundle receipt requires scoped remote reads.
+  let patch: PatchStats | undefined;
+  if (pending && !shard && diff.paths && store.patchBundles && (diff.stage ||
+      (!removed.length && allChanged.length <= 16 && allChanged.every(p => remoteByPath.has(p))))) {
+    // Edges are interleaved with their owner only. Split by *both*
+    // source inventories before materializing bundles and source text.
+    const parts = chunkByBudget([...allChanged, ...removed], p =>
+      (diff.localByPath.get(p)?.size ?? 0) + (remoteByPath.get(p)?.size ?? 0), 256, 8 << 20);
+    const read = bundleReader(raw, diff);
+    if (diff.stage) patch = {base: 'journal', beforeRows: 0, afterRows: 0, upserts: 0,
+      deletes: 0, auxiliary: 0, estimatedBytes: 0, groups: 0};
+    let complete = true;
+    for (const keys of parts) {
+      const changed = keys.filter(p => diff.localByPath.has(p));
+      const removed = keys.filter(p => !diff.localByPath.has(p));
+      const bundles = changed.map(read);
+      const existing = new Set(keys.filter(p => remoteByPath.has(p)));
+      let prior = diff.stage && diff.prior?.([...existing]);
+      if (prior && (prior.length !== existing.size || prior.some(({file}) => {
+        const r = remoteByPath.get(file.path);
+        return !existing.has(file.path) || !r || computeFingerprint(r.contentHash, r.extractorVersion, r.scipDocHash) !==
+          computeFingerprint(file.contentHash, file.extractorVersion, file.scipDocHash);
+      }) || new Set(prior.map(b => b.file.path)).size !== existing.size)) prior = undefined;
+      const bodyPaths = prior && opts.git ? changed.filter(p =>
+        remoteByPath.get(p)?.contentHash !== diff.localByPath.get(p)?.contentHash) : changed;
+      const bodies = shouldStoreSource(projectRoot, storeSource)
+        ? readBodies(projectRoot, bodyPaths, diff.localByPath, opts.git) : [];
+      if (patch && !prior) patch.base = 'remote';
+      if (!await store.patchBundles(bundles, bodies, beforeSlab ?? opts.beforeDelete,
+        patch && {prior, removed, bodyPaths, stats: patch, receipts: remoteByPath})) {
+        complete = false;
+        break;
+      }
+      diff.stage?.(bundles);
+    }
+    if (complete) return { filesPushed: allChanged.length, filesDeleted: removed.length, unchanged,
+      edgesRestored: 0, splitPointsAdded: 0, patch };
+  }
+
+  // Structural path only. Preserve the full recovery plan and aggregate
+  // updates. A retargeted caller can ride the delete + restore of its targets.
+  if (pending && !shard && diff.paths && diff.fanIn?.length) {
+    const callers = new Set(diff.fanIn.map(d => d.path));
+    const rewrite = new Set(allChanged.filter(p => !callers.has(p)));
+    const dirty = new Set<string>(JSON.parse(diff.dirtySnapshot?.value ?? '[]'));
+    const oldIds = new Set(diff.fanIn.filter(d => d.n < 0 && d.fields === 7).map(d => d.id));
+    if (oldIds.size && rewrite.size) {
+      const old = await store.getNodesByIds([...oldIds]);
+      const negative = new Set<string>(), positive = new Set<string>();
+      for (const {path, n, fields, id, target} of diff.fanIn) {
+        const dest = n < 0 ? old.get(id)?.filePath : target;
+        if (fields !== 7 || !dest || !rewrite.has(dest) || (n < 0 && (target || !remoteByPath.has(dest)))) {
+          callers.delete(path);
+        }
+        (n < 0 ? negative : positive).add(path);
+      }
+      allChanged = allChanged.filter(p => {
+        const local = diff.localByPath.get(p), remote = remoteByPath.get(p);
+        return !callers.has(p) || !negative.has(p) || !positive.has(p) || dirty.has(p) || !local || !remote ||
+          computeFingerprint(remote.contentHash, remote.extractorVersion, remote.scipDocHash) !==
+          computeFingerprint(local.contentHash, diff.version, diff.scipHashByPath.get(p));
+      });
+    }
+  }
+  const changedSet = new Set(allChanged);
 
   // 1. Drop stale remote state for changed + removed files whenever the remote
   //    DB already holds any rows (`remoteByPath.size > 0` or un-receipted
@@ -293,6 +388,7 @@ export async function pushGraphToSpanner(opts: {
     if (toDelete.length >= 1_000) {
       console.log(`Clearing ${toDelete.length.toLocaleString('en-US')} outdated files from the remote codebase knowledge…`);
     }
+    await opts.beforeDelete?.();
     await store.deleteFiles(toDelete);
     tlog(`[push-timing] ${toDelete.length} outdated files removed in ${Date.now() - tDelete}ms`);
   }
@@ -327,7 +423,7 @@ export async function pushGraphToSpanner(opts: {
   // implement AddSplitPoints, and skipping costs only warm-up time.
   let splitPointsAdded = 0;
   const splitEvery = Math.floor(Number(process.env.SPANNERCG_SPLIT_EVERY ?? 500000));
-  if (!trackChangedNodes && splitEvery > 0 && isSingleton) {
+  if (!trackChangedNodes && splitEvery > 0 && leader) {
     try {
       const sampled = raw
         .prepare(
@@ -351,7 +447,7 @@ export async function pushGraphToSpanner(opts: {
   //     small, task #50); hash-verify against the authoritative content hash
   //     and skip on mismatch (a mid-edit race) rather than store a lie.
   const tBodies = Date.now();
-  await pushFileContents(store, projectRoot, myChanged, diff.localByPath, { storeSource });
+  await pushFileContents(store, projectRoot, myChanged, diff.localByPath, { storeSource, git: opts.git });
   tlog(`[push-timing] source bodies stored in ${Date.now() - tBodies}ms`);
 
   // 3. Restore cross-file edges INTO the changed files from UNCHANGED files
@@ -371,19 +467,27 @@ export async function pushGraphToSpanner(opts: {
   //    shards land, and the stamp values are identical across workers.
   if (isSingleton) {
     try { queries.setMetadata('push_dirty_files', '[]'); } catch { /* advisory */ }
-    await stampMetadata(store, queries, projectRoot, [...allChanged, ...removed], { storeSource });
+    await stampMetadata(store, queries, projectRoot, [...allChanged, ...removed], opts);
   }
 
   // filesDeleted reports files REMOVED FROM DISK — a user fact. Changed
   // files' stale remote copies (also in toDelete) are internal bookkeeping
   // and made a plain edit read as "removed 1 file" in the summary.
-  return { filesPushed: myChanged.length, filesDeleted: removed.filter(inMyShard).length, edgesRestored, unchanged, splitPointsAdded };
+  return { ...(patch && {patch}), filesPushed: myChanged.length, filesDeleted: removed.filter(inMyShard).length, edgesRestored, unchanged: unchanged + diff.allChanged.length - allChanged.length, splitPointsAdded };
 }
+
+export type FileBundle = Parameters<SpannerStore['storeFileBundles']>[0][number];
 
 /** Everything the push decides from, computed once. Shared by the
  *  single-process push and the multi-process orchestrator (whose workers
  *  receive explicit path lists and must NOT re-diff per bucket). */
 export interface PushDiff {
+  prior?: (paths: string[]) => FileBundle[] | undefined;
+  stage?: (bundles: FileBundle[]) => void;
+  fanIn?: import('./push-manifest').FanInDelta[];
+  /** Restricted inventory (including deletes). Undefined means a full reconcile. */
+  paths?: readonly string[];
+  dirtySnapshot?: { value: string; updated_at: number };
   localByPath: Map<string, FileRecord>;
   scipHashByPath: Map<string, string>;
   version: string;
@@ -419,6 +523,8 @@ export function computeFingerprint(
     .update(contentHash).update('\0')
     .update(ver ?? '').update('\0')
     .update(scipHash ?? '')
+    // Older registry receipts predate version_ref. Republish SCIP files once.
+    .update(scipHash ? '\0version_ref:1' : '')
     .digest('hex');
 }
 
@@ -427,57 +533,88 @@ export function computeFingerprint(
  *  handle (cheap, no remote round trip) instead of receiving it over IPC. */
 export function localSlabContext(
   raw: RawSqlite,
-  queries: QueryBuilder
+  queries: QueryBuilder,
+  paths?: readonly string[]
 ): Pick<PushDiff, 'localByPath' | 'scipHashByPath' | 'version'> & { localFiles: FileRecord[] } {
-  const localFiles = queries.getAllFiles();
+  const localFiles = paths ? paths.flatMap((p) => queries.getFileByPath(p) ?? []) : queries.getAllFiles();
   const localByPath = new Map(localFiles.map((f) => [f.path, f]));
   let scipHashByPath = new Map<string, string>();
   try {
-    scipHashByPath = new Map(
-      (raw.prepare('SELECT path, scip_doc_hash FROM files WHERE scip_doc_hash IS NOT NULL').all() as Array<{ path: string; scip_doc_hash: string }>)
-        .map((r) => [r.path, r.scip_doc_hash])
-    );
-  } catch { /* pre-migration local db */ }
+    const sql = 'SELECT path, scip_doc_hash FROM files WHERE scip_doc_hash IS NOT NULL' +
+      (paths ? ' AND path IN (SELECT value FROM json_each(?))' : '');
+    const rows = raw.prepare(sql).all(...(paths ? [JSON.stringify(paths)] : [])) as Array<{ path: string; scip_doc_hash: string }>;
+    scipHashByPath = new Map(rows.map((r) => [r.path, r.scip_doc_hash]));
+  } catch (err) {
+    if (paths) throw err; // Only full reconciles support pre-migration databases.
+  }
   return { localFiles, localByPath, scipHashByPath, version: extractorVersion() };
+}
+
+function localFileCount(raw: RawSqlite): number {
+  return Number((raw.prepare('SELECT COUNT(*) AS n FROM files').all() as Array<{ n: number }>)[0]?.n ?? 0);
+}
+
+// Bound both the SQLite journal read and Spanner's array parameters.
+export const MAX_MANIFEST_PATHS = 1_000;
+
+/** A concurrent sync may have added new owners since the plan was taken. */
+export function clearPublishedDirtySet(raw: RawSqlite, diff: PushDiff): void {
+  if (!diff.dirtySnapshot) return;
+  try {
+    raw.prepare(`UPDATE project_metadata SET value='[]', updated_at=?
+      WHERE key='push_dirty_files' AND value=? AND updated_at=?`)
+      .run?.(Date.now(), diff.dirtySnapshot.value, diff.dirtySnapshot.updated_at);
+  } catch { /* replaying a dirty owner is safe */ }
 }
 
 export async function computePushDiff(
   raw: RawSqlite,
   queries: QueryBuilder,
-  store: SpannerStore
+  store: SpannerStore,
+  paths?: readonly string[],
+  owners: readonly string[] = []
 ): Promise<PushDiff> {
-  const { localFiles, localByPath, scipHashByPath, version } = localSlabContext(raw, queries);
+  const [snapshot] = raw.prepare("SELECT value, updated_at FROM project_metadata WHERE key='push_dirty_files'")
+    .all() as { value: string; updated_at: number }[];
+  let recorded: string[] | undefined;
+  try {
+    const dirty = JSON.parse(snapshot?.value ?? '[]');
+    if (Array.isArray(dirty) && dirty.every((p) => typeof p === 'string')) recorded = dirty;
+  } catch { /* malformed queue: fingerprints alone cannot recover edge-only changes */ }
+  if (recorded) recorded = recorded.concat(owners);
+  if (!recorded) paths = undefined;
+  else if (paths) {
+    const candidates = new Set([...paths, ...recorded]);
+    paths = candidates.size <= MAX_MANIFEST_PATHS ? [...candidates].sort() : undefined;
+  }
+  const { localFiles, localByPath, scipHashByPath, version } = localSlabContext(raw, queries, paths);
+  const totalFiles = paths ? localFileCount(raw) : localFiles.length;
   const localFingerprint = (f: FileRecord): string =>
     computeFingerprint(f.contentHash, version, scipHashByPath.get(f.path));
 
-  const remote = await store.getAllFiles();
-  const remoteByPath = new Map(remote.map((f) => [f.path, f]));
-  const removed = remote.filter((f) => !localByPath.has(f.path)).map((f) => f.path);
+  const remoteByPath = paths
+    ? await store.getFilesByPaths(paths)
+    : new Map((await store.getAllFiles()).map((f) => [f.path, f]));
+  const removed = [...remoteByPath.keys()].filter((p) => !localByPath.has(p));
   const changed = localFiles
     .filter((f) => {
       const r = remoteByPath.get(f.path);
       return !r || computeFingerprint(r.contentHash, r.extractorVersion, r.scipDocHash) !== localFingerprint(f);
     })
     .map((f) => f.path);
-  let dirtyExtra: string[] = [];
-  try {
-    const recorded = JSON.parse(queries.getMetadata('push_dirty_files') ?? '[]') as string[];
-    const seen = new Set(changed);
-    dirtyExtra = recorded.filter((f) => {
-      if (!localByPath.has(f) || seen.has(f)) return false;
-      seen.add(f);
-      return true;
-    });
-  } catch { /* no dirty-set recorded */ }
-  const allChanged = [...changed, ...dirtyExtra];
+  const seen = new Set(changed);
+  for (const path of recorded ?? localByPath.keys()) if (localByPath.has(path)) seen.add(path);
+  const allChanged = [...seen];
   return {
+    paths,
+    dirtySnapshot: recorded?.length === 0 ? undefined : snapshot,
     localByPath,
     scipHashByPath,
     version,
     remoteByPath,
     removed,
     allChanged,
-    unchanged: localFiles.length - allChanged.length,
+    unchanged: totalFiles - allChanged.length,
   };
 }
 
@@ -494,15 +631,12 @@ export async function pushFileSlabs(
   raw: RawSqlite,
   store: SpannerStore,
   paths: string[],
-  ctx: Pick<PushDiff, 'localByPath' | 'scipHashByPath' | 'version'>,
+  ctx: Pick<PushDiff, 'localByPath' | 'scipHashByPath' | 'version' | 'stage'>,
   collectNodeIds?: Set<string>,
   beforeSlab?: () => Promise<void>
 ): Promise<void> {
   const SLAB_FILES = Math.max(1, Number(process.env.SPANNERCG_PUSH_FILE_SLAB ?? 2000));
-  const slabNodesStmt = raw.prepare('SELECT rowid AS rid, * FROM nodes WHERE file_path = ? ORDER BY rid');
-  const slabEdgesStmt = raw.prepare(
-    'SELECT e.* FROM edges e JOIN nodes n ON n.id = e.source WHERE n.file_path = ?'
-  );
+  const read = bundleReader(raw, ctx);
   // In-flight visibility: a large push (a build migration re-pushing every
   // SCIP-covered file) runs many minutes with no output between the
   // stale-delete line and the completion line — observed as "stuck" on a
@@ -516,17 +650,10 @@ export async function pushFileSlabs(
       while (nextProgress <= i) nextProgress += progressStep;
     }
     const slabPaths = paths.slice(i, i + SLAB_FILES);
-    const slab = slabPaths.map((p) => {
-      const file = ctx.localByPath.get(p)!;
-      return {
-        file: { ...file, scipDocHash: ctx.scipHashByPath.get(p), extractorVersion: ctx.version },
-        nodes: (slabNodesStmt.all(p) as Array<Record<string, unknown>>).map(sqliteRowToNode),
-        edges: (slabEdgesStmt.all(p) as Array<Record<string, unknown>>).map(sqliteRowToEdge),
-        refs: loadFileRefs(raw, p) as unknown as import('../types').UnresolvedReference[],
-      };
-    });
+    const slab = slabPaths.map(read);
     if (collectNodeIds) for (const b of slab) for (const n of b.nodes) collectNodeIds.add(n.id);
     await store.storeFileBundles(slab);
+    ctx.stage?.(slab);
   }
 }
 
@@ -555,9 +682,14 @@ export async function pushFileContents(
   projectRoot: string,
   paths: string[],
   localByPath: Map<string, FileRecord>,
-  opts?: { storeSource?: boolean }
+  opts?: { storeSource?: boolean; git?: import('../git-source').GitSource }
 ): Promise<void> {
   if (!shouldStoreSource(projectRoot, opts?.storeSource) || paths.length === 0) return;
+  await store.putFileContents(readBodies(projectRoot, paths, localByPath, opts?.git));
+}
+
+function readBodies(projectRoot: string, paths: string[], localByPath: Map<string, FileRecord>, git?: import('../git-source').GitSource) {
+  git?.preload(paths);
   const entries: Array<{ path: string; content: string; contentHash: string }> = [];
   for (const p of paths) {
     const rec = localByPath.get(p);
@@ -566,22 +698,26 @@ export async function pushFileContents(
     // to a checkout-free consumer must never carry out-of-root bytes reached
     // through an in-root symlink escape — that would persist a #527 leak into
     // the shared store. Skip such files (their graph rows still index).
-    const abs = validatePathWithinRoot(projectRoot, p);
+    const abs = git ? p : validatePathWithinRoot(projectRoot, p);
     if (abs === null) continue;
     let text: string;
     try {
-      text = fs.readFileSync(abs, 'utf-8');
-    } catch {
+      text = git ? git.file(p).content : fs.readFileSync(abs, 'utf-8');
+    } catch (err) {
+      if (git) throw err;
       continue; // file gone/unreadable at push time — no body stored
     }
     if (MAX_STORED_CONTENT_BYTES && Buffer.byteLength(text, 'utf8') > MAX_STORED_CONTENT_BYTES) continue;
     // Truthfulness gate: only store bytes that match the hash the graph rows
     // were derived from. Same sha256-over-utf8 as extraction's hashContent.
     const hash = createHash('sha256').update(text).digest('hex');
-    if (hash !== rec.contentHash) continue;
+    if (hash !== rec.contentHash) {
+      if (git) throw Error('Indexed source mismatch for ' + p);
+      continue;
+    }
     entries.push({ path: p, content: text, contentHash: rec.contentHash });
   }
-  await store.putFileContents(entries);
+  return entries;
 }
 
 /** Restore cross-file edges INTO the changed files from UNCHANGED files
@@ -604,9 +740,7 @@ export async function restoreIncomingEdges(
   if (changedNodeIds.size === 0) return 0;
   // Fast path: when every local file is in `changedSet` (e.g. full-repo
   // takeover heal), zero edges can originate outside `changedSet`.
-  const totalFiles = Number(
-    (raw.prepare('SELECT COUNT(*) AS n FROM files').all() as Array<{ n: number }>)[0]?.n ?? 0
-  );
+  const totalFiles = localFileCount(raw);
   if (totalFiles > 0 && changedSet.size >= totalFiles) return 0;
 
   const ids = [...changedNodeIds];
@@ -638,25 +772,52 @@ export async function restoreIncomingEdges(
       incoming.push(sqliteRowToEdge(r));
     }
   }
-  return incoming.length > 0 ? await store.insertEdges(incoming) : 0;
+  return incoming.length > 0 ? await store.insertEdges(incoming, { completeGroups: true }) : 0;
+}
+
+/**
+ * Publish lifecycle metadata, aggregates and the checkpoint in one fenced
+ * transaction. Exceptionally large stamps use the original per-value writes
+ * with a fence check on each. The checkpoint must always be written last.
+ */
+export async function publishPushMetadata(
+  store: SpannerStore, entries: Record<string, string>, jobId: string, fenceKey: string, epoch: number
+): Promise<boolean> {
+  const guard = { key: fenceKey, expect: (cur: string | null) => cur === String(epoch) };
+  const rows = Object.entries(entries);
+  const bytes = rows.reduce((n, [k, v]) => n + Buffer.byteLength(k) + Buffer.byteLength(v) + 256, 0);
+  if (rows.length <= 1_000 && bytes <= 4 * 1024 * 1024) {
+    return store.stampMetadataAtomic({ ...entries, push_manifest_job: jobId }, guard);
+  }
+  for (const [key, value] of rows) {
+    try {
+      if (!await store.stampMetadataAtomic({ [key]: value }, guard)) return false;
+    } catch (err) {
+      if (!key.startsWith('agg_')) throw err; // Advisory aggregates have live fallbacks.
+    }
+  }
+  return store.stampMetadataAtomic({ push_manifest_job: jobId }, guard);
 }
 
 export async function stampMetadata(
-  store: SpannerStore,
+  store: Pick<SpannerStore, 'setMetadata'>,
   queries: QueryBuilder,
   projectRoot: string,
   changedFiles?: string[],
-  opts?: { storeSource?: boolean }
+  opts?: Partial<Parameters<typeof pushGraphToSpanner>[0]>
 ): Promise<void> {
   // Mirror the local lifecycle metadata (index_state, versions, …) so
   // attached clones see the same status surface, then add push provenance.
   for (const [key, value] of Object.entries(queries.getAllMetadata())) {
+    if (key === 'git_revision' || key === 'git_inputs' || key === 'git_frameworks') continue;
+    if (key === 'push_manifest_job' || key.startsWith('writer_epoch:')) continue;
+    if (key === 'push_dirty_files' || key === 'push_dirty_deleted' || key === 'resolution_inputs') continue; // Local work queues.
     await store.setMetadata(key, value);
   }
   await store.setMetadata('schema_version', String(SPANNER_GRAPH_SCHEMA_VERSION));
   await store.setMetadata('indexed_at', String(Date.now()));
   await store.setMetadata('store_source', shouldStoreSource(projectRoot, opts?.storeSource) ? '1' : '0');
-  const head = gitHead(projectRoot);
+  const head = opts?.git?.sha ?? gitHead(projectRoot);
   if (head) await store.setMetadata('indexed_commit_sha', head);
   // Per-graph aggregate constants, precomputed from the LOCAL graph (the
   // reference implementation) so attached readers never run the expensive
@@ -698,6 +859,8 @@ export async function stampMetadata(
   } catch { /* reader falls back to the live aggregate */ }
   try {
     const stats = queries.getStats();
+    try { opts?.onStats?.(stats); } catch { /* the overview falls back to live reads */ }
+
     await store.setMetadata('agg_graph_stats', JSON.stringify(stats));
   } catch { /* ditto */ }
   try {
@@ -705,4 +868,20 @@ export async function stampMetadata(
     // order tie-breaks depend on it, and it is NOT derivable from paths.
     await store.setMetadata('agg_file_order', JSON.stringify(queries.getFileOrderByRowid()));
   } catch { /* shim falls back to the walk-order approximation */ }
+}
+
+function bundleReader(raw: RawSqlite, ctx: Pick<PushDiff, 'localByPath' | 'scipHashByPath' | 'version'>) {
+  const slabNodesStmt = raw.prepare('SELECT rowid AS rid, * FROM nodes WHERE file_path = ? ORDER BY rid');
+  const slabEdgesStmt = raw.prepare(
+    'SELECT e.* FROM edges e JOIN nodes n ON n.id = e.source WHERE n.file_path = ?'
+  );
+  return (p: string) => {
+    const file = ctx.localByPath.get(p)!;
+    return {
+      file: { ...file, scipDocHash: ctx.scipHashByPath.get(p), extractorVersion: ctx.version },
+      nodes: (slabNodesStmt.all(p) as Array<Record<string, unknown>>).map(sqliteRowToNode),
+      edges: (slabEdgesStmt.all(p) as Array<Record<string, unknown>>).map(sqliteRowToEdge),
+      refs: loadFileRefs(raw, p) as unknown as import('../types').UnresolvedReference[],
+    };
+  };
 }

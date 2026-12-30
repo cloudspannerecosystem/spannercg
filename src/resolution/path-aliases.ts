@@ -32,6 +32,7 @@
  */
 
 import * as fs from 'fs';
+import type { GitSource } from '../git-source';
 import * as path from 'path';
 import { logDebug } from '../errors';
 
@@ -118,9 +119,9 @@ interface RawTsconfig {
   };
 }
 
-function readTsconfigLike(filePath: string): RawTsconfig | null {
+function readTsconfigLike(filePath: string, source?: GitSource): RawTsconfig | null {
   try {
-    const raw = fs.readFileSync(filePath, 'utf-8');
+    const raw = source ? source.readFile(path.basename(filePath)) ?? '' : fs.readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(stripJsonc(raw)) as RawTsconfig;
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch (err) {
@@ -150,14 +151,14 @@ function splitWildcard(pattern: string): {
  * Cheap to call repeatedly — caching is the caller's job (the
  * resolver does it via {@link aliasCache}).
  */
-export function loadProjectAliases(projectRoot: string): AliasMap | null {
+export function loadProjectAliases(projectRoot: string, source?: GitSource): AliasMap | null {
   const candidates = ['tsconfig.json', 'jsconfig.json'];
   let raw: RawTsconfig | null = null;
   let usedFile: string | null = null;
   for (const name of candidates) {
     const p = path.join(projectRoot, name);
-    if (fs.existsSync(p)) {
-      raw = readTsconfigLike(p);
+    if (source ? source.fileExists(name) : fs.existsSync(p)) {
+      raw = readTsconfigLike(p, source);
       if (raw) {
         usedFile = name;
         break;

@@ -517,9 +517,20 @@ export class QueryBuilder {
     edges: Edge[];
     refs: UnresolvedReference[];
     file: FileRecord;
-  }): void {
+  }, referencesOnly = false, retainCalls = false): void {
     this.db.transaction(() => {
-      this.insertNodes(bundle.nodes);
+      if (referencesOnly) {
+        // Keep node identity, incoming edges and file order. The publication
+        // journal can then cancel identical outgoing rows and retry records.
+        this.db.prepare('DELETE FROM edges WHERE source IN (SELECT id FROM nodes WHERE file_path=?)').run(bundle.file.path);
+        if (retainCalls) {
+          // A proven call-only edit preserves declaration identities and incoming edges.
+          this.db.prepare("DELETE FROM unresolved_refs WHERE file_path=? AND reference_kind!='calls'").run(bundle.file.path);
+          const move = this.db.prepare('UPDATE nodes SET start_line=?,end_line=?,updated_at=? WHERE id=?');
+          for (const n of bundle.nodes) move.run(n.startLine,n.endLine,n.updatedAt,n.id);
+          this.upsertFile(bundle.file);
+        } else this.db.prepare('DELETE FROM unresolved_refs WHERE file_path=?').run(bundle.file.path);
+      } else this.insertNodes(bundle.nodes);
       if (bundle.edges.length > 0) {
         const rows: unknown[][] = [];
         for (const edge of bundle.edges) {
@@ -541,7 +552,7 @@ export class QueryBuilder {
         );
       }
       if (bundle.refs.length > 0) this.insertUnresolvedRefsBatch(bundle.refs);
-      this.upsertFile(bundle.file);
+      if (!referencesOnly) this.upsertFile(bundle.file);
     })();
   }
 
@@ -2325,6 +2336,32 @@ export class QueryBuilder {
     );
   }
 
+  // The compiler has already decided every call against the new graph.
+  // Keep parked misses outside the cut only on exact ordered tuple equality.
+  // A discrepancy costs a rewrite, never a stale answer.
+  reconcileCalls(file: string, cut: {start:number; oldEnd:number; end:number}, misses: UnresolvedReference[]) {
+    const {start, oldEnd, end} = cut, delta = end - oldEnd;
+    const outside = misses.filter(r => r.line < start || r.line > end);
+    const expected = outside.map(r => [r.fromNodeId,r.referenceName,r.line > end ? r.line-delta : r.line,
+      r.column,null,'typescript','failed',referenceNameTail(r.referenceName)]);
+    return this.db.transaction(() => {
+      const all = "file_path=? AND reference_kind='calls'";
+      const old = this.db.prepare(`SELECT json_group_array(json_array(from_node_id,reference_name,line,col,
+        candidates,language,status,name_tail)) AS rows FROM
+        (SELECT * FROM unresolved_refs WHERE ${all} AND line NOT BETWEEN ? AND ? ORDER BY id)`).get(file,start,oldEnd);
+      const keep = old?.rows === JSON.stringify(expected);
+      if (keep) {
+        this.db.prepare(`DELETE FROM unresolved_refs WHERE ${all} AND line BETWEEN ? AND ?`).run(file,start,oldEnd);
+        if (delta) this.db.prepare(`UPDATE unresolved_refs SET line=line+? WHERE ${all} AND line>?`).run(delta,file,oldEnd);
+      } else this.db.prepare(`DELETE FROM unresolved_refs WHERE ${all}`).run(file);
+      for (const r of misses) if (!keep || r.line >= start && r.line <= end) {
+        this.insertFailedRefRow({from_node_id:r.fromNodeId,reference_name:r.referenceName,reference_kind:'calls',
+          line:r.line,col:r.column,candidates:null,file_path:file,language:'typescript',name_tail:referenceNameTail(r.referenceName)});
+      }
+      return keep ? outside.length : 0;
+    })();
+  }
+
   insertUnresolvedRef(ref: UnresolvedReference): void {
     if (!this.stmts.insertUnresolved) {
       this.stmts.insertUnresolved = this.db.prepare(`
@@ -2742,8 +2779,12 @@ export class QueryBuilder {
    * rationale as resolution's AMBIGUOUS_NAME_CEILING (#999) — and retrying an
    * arbitrary subset would be both wasted work and incoherent coverage.
    */
-  getRetryableFailedReferences(names: string[], perNameCeiling: number = 500): UnresolvedReference[] {
+  getRetryableFailedReferences(names: string[], perNameCeiling: number = 500, compilerCalls = false): UnresolvedReference[] {
     if (names.length === 0) return [];
+
+    // Compiler calls have already been invalidated by dependency, never by
+    // name alone. Leave their persisted misses parked without loading them.
+    const retry = compilerCalls ? " AND (reference_kind = 'calls' AND language IN ('typescript','tsx')) IS NOT TRUE" : '';
 
     // Pass 1: per-tail counts, chunked under the SQLite parameter limit.
     const retryNames: string[] = [];
@@ -2752,7 +2793,7 @@ export class QueryBuilder {
       const placeholders = chunk.map(() => '?').join(',');
       const counts = this.db
         .prepare(
-          `SELECT name_tail, COUNT(*) as count FROM unresolved_refs WHERE status = 'failed' AND name_tail IN (${placeholders}) GROUP BY name_tail`
+          `SELECT name_tail, COUNT(*) as count FROM unresolved_refs WHERE status = 'failed'${retry} AND name_tail IN (${placeholders}) GROUP BY name_tail`
         )
         .all(...chunk) as Array<{ name_tail: string; count: number }>;
       for (const row of counts) {
@@ -2767,7 +2808,7 @@ export class QueryBuilder {
       const chunk = retryNames.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(',');
       const chunkRows = this.db
-        .prepare(`SELECT * FROM unresolved_refs WHERE status = 'failed' AND name_tail IN (${placeholders})`)
+        .prepare(`SELECT * FROM unresolved_refs WHERE status = 'failed'${retry} AND name_tail IN (${placeholders})`)
         .all(...chunk) as UnresolvedRefRow[];
       rows.push(...chunkRows);
     }
@@ -2804,7 +2845,8 @@ export class QueryBuilder {
    * needs them as an explicit dirty set, since their file fingerprints are
    * unchanged and the remote comparison would otherwise skip them.
    */
-  rebindNameMatchedEdges(names: string[], excludeFiles: string[]): {
+  rebindNameMatchedEdges(names: string[], excludeFiles: string[],
+    indexed = process.env.SPANNERCG_INCREMENTAL_RESOLUTION === '1'): {
     rebound: number;
     dirtyFiles: string[];
     /** Exact identities of the deleted stale edges — the stateless writer
@@ -2817,6 +2859,11 @@ export class QueryBuilder {
     if (names.length === 0) return { rebound: 0, dirtyFiles: [], deleted: [] };
     const nameSet = new Set(names);
     const exclude = new Set(excludeFiles);
+    // Build once on the first real population change. SQLite maintains this
+    // local reverse lookup with edge writes, including cascades and rollback.
+    const ref = "CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.refName') END";
+    if (indexed) this.db.exec(`CREATE INDEX IF NOT EXISTS idx_edges_ref_name
+      ON edges(${ref}) WHERE metadata IS NOT NULL AND kind NOT IN ('contains', 'exports')`);
     const rows = this.db.prepare(`
       SELECT e.source, e.target, e.kind, e.metadata, e.line, e.col,
              s.file_path AS source_file, s.language AS source_language
@@ -2824,13 +2871,14 @@ export class QueryBuilder {
       WHERE e.metadata IS NOT NULL
         AND (e.provenance IS NULL OR e.provenance NOT IN ('scip'))
         AND e.kind NOT IN ('contains', 'exports')
+        ${indexed ? `AND (${ref}) IN (SELECT value FROM json_each(?))` : ''}
       ORDER BY e.source, e.target, e.kind
-    `).all() as Array<Record<string, unknown>>;
+    `).all(...(indexed ? [JSON.stringify(names)] : [])) as Array<Record<string, unknown>>;
     let rebound = 0;
     const dirty = new Set<string>();
     const deleted: Array<{ source: string; target: string; kind: string; line: number | null; col: number | null; sourceFile: string }> = [];
     for (const r of rows) {
-      let meta: { refName?: string; resolvedBy?: string; synthesizedBy?: string };
+      let meta: { refName?: string; refKind?: string; resolvedBy?: string; synthesizedBy?: string };
       try { meta = JSON.parse(r.metadata as string); } catch { continue; }
       if (!meta.refName || meta.synthesizedBy) continue;      // bridges re-synthesize separately
       // `imports` edges rebind too (junit5 oracle finding): most are
@@ -2847,7 +2895,7 @@ export class QueryBuilder {
       this.insertUnresolvedRef({
         fromNodeId: r.source as string,
         referenceName: meta.refName,
-        referenceKind: r.kind as never,
+        referenceKind: (meta.refKind ?? r.kind) as never,
         line: (r.line as number | null) ?? 0,
         column: (r.col as number | null) ?? 0,
         filePath: r.source_file as string,

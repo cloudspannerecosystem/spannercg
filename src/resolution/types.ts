@@ -50,7 +50,7 @@ export interface ResolvedRef {
   /** Confidence score (0-1) */
   confidence: number;
   /** How it was resolved */
-  resolvedBy: 'exact-match' | 'import' | 'qualified-name' | 'framework' | 'fuzzy' | 'instance-method' | 'file-path' | 'function-ref';
+  resolvedBy: 'exact-match' | 'import' | 'qualified-name' | 'framework' | 'fuzzy' | 'instance-method' | 'file-path' | 'function-ref' | 'typescript';
 }
 
 /**
@@ -226,7 +226,7 @@ export interface FrameworkResolver {
    * included modules). Unresolved references flow into the normal resolution
    * pipeline; the framework's own `resolve()` is one of the strategies tried.
    */
-  extract?(filePath: string, content: string): FrameworkExtractionResult;
+  extract?(filePath: string, content: string, declarations?: readonly Node[]): FrameworkExtractionResult;
   /**
    * Cross-file finalization pass, called once after all per-file extraction
    * completes (and again on every incremental sync). Used by frameworks where

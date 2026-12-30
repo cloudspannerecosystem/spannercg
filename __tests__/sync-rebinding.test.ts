@@ -24,6 +24,7 @@ import * as os from 'os';
 import { CodeGraph } from '../src';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 import type { QueryBuilder } from '../src/db/queries';
+import type { ExtractionOrchestrator } from '../src/extraction';
 
 beforeAll(async () => {
   await initGrammars();
@@ -154,5 +155,83 @@ describe('sync re-binding invalidation', () => {
     expect(dirty).not.toContain('caller.ts');
     const after = dump(cg).edges.filter((e) => e.includes('caller.ts:run') && e.includes('calls'));
     expect(after.some((e) => e.includes('a_lib.ts:helper'))).toBe(true);
+  });
+});
+
+describe('opt-in incremental resolution and extraction cache', () => {
+  async function fixture(files: Record<string, string>) {
+    vi.stubEnv('SPANNERCG_INCREMENTAL_RESOLUTION', '1');
+    vi.stubEnv('SPANNERCG_EXTRACTION_CACHE', '1');
+    cleanups.push(() => vi.unstubAllEnvs());
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scg-incremental-'));
+    const write = (p: string, data: string) => fs.writeFileSync(path.join(dir, p), data);
+    for (const [p, data] of Object.entries(files)) write(p, data);
+    const cg = await CodeGraph.init(dir, { index: false });
+    cleanups.push(() => { cg.destroy(); fs.rmSync(dir, { recursive: true, force: true }); });
+    expect((await cg.indexAll()).success).toBe(true);
+    const { cacheStats } = (cg as unknown as { orchestrator: ExtractionOrchestrator }).orchestrator;
+    return { cg, dir, write, cacheStats };
+  }
+
+  it('reuses an exact revert, isolates paths and rechecks export-only changes and removals', async () => {
+    const body = 'function helper() { return 1; }\n';
+    const { cg, dir, write, cacheStats } = await fixture({
+      'a.ts': body, 'z.ts': 'export ' + body, 'caller.ts': 'export function run() { helper(); }\n',
+    });
+    const initial = dump(cg);
+    const target = () => dump(cg).edges.find((e) => e.includes('caller.ts:run') && e.includes('calls'));
+    expect(target()).toContain('z.ts:helper');
+    write('a.ts', 'export ' + body);
+    expect((await cg.sync()).changedNames).toContain('helper');
+    expect(target()).toContain('a.ts:helper');
+    expect(cacheStats.hits).toBe(0);
+    write('a.ts', body);
+    await cg.sync();
+    expect(cacheStats.hits).toBe(1);
+    expect(dump(cg)).toEqual(initial);
+    fs.unlinkSync(path.join(dir, 'z.ts'));
+    await cg.sync();
+    expect(target()).toContain('a.ts:helper');
+  });
+
+  it('rejects config-only moves before modifying the graph and rebuilds from cached parses', async () => {
+    const { cg, write, cacheStats } = await fixture({
+      'a.ts': 'export function f() {}\n', 'z.ts': 'export function f() {}\n',
+      'caller.ts': "import {f} from '@lib'; export function run() { f(); }\n",
+      'tsconfig.json': '{"compilerOptions":{"paths":{"@lib":["./a"]}}}',
+    });
+    const before = dump(cg);
+    write('tsconfig.json', '{"compilerOptions":{"paths":{"@lib":["./z"]}}}');
+    await expect(cg.sync()).rejects.toMatchObject({ code: 'SPANNERCG_REBUILD_REQUIRED' });
+    expect(dump(cg)).toEqual(before);
+    cg.clear();
+    await cg.indexAll();
+    expect(cacheStats.hits).toBeGreaterThanOrEqual(3);
+    expect(dump(cg).edges.some((e) => e.includes('caller.ts:run') && e.includes('z.ts:f'))).toBe(true);
+    expect((await cg.sync()).filesModified).toBe(0);
+  });
+
+  it('recovers callers above the historical per-name retry ceiling', async () => {
+    const { cg, dir } = await fixture({
+      'caller.ts': 'export function run() {\n' + '  freshlyAdded();\n'.repeat(501) + '}\n',
+    });
+    fs.writeFileSync(path.join(dir, 'lib.ts'), 'export function freshlyAdded() {}\n');
+    await cg.sync();
+    expect(dump(cg).edges.filter((e) => e.includes('lib.ts:freshlyAdded') && e.includes('calls'))).toHaveLength(501);
+  });
+
+  it('preserves the receiver when several classes in a shifted file define size() (Guava 957506d)', async () => {
+    const body = ['Table', 'Keys', 'Values'].map(name => `class ${name} { int size() { return 1; } }`).join('\n');
+    const { cg, write } = await fixture({
+      'Table.java': body,
+      'Caller.java': 'class Caller { int run(Keys keys) { return keys.size(); } }\n',
+    });
+    const { db } = cg as unknown as { db: import('../src/db').DatabaseConnection };
+    const target = () => db.getDb().prepare(`SELECT n.qualified_name, n.start_line FROM edges e
+      JOIN nodes n ON e.target=n.id WHERE e.kind='calls'`).all();
+    expect(target()).toEqual([{ qualified_name: 'Keys::size', start_line: 2 }]);
+    write('Table.java', '// shifted\n' + body);
+    await cg.sync();
+    expect(target()).toEqual([{ qualified_name: 'Keys::size', start_line: 3 }]);
   });
 });

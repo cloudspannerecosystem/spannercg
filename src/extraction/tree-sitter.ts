@@ -24,7 +24,7 @@ import {
   UnresolvedReference,
 } from '../types';
 import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage } from './grammars';
-import { generateNodeId, getNodeText, getChildByField, getPrecedingDocstring } from './tree-sitter-helpers';
+import { generateNodeId, semanticIds, getNodeText, getChildByField, getPrecedingDocstring } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile } from './generated-detection';
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
@@ -414,6 +414,7 @@ export class TreeSitterExtractor {
   private valueRefScopes: Array<{ id: string; node: SyntaxNode; name: string }> = [];
   private errors: ExtractionError[] = [];
   private extractor: LanguageExtractor | null = null;
+  private readonly ids = semanticIds();
   private nodeStack: string[] = []; // Stack of parent node IDs
   // C/C++ enclosing `namespace ns { … }` names, prepended to every contained
   // symbol's qualifiedName (see visitNode). Prefix-only by design — no
@@ -459,7 +460,7 @@ export class TreeSitterExtractor {
   /**
    * Parse and extract from the source code
    */
-  extract(): ExtractionResult {
+  extract(scope?: ExtractionResult): ExtractionResult {
     const startTime = Date.now();
 
     if (!isLanguageSupported(this.language)) {
@@ -543,7 +544,7 @@ export class TreeSitterExtractor {
 
       // Gate + flush function-as-value candidates (#756) while the file's
       // nodes and import refs are complete and the file node is still pushed.
-      this.flushFnRefCandidates();
+      this.flushFnRefCandidates(scope);
       this.flushValueRefs();
 
       if (packageNodeId) this.nodeStack.pop();
@@ -644,7 +645,7 @@ export class TreeSitterExtractor {
    * is not captured. Same-file registration — the dominant C pattern (static
    * callback + same-file ops struct) — is.
    */
-  private flushFnRefCandidates(): void {
+  private flushFnRefCandidates(scope?: ExtractionResult): void {
     if (this.fnRefCandidates.length === 0) return;
     const candidates = this.fnRefCandidates;
     this.fnRefCandidates = [];
@@ -655,7 +656,7 @@ export class TreeSitterExtractor {
     if (isGeneratedFile(this.filePath)) return;
 
     const definedHere = new Set<string>();
-    for (const n of this.nodes) {
+    for (const n of scope?.nodes ?? this.nodes) {
       if (n.kind === 'function' || n.kind === 'method') definedHere.add(n.name);
       // Python only (#1478): class-as-value is a first-class idiom (DRF
       // get_serializer_class, Meta.model, registry dicts), so same-file CLASS
@@ -678,7 +679,7 @@ export class TreeSitterExtractor {
     // segment — the simple name code uses to reference them.
     const QUALIFIED_IMPORT = /^[A-Za-z_$][A-Za-z0-9_$.\\]*[.\\]([A-Za-z_$][A-Za-z0-9_$]*)$/;
     const importedNames = new Set<string>();
-    for (const r of this.unresolvedReferences) {
+    for (const r of scope?.unresolvedReferences ?? this.unresolvedReferences) {
       if (r.referenceKind !== 'imports') continue;
       if (SIMPLE_NAME.test(r.referenceName)) {
         importedNames.add(r.referenceName);
@@ -1331,8 +1332,6 @@ export class TreeSitterExtractor {
       return null;
     }
 
-    const id = generateNodeId(this.filePath, kind, name, node.startPosition.row + 1);
-
     // Some grammars (e.g. Dart) model a function/method body as a *sibling* of
     // the signature node, so the declaration node's own range is just the
     // signature line. Extend endLine to the resolved body when it sits beyond
@@ -1348,7 +1347,7 @@ export class TreeSitterExtractor {
     }
 
     const newNode: Node = {
-      id,
+      id: '',
       kind,
       name,
       qualifiedName: this.buildQualifiedName(name),
@@ -1361,6 +1360,8 @@ export class TreeSitterExtractor {
       updatedAt: Date.now(),
       ...extra,
     };
+
+    const id = newNode.id = this.ids?.(newNode) ?? generateNodeId(this.filePath, kind, name, newNode.startLine);
 
     // Persist extra symbol-level modifiers (e.g. Kotlin `expect`/`actual`) onto
     // the node's decorators list so the resolver can pair multiplatform
@@ -6756,7 +6757,7 @@ export function extractFromSource(
     for (const fw of applicable) {
       if (!fw.extract) continue;
       try {
-        const fwResult = fw.extract(filePath, source);
+        const fwResult = fw.extract(filePath, source, result.nodes);
         result.nodes.push(...fwResult.nodes);
         result.unresolvedReferences.push(...fwResult.references);
       } catch (err) {
