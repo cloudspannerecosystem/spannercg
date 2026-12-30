@@ -380,10 +380,38 @@ export function loadScipDocuments(
 // ---------------------------------------------------------------------------
 
 /**
+ * Whether a SCIP symbol ends with a `.svelte` module/namespace descriptor
+ * (e.g. ``.../`src/lib/Button.svelte`/`` or ``.../`+page.svelte`/``).
+ */
+function isSvelteModuleSymbol(symbol: string): boolean {
+  return symbol.endsWith('.svelte`/') || symbol.endsWith('.svelte/');
+}
+
+/**
+ * Decode a backtick-quoted SCIP identifier ending at `closeIdx`, unescaping
+ * doubled backticks (`` `` `` → `` ` ``).
+ */
+function readBackticked(symbol: string, closeIdx: number): string | null {
+  let i = closeIdx - 1;
+  while (i >= 0) {
+    if (symbol[i] === '`') {
+      if (i > 0 && symbol[i - 1] === '`') {
+        i -= 2; // escaped literal backtick
+        continue;
+      }
+      return symbol.slice(i + 1, closeIdx).replace(/``/g, '`');
+    }
+    i--;
+  }
+  return null;
+}
+
+/**
  * Last descriptor of a SCIP symbol → its bare name and shape.
  * `okhttp3/Route#equals().` → { name: 'equals', shape: 'method' }
  * `okhttp3/Route#`          → { name: 'Route',  shape: 'type' }
  * `okhttp3/internal/x.`     → { name: 'x',      shape: 'term' }
+ * ``.../`Button.svelte`/``  → { name: 'Button', shape: 'term' }
  * Package descriptors (`okhttp3/`) and `local N` symbols return null.
  */
 export function parseSymbolName(symbol: string): { name: string; shape: 'method' | 'type' | 'term' } | null {
@@ -393,6 +421,7 @@ export function parseSymbolName(symbol: string): { name: string; shape: 'method'
   // (`weird name`), and the scheme/package prefix tokens are irrelevant here.
   let shape: 'method' | 'type' | 'term';
   let nameEnd: number;
+  const svelteModule = isSvelteModuleSymbol(symbol);
   if (symbol.endsWith(').')) {
     shape = 'method';
     nameEnd = symbol.lastIndexOf('(');
@@ -403,18 +432,28 @@ export function parseSymbolName(symbol: string): { name: string; shape: 'method'
   } else if (symbol.endsWith('.')) {
     shape = 'term';
     nameEnd = symbol.length - 1;
+  } else if (svelteModule) {
+    // scip-typescript emits `.svelte` module descriptors as namespaces ending
+    // in `/`; SvelteExtractor models each component as a node at line 1 named
+    // after the file stem (e.g. `Button`, `+page`, `+layout`).
+    shape = 'term';
+    nameEnd = symbol.length - 1;
   } else {
     return null; // package (`/`), parameter, type-parameter, meta …
   }
-  let name: string;
+  let name: string | null;
   if (symbol[nameEnd - 1] === '`') {
-    const open = symbol.lastIndexOf('`', nameEnd - 2);
-    if (open < 0) return null;
-    name = symbol.slice(open + 1, nameEnd - 1);
+    name = readBackticked(symbol, nameEnd - 1);
+    if (name === null) return null;
   } else {
     let start = nameEnd;
-    while (start > 0 && !'/#.`] '.includes(symbol[start - 1]!)) start--;
+    const stops = svelteModule ? '/#`] ' : '/#.`] ';
+    while (start > 0 && !stops.includes(symbol[start - 1]!)) start--;
     name = symbol.slice(start, nameEnd);
+  }
+  if (svelteModule) {
+    const slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+    name = name.slice(slash + 1).replace(/\.svelte$/, '');
   }
   if (!name) return null;
   return { name, shape };
@@ -544,12 +583,16 @@ export function createNodeAtDef(
       const nodes = fileNodes(def.relPath);
       if (!nodes) return null;
       const defLine = def.line + 1; // SCIP is 0-based
+      const svelteModule = isSvelteModuleSymbol(symbol);
       let best: Node | null = null;
       let bestDist = Infinity;
       for (const n of nodes) {
         // Synthetic `file:<relPath>` container nodes are never SCIP symbol
         // definitions (and exceed `symbol_defs.node_id STRING(64)` on deep paths).
         if (n.kind === 'file') continue;
+        // `.svelte/` module descriptors bind only to the component node so a
+        // same-named type or function near line 1 cannot shadow it.
+        if (svelteModule && n.kind !== 'component') continue;
         if (n.name !== parsed.name) continue;
         const dist = Math.abs(n.startLine - defLine);
         if (dist > 2) continue;
