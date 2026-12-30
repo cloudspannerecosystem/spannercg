@@ -33,6 +33,7 @@
  */
 
 import * as fs from 'fs';
+import type { GitSource } from '../git-source';
 import * as path from 'path';
 import { logDebug } from '../errors';
 
@@ -60,13 +61,21 @@ export interface WorkspacePackages {
  * this function itself touches the filesystem, so the resolver memoises it
  * the same way it does {@link loadProjectAliases} / {@link loadGoModule}.
  */
-export function loadWorkspacePackages(projectRoot: string): WorkspacePackages | null {
+const packagesBySnapshot = new WeakMap<GitSource, WorkspacePackages | null>();
+export function loadWorkspacePackages(projectRoot: string, source?: GitSource): WorkspacePackages | null {
+  if (source && packagesBySnapshot.has(source)) return packagesBySnapshot.get(source)!;
+  const packages = scanPackages(projectRoot, source);
+  if (source) packagesBySnapshot.set(source, packages);
+  return packages;
+}
+
+function scanPackages(projectRoot: string, source?: GitSource): WorkspacePackages | null {
   const byName = new Map<string, string>();
 
-  const patterns = readWorkspaceGlobs(projectRoot);
+  const patterns = readWorkspaceGlobs(projectRoot, source);
   for (const pattern of patterns) {
-    for (const dir of expandWorkspaceGlob(projectRoot, pattern)) {
-      const pkgName = readPackageName(path.join(projectRoot, dir));
+    for (const dir of expandWorkspaceGlob(projectRoot, pattern, source)) {
+      const pkgName = readPackageName(dir, projectRoot, source);
       // First declaration wins — workspace patterns are tried in order.
       if (pkgName && !byName.has(pkgName)) byName.set(pkgName, dir);
     }
@@ -78,10 +87,10 @@ export function loadWorkspacePackages(projectRoot: string): WorkspacePackages | 
   // (`import { CartRepository } from "data"`). Same monorepo problem as npm
   // workspaces, different manifest.
   const entryByName = new Map<string, string>();
-  for (const [name, dir] of collectOhpmFileDeps(projectRoot)) {
+  for (const [name, dir] of collectOhpmFileDeps(projectRoot, source)) {
     if (byName.has(name)) continue;
     byName.set(name, dir);
-    const entry = readOhpmMain(projectRoot, dir);
+    const entry = readOhpmMain(projectRoot, dir, source);
     if (entry) entryByName.set(name, entry);
   }
 
@@ -96,12 +105,12 @@ export function loadWorkspacePackages(projectRoot: string): WorkspacePackages | 
  * `main`, normalized to a projectRoot-relative posix path. Null when the
  * manifest or field is missing/escaping.
  */
-function readOhpmMain(projectRoot: string, dirRel: string): string | null {
+function readOhpmMain(projectRoot: string, dirRel: string, source?: GitSource): string | null {
   let parsed: unknown;
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     parsed = require('jsonc-parser').parse(
-      fs.readFileSync(path.join(projectRoot, dirRel, OHPM_MANIFEST), 'utf-8')
+      source ? source.readFile(path.posix.join(dirRel,OHPM_MANIFEST)) ?? '' : fs.readFileSync(path.join(projectRoot, dirRel, OHPM_MANIFEST), 'utf-8')
     );
   } catch {
     return null;
@@ -137,7 +146,7 @@ const OHPM_SKIP_DIRS = new Set([
   'build', 'dist', 'out', 'oh-package-lock.json5',
 ]);
 
-function collectOhpmFileDeps(projectRoot: string): Map<string, string> {
+function collectOhpmFileDeps(projectRoot: string, source?: GitSource): Map<string, string> {
   const byName = new Map<string, string>();
   const ambiguous = new Set<string>();
 
@@ -148,9 +157,9 @@ function collectOhpmFileDeps(projectRoot: string): Map<string, string> {
     if (++visited > OHPM_WALK_DIR_BUDGET) break;
     const abs = path.join(projectRoot, rel);
 
-    let entries: fs.Dirent[];
+    let entries: Pick<fs.Dirent, 'isDirectory'|'name'>[];
     try {
-      entries = fs.readdirSync(abs, { withFileTypes: true });
+      entries = source ? source.list(rel) : fs.readdirSync(abs, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -164,7 +173,7 @@ function collectOhpmFileDeps(projectRoot: string): Map<string, string> {
       }
       if (e.name !== OHPM_MANIFEST) continue;
 
-      const deps = readOhpmFileDeps(path.join(abs, e.name));
+      const deps = readOhpmFileDeps(path.join(abs, e.name), source?.readFile(path.posix.join(rel,e.name)));
       for (const [name, target] of deps) {
         const targetAbs = path.resolve(abs, target);
         const targetRel = path.relative(projectRoot, targetAbs).replace(/\\/g, '/');
@@ -184,14 +193,14 @@ function collectOhpmFileDeps(projectRoot: string): Map<string, string> {
 }
 
 /** Parse one oh-package.json5's dependencies → [name, file-target] pairs. */
-function readOhpmFileDeps(manifestAbs: string): Array<[string, string]> {
+function readOhpmFileDeps(manifestAbs: string, content?: string): Array<[string, string]> {
   const out: Array<[string, string]> = [];
   let parsed: unknown;
   try {
     // JSON5 tolerates comments and trailing commas; jsonc-parser (already a
     // dependency, used by the opencode installer target) handles both.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    parsed = require('jsonc-parser').parse(fs.readFileSync(manifestAbs, 'utf-8'));
+    parsed = require('jsonc-parser').parse(content ?? fs.readFileSync(manifestAbs, 'utf-8'));
   } catch {
     return out;
   }
@@ -238,14 +247,14 @@ export function resolveWorkspaceImport(
 }
 
 /** Read workspace glob patterns from package.json + pnpm-workspace.yaml. */
-function readWorkspaceGlobs(projectRoot: string): string[] {
+function readWorkspaceGlobs(projectRoot: string, source?: GitSource): string[] {
   const out: string[] = [];
 
   // package.json `workspaces` (npm / yarn / bun): array, or Yarn's
   // `{ packages: [...], nohoist: [...] }` object form.
   try {
     const pkg = JSON.parse(
-      fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf-8')
+      source ? source.readFile('package.json') ?? '' : fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf-8')
     );
     const ws = pkg?.workspaces;
     if (Array.isArray(ws)) {
@@ -260,7 +269,7 @@ function readWorkspaceGlobs(projectRoot: string): string[] {
   // pnpm-workspace.yaml `packages:` list. Parsed with a minimal line
   // scanner so we don't pull in a YAML dependency.
   try {
-    const yaml = fs.readFileSync(path.join(projectRoot, 'pnpm-workspace.yaml'), 'utf-8');
+    const yaml = source ? source.readFile('pnpm-workspace.yaml') ?? '' : fs.readFileSync(path.join(projectRoot, 'pnpm-workspace.yaml'), 'utf-8');
     out.push(...parsePnpmPackages(yaml));
   } catch {
     /* no pnpm-workspace.yaml */
@@ -300,16 +309,16 @@ function parsePnpmPackages(yaml: string): string[] {
 }
 
 /** Expand one level of a `packages/*` / `apps/**` glob to member dirs. */
-function expandWorkspaceGlob(projectRoot: string, pattern: string): string[] {
+function expandWorkspaceGlob(projectRoot: string, pattern: string, source?: GitSource): string[] {
   const norm = pattern.replace(/\\/g, '/').replace(/\/+$/, '');
   const star = norm.indexOf('*');
   if (star === -1) return [norm]; // exact directory
 
   // Everything before the wildcard segment is the base to enumerate.
   const base = norm.slice(0, star).replace(/\/+$/, '');
-  let entries: fs.Dirent[];
+  let entries: Pick<fs.Dirent, 'isDirectory'|'name'>[];
   try {
-    entries = fs.readdirSync(path.join(projectRoot, base), { withFileTypes: true });
+    entries = source ? source.list(base) : fs.readdirSync(path.join(projectRoot, base), { withFileTypes: true });
   } catch {
     return [];
   }
@@ -322,9 +331,9 @@ function expandWorkspaceGlob(projectRoot: string, pattern: string): string[] {
 }
 
 /** Read the `name` field from a member directory's package.json. */
-function readPackageName(dirAbs: string): string | null {
+function readPackageName(dir: string, root: string, source?: GitSource): string | null {
   try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(dirAbs, 'package.json'), 'utf-8'));
+    const pkg = JSON.parse(source ? source.readFile(path.posix.join(dir,'package.json')) ?? '' : fs.readFileSync(path.join(root,dir,'package.json'), 'utf-8'));
     return typeof pkg?.name === 'string' && pkg.name ? pkg.name : null;
   } catch {
     return null;

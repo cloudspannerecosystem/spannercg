@@ -18,6 +18,7 @@
  */
 
 import * as fs from 'fs';
+import type { GitSource } from '../git-source';
 import * as path from 'path';
 
 export interface GoModule {
@@ -35,11 +36,11 @@ export interface GoModule {
  * (Go workspaces, monorepos with multiple modules) are not yet resolved —
  * a follow-up if a real repro shows up.
  */
-export function loadGoModule(projectRoot: string): GoModule | null {
+export function loadGoModule(projectRoot: string, source?: GitSource): GoModule | null {
   const goModPath = path.join(projectRoot, 'go.mod');
   let content: string;
   try {
-    content = fs.readFileSync(goModPath, 'utf-8');
+    content = source ? source.readFile('go.mod') ?? '' : fs.readFileSync(goModPath, 'utf-8');
   } catch {
     return null;
   }

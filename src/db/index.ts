@@ -15,6 +15,7 @@
 import { SqliteDatabase, SqliteBackend, createDatabase } from './sqlite-adapter';
 import * as fs from 'fs';
 import * as path from 'path';
+import { Worker } from 'node:worker_threads';
 import { SchemaVersion } from '../types';
 import { runMigrations, getCurrentVersion, CURRENT_SCHEMA_VERSION } from './migrations';
 import { getCodeGraphDir } from '../directory';
@@ -73,6 +74,8 @@ export function resolveWalHealBytes(envVal: string | undefined): number {
   }
   return 64 * 1024 * 1024;
 }
+
+type CheckpointRow = { busy: number; log: number; checkpointed: number };
 
 /**
  * Database connection wrapper with lifecycle management
@@ -565,7 +568,7 @@ export class DatabaseConnection {
    * threads being unavailable — a potentially minutes-long checkpoint must
    * never run inline on the main thread).
    */
-  async checkpointWalPassive(): Promise<{ busy: number; log: number; checkpointed: number } | null> {
+  async checkpointWalPassive(): Promise<CheckpointRow | null> {
     return this.checkpointWal('PASSIVE');
   }
 
@@ -581,7 +584,7 @@ export class DatabaseConnection {
    * than lucky. The worker sets a short busy_timeout so a racing reader
    * degrades this to a no-op (busy=1) instead of a stall.
    */
-  async checkpointWalTruncate(): Promise<{ busy: number; log: number; checkpointed: number } | null> {
+  async checkpointWalTruncate(): Promise<CheckpointRow | null> {
     return this.checkpointWal('TRUNCATE');
   }
 
@@ -631,7 +634,7 @@ export class DatabaseConnection {
     return { healed: afterBytes < beforeBytes, beforeBytes, afterBytes };
   }
 
-  private async checkpointWal(mode: 'PASSIVE' | 'TRUNCATE'): Promise<{ busy: number; log: number; checkpointed: number } | null> {
+  private async checkpointWal(mode: 'PASSIVE' | 'TRUNCATE'): Promise<CheckpointRow | null> {
     if (!this.dbPath || this.dbPath === ':memory:') {
       try {
         const row = this.db.prepare(`PRAGMA wal_checkpoint(${mode})`).get() as Record<string, number> | undefined;
@@ -640,49 +643,7 @@ export class DatabaseConnection {
         return null;
       }
     }
-    try {
-      const { Worker } = await import('node:worker_threads');
-      const workerSource = `
-        const { workerData, parentPort } = require('node:worker_threads');
-        let row = null;
-        let err = null;
-        try {
-          const { DatabaseSync } = require('node:sqlite');
-          const db = new DatabaseSync(workerData.dbPath);
-          const mode = workerData.mode === 'TRUNCATE' ? 'TRUNCATE' : 'PASSIVE';
-          try {
-            if (mode === 'TRUNCATE') db.exec('PRAGMA busy_timeout = 2000');
-            row = db.prepare('PRAGMA wal_checkpoint(' + mode + ')').get();
-          } catch (e) { err = String(e && e.message || e); }
-          try { db.close(); } catch {}
-        } catch (e) { err = err || String(e && e.message || e); }
-        parentPort.postMessage({ row, err });
-      `;
-      return await new Promise((resolve) => {
-        let settled = false;
-        const finish = (row?: Record<string, number> | null): void => {
-          if (settled) return;
-          settled = true;
-          resolve(row ? { busy: Number(row.busy), log: Number(row.log), checkpointed: Number(row.checkpointed) } : null);
-        };
-        try {
-          const worker = new Worker(workerSource, { eval: true, workerData: { dbPath: this.dbPath, mode } });
-          worker.once('message', (m: { row?: Record<string, number> | null; err?: string | null }) => {
-            if (m?.err && process.env.SPANNERCG_WAL_VALVE_DEBUG) {
-              console.error(`[wal-valve] checkpoint worker (${mode}): ${m.err}`);
-            }
-            void worker.terminate();
-            finish(m?.row ?? null);
-          });
-          worker.once('error', () => { void worker.terminate(); finish(null); });
-          worker.once('exit', () => finish(null));
-        } catch {
-          finish(null);
-        }
-      });
-    } catch {
-      return null;
-    }
+    return this.runWalTask(mode);
   }
 
   /**
@@ -729,52 +690,64 @@ export class DatabaseConnection {
       try { this.db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch { /* ignore */ }
       return;
     }
-    await this.runPragmasOffThread(
-      ['PRAGMA analysis_limit=1000', 'PRAGMA optimize', 'PRAGMA wal_checkpoint(PASSIVE)'],
-      // Worker threads unavailable — bounded in-line fallback, no checkpoint.
-      ['PRAGMA analysis_limit=1000', 'PRAGMA optimize']
-    );
+    await this.runWalTask('maintenance');
   }
 
-  /**
-   * Run pragmas on a worker thread against its own connection to this DB
-   * (shared machinery for {@link runMaintenance} and
-   * {@link checkpointWalPassive}). Each pragma is individually best-effort;
-   * the whole call is best-effort. `inlineFallback` (if any) runs on THIS
-   * connection only when worker threads are unavailable — keep it to pragmas
-   * that are safe to run synchronously on the main thread.
-   */
-  private async runPragmasOffThread(pragmas: string[], inlineFallback: string[] = []): Promise<void> {
+  private walWorker?: Worker;
+  private walPending: Array<(row: CheckpointRow | null) => void> = [];
+
+  // Reuse the isolate, never a SQLite handle. Each synchronous pass closes
+  // its own connection before replying, so no lock or busy timeout survives
+  // to the next pass. Worker messages and replies are both FIFO.
+  private async runWalTask(mode: 'PASSIVE' | 'TRUNCATE' | 'maintenance'): Promise<CheckpointRow | null> {
+    if (!this.isOpen()) return null;
     try {
-      const { Worker } = await import('node:worker_threads');
-      const workerSource = `
-        const { workerData, parentPort } = require('node:worker_threads');
-        try {
+      if (!this.walWorker) {
+        const worker = new Worker(`
+          const { parentPort, workerData } = require('node:worker_threads');
           const { DatabaseSync } = require('node:sqlite');
-          const db = new DatabaseSync(workerData.dbPath);
-          for (const p of workerData.pragmas) { try { db.exec(p); } catch {} }
-          try { db.close(); } catch {}
-        } catch {}
-        parentPort.postMessage('done');
-      `;
-      await new Promise<void>((resolve) => {
-        let settled = false;
-        const finish = (): void => {
-          if (!settled) { settled = true; resolve(); }
-        };
-        try {
-          const worker = new Worker(workerSource, { eval: true, workerData: { dbPath: this.dbPath, pragmas } });
-          worker.once('message', () => { void worker.terminate(); finish(); });
-          worker.once('error', () => { void worker.terminate(); finish(); });
-          worker.once('exit', finish);
-        } catch {
-          finish();
-        }
-      });
-    } catch {
-      for (const p of inlineFallback) {
-        try { this.db.exec(p); } catch { /* ignore */ }
+          parentPort.on('message', mode => {
+            let row = null, err;
+            try {
+              const db = new DatabaseSync(workerData.dbPath);
+              try {
+                if (mode === 'maintenance') {
+                  try { db.exec('PRAGMA analysis_limit=1000'); } catch {}
+                  try { db.exec('PRAGMA optimize'); } catch {}
+                }
+                if (mode === 'TRUNCATE') db.exec('PRAGMA busy_timeout = 2000');
+                row = db.prepare(mode === 'TRUNCATE'
+                  ? 'PRAGMA wal_checkpoint(TRUNCATE)' : 'PRAGMA wal_checkpoint(PASSIVE)').get();
+              } finally { db.close(); }
+            } catch (e) { err = String(e); }
+            parentPort.postMessage({ mode, row, err });
+          });
+        `, { eval: true, workerData: { dbPath: this.dbPath } });
+        this.walWorker = worker;
+        worker.on('message', ({ mode, row, err }) => {
+          if (err && process.env.SPANNERCG_WAL_VALVE_DEBUG) {
+            console.error(`[wal-valve] checkpoint worker (${mode}): ${err}`);
+          }
+          this.walPending.shift()?.(row);
+          if (!this.walPending.length) worker.unref();
+        });
+        // A worker error is followed by exit. Settle even queued requests
+        // and allow the next pass to start a fresh worker.
+        worker.once('error', () => { /* best effort */ });
+        worker.once('exit', () => {
+          this.walWorker = undefined;
+          for (const resolve of this.walPending.splice(0)) resolve(null);
+        });
       }
+      this.walWorker.ref();
+      this.walWorker.postMessage(mode);
+      return new Promise(resolve => this.walPending.push(resolve));
+    } catch {
+      // Worker unavailable. Never run a potentially unbounded checkpoint inline.
+      if (mode === 'maintenance') {
+        try { this.db.exec('PRAGMA analysis_limit=1000; PRAGMA optimize'); } catch { /* ignore */ }
+      }
+      return null;
     }
   }
 
@@ -782,6 +755,7 @@ export class DatabaseConnection {
    * Close the database connection
    */
   close(): void {
+    void this.walWorker?.terminate();
     this.db.close();
   }
 

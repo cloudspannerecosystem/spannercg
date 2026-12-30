@@ -18,10 +18,13 @@ CREATE TABLE repos (
   graph_database    STRING(128) NOT NULL,
   languages         ARRAY<STRING(32)>,
   head_sha          STRING(64),
+  segment_root      STRING(64),
   extractor_version STRING(64),
   artifact_policy   STRING(16) NOT NULL DEFAULT ('optional'),
   writer_epoch      INT64 NOT NULL,
   active_job_id     STRING(64),
+  status_summary    STRING(MAX),
+  status_published_at TIMESTAMP OPTIONS (allow_commit_timestamp = true),
   updated_at        TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
 ) PRIMARY KEY (repo_id);
 

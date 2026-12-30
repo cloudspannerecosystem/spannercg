@@ -36,6 +36,7 @@ import { QueryBuilder } from './queries';
 import { SpannerStore, SpannerStoreOptions } from './spanner-store';
 import { serializePushWorkerProfile, toConnectionProfile } from './connection-profile';
 import {
+  clearPublishedDirtySet,
   computePushDiff,
   pushFileSlabs,
   pushFileContents,
@@ -165,6 +166,7 @@ export async function pushGraphToSpannerAuto(opts: {
       };
     }
 
+    await store.setMetadata('push_manifest_job', ''); // Unclaimed writes invalidate the fused writer's checkpoint.
     const rawQ = raw as unknown as Parameters<typeof pushFileSlabs>[0];
     const rowsPlanned = estimateRows(rawQ, allChanged, diff.localByPath.size);
     const plan = planFromEnv(rowsPlanned);
@@ -228,7 +230,7 @@ export async function pushGraphToSpannerAuto(opts: {
       edgesRestored = await restoreIncomingEdges(rawQ, store, changedNodeIds, changedSet);
     }
 
-    try { queries.setMetadata('push_dirty_files', '[]'); } catch { /* advisory */ }
+    clearPublishedDirtySet(raw, diff);
     await stampMetadata(store, queries, projectRoot, undefined, { storeSource });
 
     return {
@@ -296,6 +298,7 @@ async function runBucketedWorkers(
           SPANNERCG_PUSHW_DB: dbPath,
           SPANNERCG_PUSHW_PROFILE: profileJson,
           SPANNERCG_PUSHW_DATABASE: spanner.database,
+          SPANNERCG_PUSHW_REPO_ID: spanner.repoId ?? '',
           SPANNERCG_PUSHW_INDEX: String(i),
           SPANNERCG_BATCHWRITE_CONCURRENCY: String(plan.concurrencyPerWorker),
           SPANNERCG_SPLIT_EVERY: '0', // the parent already pre-split

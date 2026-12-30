@@ -114,7 +114,13 @@ export function compareEdgesCanonical(
   if (a.kind !== b.kind) return a.kind < b.kind ? -1 : 1;
   const ao = other === 'target' ? a.target : a.source;
   const bo = other === 'target' ? b.target : b.source;
-  if (ao !== bo) return ao < bo ? -1 : 1;
+  if (ao !== bo) {
+    // UTF-16 reverses high BMP characters and supplementary characters
+    // relative to the UTF-8 byte order used by SQLite.
+    if (/[\uE000-\uFFFF]/.test(ao) || /[\uE000-\uFFFF]/.test(bo))
+      return Buffer.compare(Buffer.from(ao), Buffer.from(bo));
+    return ao < bo ? -1 : 1;
+  }
   const al = a.line ?? -1;
   const bl = b.line ?? -1;
   if (al !== bl) return al - bl;

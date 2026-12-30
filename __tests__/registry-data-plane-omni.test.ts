@@ -120,6 +120,16 @@ describeOmni('registry data plane against local Omni (invariant-1 suite)', () =>
       expect(found.refs[0]!.repoId).toBe('repoB');
       expect(found.refs[0]!.occCount).toBe(2);
 
+      // Version evidence is independent of the normalized lookup key.
+      const scope = { allowedRepoIds: ['repoB'], limit: 1 };
+      expect(await store.lookupConsumers(UTIL, scope)).toMatchObject({
+        consumers: [{ repoId: 'repoB', filePath: 'b0.ts', occCount: 2, versionRef: '1.0', versionMatch: 'exact' }],
+        next: null,
+      });
+      expect((await store.lookupConsumers(UTIL.replace('1.0', '2.0'), scope)).consumers[0]?.versionMatch).toBe('different');
+      expect((await store.lookupConsumers(UTIL.replace('1.0', '.'), scope)).consumers[0]?.versionMatch).toBe('unknown');
+      expect((await store.lookupConsumers(UTIL, { allowedRepoIds: ['repoA'] })).consumers).toEqual([]);
+
       // (b) Convergence: re-push both → zero work.
       expect((await pushRegistry({ ...ctx(cgA), store, repoId: 'repoA', graphDatabase: 'cg-a' })).filesPushed).toBe(0);
       expect((await pushRegistry({ ...ctx(cgB), store, repoId: 'repoB', graphDatabase: 'cg-b' })).filesPushed).toBe(0);

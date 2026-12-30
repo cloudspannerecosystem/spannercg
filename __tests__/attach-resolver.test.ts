@@ -24,13 +24,14 @@ import {
   resolveRegistryCoords,
   hasAttachIdentity,
   resolveAttachBackend,
+  resolveWriterTarget,
   __clearAttachCachesForTests,
 } from '../src/db/attach-resolver';
 import { isSpannerAttachRoot } from '../src/directory';
 import type { RegistryRepoRow } from '../src/registry/registry-store';
 
 const ENV_KEYS = [
-  'SPANNERCG_REGISTRY_INSTANCE', 'SPANNERCG_REGISTRY_PROJECT', 'SPANNERCG_REGISTRY_DATABASE',
+  'SPANNERCG_REGISTRY_REPO_ID', 'SPANNERCG_REGISTRY_INSTANCE', 'SPANNERCG_REGISTRY_PROJECT', 'SPANNERCG_REGISTRY_DATABASE',
   'SPANNERCG_REGISTRY_ENDPOINT', 'SPANNERCG_SPANNER_BACKEND', 'SPANNERCG_SPANNER_ENDPOINT',
   'SPANNERCG_SPANNER_INSTANCE', 'SPANNERCG_SPANNER_DATABASE', 'SPANNERCG_SPANNER_PROJECT',
   'XDG_CONFIG_HOME', 'APPDATA',
@@ -190,6 +191,33 @@ async function resolveFresh(...args: Parameters<typeof resolveAttachBackend>) {
 }
 
 describe('resolveAttachBackend', () => {
+  it('uses point reads for shared readers and writers and isolates changed checkout identities', async () => {
+    writeMachineConfig({ instance: 'i1' });
+    writeRepoConfig({ repoId: 'acme/app' });
+    let reads = 0;
+    const deps = {
+      getRepo: async (_coords: unknown, id: string) => { reads++; return row(id, 'cg-' + id.split('/').pop()); },
+      listRepos: async () => { throw new Error('should not scan'); },
+    };
+    const cfg = { database: 'cg-app' };
+    for (const res of await Promise.all(Array.from({ length: 10 }, () => resolveAttachBackend(dir, deps)))) {
+      expect(res).toMatchObject({ ok: true, cfg });
+    }
+    expect(reads).toBe(1);
+    expect(await resolveWriterTarget(dir, deps)).toMatchObject({ cfg });
+    expect(reads).toBe(2);
+    fs.writeFileSync(path.join(dir, 'spannercg.json'), JSON.stringify({ repoId: 'acme/other' }));
+    expect(await resolveAttachBackend(dir, deps)).toMatchObject({ cfg: { database: 'cg-other' } });
+  });
+
+  it('never guesses the writer database on an outage', async () => {
+    writeMachineConfig({ instance: 'i1' });
+    writeRepoConfig({ repoId: 'acme/app' });
+    await expect(resolveWriterTarget(dir, { getRepo: async () => { throw new Error('offline'); } })).rejects.toThrow(/offline/);
+    const first = await resolveWriterTarget(dir, { getRepo: async () => null });
+    expect(first?.cfg.database).toBe('cg-acme-app');
+  });
+
   it('short-circuits on the env pin (SPANNERCG_SPANNER_*); a committed spanner block is ignored', async () => {
     // A legacy committed block must NOT resolve — coordinates live off-repo.
     writeRepoConfig({ spanner: { instance: 'i', database: 'd', endpoint: 'localhost:15000' } });
@@ -226,6 +254,23 @@ describe('resolveAttachBackend', () => {
       ok: true, source: 'registry', repoId: 'acme/app',
       cfg: { backend: 'omni', instance: 'default', database: 'cg-acme-app', endpoint: 'localhost:15000', gcpProjectId: 'default' },
     });
+  });
+
+  it('binds both readers and writers to the canonical repo in a shared database', async () => {
+    const env = { SPANNERCG_SPANNER_INSTANCE: 'i', SPANNERCG_SPANNER_DATABASE: 'shared:pool-a' };
+    await expect(resolveWriterTarget(dir, { env })).rejects.toThrow(/repository ID/);
+    await expect(resolveFresh(dir, { env })).rejects.toThrow(/repository ID/);
+    writeRepoConfig({ repoId: 'acme/app' });
+    const cfg = { database: 'shared:pool-a', repoId: 'acme/app' };
+    expect(await resolveWriterTarget(dir, { env })).toMatchObject({ cfg });
+    expect(await resolveFresh(dir, { env })).toMatchObject({ cfg });
+    writeMachineConfig({ instance: 'i' });
+    const deps = { listRepos: async () => [row('acme/app', cfg.database), row('acme/other', cfg.database)] };
+    expect(await resolveFresh(dir, deps)).toMatchObject({ cfg });
+    expect(await resolveWriterTarget(dir, deps)).toMatchObject({ cfg });
+    writeRepoConfig({ repoId: 'ACME/Other' });
+    expect(await resolveAttachBackend(dir, deps)).toMatchObject({ cfg: { ...cfg, repoId: 'acme/other' } });
+    await expect(resolveWriterTarget(dir, { listRepos: async () => { throw new Error('offline'); } })).rejects.toThrow(/offline/);
   });
 
   it('matches case-insensitively only when unambiguous, never fuzzy', async () => {

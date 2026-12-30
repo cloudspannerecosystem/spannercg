@@ -13,7 +13,7 @@
  * `node_id` `STRING(64)` column safety (`T1`, `T2`, `F4(b)`, `F5`).
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { EventEmitter } from 'events';
 import { SpannerStore } from '../src/db/spanner-store';
 import {
@@ -174,7 +174,7 @@ class FakePkSpannerDb {
         if (
           status.code === 0 &&
           this.ambiguousCommitOnUnresolvedRef &&
-          g.mutations[0]?.table === 'unresolved_refs'
+          g.mutations.some(m => m.table === 'unresolved_refs')
         ) {
           this.ambiguousCommitOnUnresolvedRef = false;
           ee.emit('error', Object.assign(new Error('14 UNAVAILABLE: Connection dropped before ack'), { code: 14 }));
@@ -201,6 +201,19 @@ class FakePkSpannerDb {
     return ee as unknown as NodeJS.ReadableStream;
   }
 
+  table(name: string) {
+    return {
+      read: async ({ ranges }: { ranges: { startClosed: string[]; endClosed: string[] }[] }) => {
+        const keys = new Set(ranges.map(({ startClosed, endClosed }) => {
+          expect(startClosed).toEqual(endClosed);
+          return startClosed[0];
+        }));
+        const field = name === 'edges' ? 'target' : 'file_path';
+        return [[...this.tableMap(name).values()].filter(row => keys.has(String(row[field])))];
+      },
+    };
+  }
+
   private purgeDrained = new Set<string>();
 
   async run(opts: { sql: string; params?: Record<string, unknown> }): Promise<[unknown[]]> {
@@ -213,25 +226,6 @@ class FakePkSpannerDb {
         if (paths.has(fp)) distinct.add(fp);
       }
       return [[...distinct].map((file_path) => ({ file_path }))];
-    }
-    if (sql.includes('FROM nodes WHERE file_path IN UNNEST')) {
-      const paths = new Set((opts.params?.paths as string[]) ?? []);
-      const rows = [...this.tableMap('nodes').values()]
-        .filter((r) => paths.has(String(r.file_path)))
-        .map((r) => ({ id: r.id }));
-      return [rows];
-    }
-    if (sql.includes('FROM edges WHERE target IN UNNEST')) {
-      const ids = new Set((opts.params?.ids as string[]) ?? []);
-      const rows = [...this.tableMap('edges').values()].filter((r) => ids.has(String(r.target)));
-      return [rows];
-    }
-    if (sql.includes('FROM unresolved_refs WHERE file_path IN UNNEST')) {
-      const paths = new Set((opts.params?.paths as string[]) ?? []);
-      const rows = [...this.tableMap('unresolved_refs').values()]
-        .filter((r) => paths.has(String(r.file_path)))
-        .map((r) => ({ ref_id: r.ref_id }));
-      return [rows];
     }
     for (const tbl of ['symbol_refs', 'symbol_defs', 'registry_files', 'index_jobs']) {
       if (sql.includes(`FROM ${tbl} WHERE repo_id = @repo LIMIT`)) {
@@ -362,6 +356,7 @@ function sampleGraphBundle(): {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   delete process.env.SPANNERCG_REGISTRY_MAX_GROUP_MODS;
   delete process.env.SPANNERCG_TEST_REGISTRY_FAIL_AFTER;
   delete process.env.SPANNERCG_BATCHWRITE_GROUPS;
@@ -382,11 +377,13 @@ describe('T1: every BatchWrite path emits ONLY idempotent upsert/deleteRows muta
         column: 2,
         sourceFilePath: 'pkg/handler.go',
       },
-    ]);
+    ], {completeGroups: true});
     await graphStore.putFileContents([
       { path: 'pkg/handler.go', content: 'package pkg\n', contentHash: 'abc123' },
     ]);
     await graphStore.deleteFiles(['pkg/handler.go']);
+    expect(fakeDb.tables.get('nodes')!.size).toBe(0);
+    expect(fakeDb.tables.get('unresolved_refs')!.size).toBe(0);
 
     const symA = symbolHash('go:mod:pkg/Alpha#');
     const symB = symbolHash('go:mod:pkg/Beta#');
@@ -445,17 +442,16 @@ describe('T2: PK-table BatchWrite replay, subset retry, and deterministicRefId',
       }),
     ).rejects.toThrow(/code 6.*already exists/);
 
-    // (b) Production `storeFileBundles`: identical ambiguous commit on the first
-    // `unresolved_refs` group resends ONLY uncommitted/unacked groups (`6` acked
-    // node+vocab groups skipped, `3` ref groups sent on attempt 2, with ref#0
-    // already present in the PK table!) and converges with exact count 3!
+    // (b) The lost ack covers all node, vocabulary and ref rows atomically.
     const { fakeDb, graphStore } = makeFakeStores();
     fakeDb.ambiguousCommitOnUnresolvedRef = true;
     const bundle = sampleGraphBundle();
     await graphStore.storeFileBundles([bundle]);
 
-    expect(fakeDb.requests[0]!.length).toBe(9); // 2 nodes + 4 vocab + 3 refs
-    expect(fakeDb.requests[1]!.length).toBe(3); // ONLY the 3 unacknowledged ref groups resent!
+    expect(fakeDb.requests.map(r => r.length)).toEqual([1, 1, 1, 1]);
+    expect(fakeDb.requests[1]![0]).toBe(fakeDb.requests[0]![0]);
+    expect(fakeDb.requests[0]![0]!.mutations.map(m => [m.table, (m.arg as object[]).length]))
+      .toEqual([['nodes', 2], ['name_segment_vocab', 4], ['unresolved_refs', 3]]);
     expect([...(fakeDb.tables.get('unresolved_refs')?.values() ?? [])]).toHaveLength(3);
 
     // Second full push keeps exact count 3 (proving F2 deterministicRefId + dupOrdinal):
@@ -466,15 +462,17 @@ describe('T2: PK-table BatchWrite replay, subset retry, and deterministicRefId',
   it('converges cleanly with exact 1:1 unresolved_refs count under server group replay + mid-stream UNAVAILABLE', async () => {
     const { fakeDb, graphStore } = makeFakeStores();
     fakeDb.replayFirstGroupInServer = true; // would fail with code 6 if `insert` were used!
-    fakeDb.failStreamAfterCommitCount = 3;  // partial commit of first 3 groups in stage1, then UNAVAILABLE
+    vi.stubEnv('SPANNERCG_BATCHWRITE_CONCURRENCY', '1');
+    fakeDb.failStreamAfterCommitCount = 1;
 
     const bundle = sampleGraphBundle();
+    for (let i = 0; i < 1000; i++) bundle.nodes.push({ ...bundle.nodes[0]!, id: 'node-' + i });
     await graphStore.storeFileBundles([bundle]);
 
-    // Verify subset retry: stage1 has 2 nodes + 4 vocab + 3 refs = 9 groups;
-    // attempt 1 committed 3 groups then failed, so attempt 2 sent ONLY 6 groups!
-    expect(fakeDb.requests[0]!.length).toBe(9);
-    expect(fakeDb.requests[1]!.length).toBe(6);
+    // The first packed group committed. Resend only the two unacknowledged groups.
+    expect(fakeDb.requests[0]).toHaveLength(3);
+    expect(fakeDb.requests[1]).toEqual(fakeDb.requests[0]!.slice(1));
+    expect(fakeDb.tables.get('nodes')!.size).toBe(1002);
 
     const refRows = [...(fakeDb.tables.get('unresolved_refs')?.values() ?? [])];
     expect(refRows).toHaveLength(3); // 2 exact-duplicate refs (dupOrdinal 0 & 1) + 1 distinct ref
@@ -483,6 +481,41 @@ describe('T2: PK-table BatchWrite replay, subset retry, and deterministicRefId',
     await graphStore.storeFileBundles([bundle]);
     const refRowsAfterReplay = [...(fakeDb.tables.get('unresolved_refs')?.values() ?? [])];
     expect(refRowsAfterReplay).toHaveLength(3);
+  });
+
+  it('bounds Unicode bytes in packed source groups and never hides a failed write', async () => {
+    const { fakeDb, graphStore } = makeFakeStores();
+    vi.stubEnv('SPANNERCG_BATCHWRITE_MAX_BYTES', '4096');
+    const entries = Array.from({ length: 5 }, (_, i) => ({ path: String(i), content: '界'.repeat(450), contentHash: String(i) }));
+    await graphStore.putFileContents(entries);
+    expect(fakeDb.requests.map(gs => (gs[0]!.mutations[0]!.arg as object[]).length)).toEqual([2, 2, 1]);
+    fakeDb.applyGroup = () => ({ code: 7, message: 'Permission denied' });
+    await expect(graphStore.putFileContents(entries)).rejects.toThrow(/Permission denied/);
+    fakeDb.applyGroup = () => ({ code: 5, message: 'Table not found: file_contents' });
+    await expect(graphStore.putFileContents(entries)).resolves.toBeUndefined();
+    fakeDb.run = async () => { throw Object.assign(new Error('Access denied to file_contents'), { code: 7 }); };
+    await expect(graphStore.getFileContents(['1'])).rejects.toThrow(/Access denied/);
+    fakeDb.run = async () => { throw Object.assign(new Error('Table pool_file_contents not found'), { code: 5 }); };
+    expect(await graphStore.getFileContents(['1'])).toEqual(new Map());
+  });
+
+  it('partitions large stages by key with bounded parallel requests and preserves extraction order', async () => {
+    const { fakeDb, graphStore } = makeFakeStores();
+    vi.stubEnv('SPANNERCG_BATCHWRITE_CONCURRENCY', '2');
+    const bundle = sampleGraphBundle();
+    for (let i = 1200; i > 0; i--) bundle.nodes.push({ ...bundle.nodes[0]!, id: 'node-' + i });
+    const writes = fakeDb.batchWriteAtLeastOnce.bind(fakeDb);
+    let active = 0, peak = 0;
+    fakeDb.batchWriteAtLeastOnce = groups => {
+      peak = Math.max(peak, ++active);
+      return writes(groups).once('end', () => active--);
+    };
+    await graphStore.storeFileBundles([bundle]);
+    expect(peak).toBe(2);
+    expect(fakeDb.requests.map(groups => groups.length)).toEqual([2, 1, 1, 1]);
+    const nodes = [...fakeDb.tables.get('nodes')!.values()];
+    expect(nodes.map(n => n.id)).toEqual(bundle.nodes.map(n => n.id).sort());
+    for (const n of nodes) expect(bundle.nodes[Number(n.file_seq)]!.id).toBe(n.id);
   });
 
   it('deterministicRefId produces RFC 9562 UUIDv8 keys sensitive to dupOrdinal and unclamped names', () => {

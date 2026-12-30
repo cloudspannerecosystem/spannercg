@@ -133,7 +133,7 @@ function timelineStrip(repo: RepoSummary): string {
     + `${esc(job.kind)} · ${esc(job.targetShaShort)}${dur}${job.worker ? ` · ${esc(job.worker)}` : ''}</div>${when}${err}`;
 }
 
-function repoCard(repo: RepoSummary): string {
+export function repoCard(repo: RepoSummary, expanded = false): string {
   const { identity: id, freshness: fr, scale: sc, quality: ql, shape: sh } = repo;
   const langs = id.languages.length ? id.languages.join(', ') : '—';
   const verified = pctLabel(ql.compilerVerifiedPct);
@@ -165,7 +165,7 @@ function repoCard(repo: RepoSummary): string {
     unresolved = `<div class="detail-row">${label}<span class="detail-v">${value}</span></div>`;
   }
 
-  return `<article class="card card-${repo.status}">
+  const header = `<article class="card card-${repo.status}">
   <header class="card-head">
     <div class="card-title">
       <span class="status-dot dot-${repo.status}"></span>
@@ -179,10 +179,15 @@ function repoCard(repo: RepoSummary): string {
     ${metric(countLabel(sc.edges), 'relationships')}
     ${metric(countLabel(sc.files), 'files')}
     ${metric(verified, 'SCIP-covered relationships', { emphasis: true, tip: 'Of the call and reference relationships — the only kinds a compiler index produces — the share covered by the SCIP index rather than inferred from syntax. Structural edges (containment, imports, inheritance) are excluded: SCIP never emits them, so counting them would only understate coverage.' })}
-    ${metric(resolved, 'refs resolved')}
-  </div>
+    ${repo.overviewOnly ? '' : metric(resolved, 'refs resolved')}
+  </div>`;
+  if (repo.overviewOnly) {
+    return `${header}<details class="card-detail" data-repo="${esc(id.repoId)}">
+      <summary>Details</summary><span class="muted">Loading…</span></details></article>`;
+  }
+  return `${header}
   ${provenanceBar(ql.edgesByProvenance)}
-  <details class="card-detail">
+  <details class="card-detail"${expanded ? ' open' : ''}>
     <summary>Details</summary>
     <div class="detail-grid">
       <div class="detail-col">
@@ -404,7 +409,7 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
   });
 
   const cards = sortedRepos.length
-    ? `<div class="cards">${sortedRepos.map(repoCard).join('\n')}</div>`
+    ? `<div class="cards">${sortedRepos.map((r) => repoCard(r)).join('\n')}</div>`
     : `<div class="empty">No repositories indexed on this instance yet.<br>`
       + `Run <span class="mono">spannercg index</span> from a project to onboard it.</div>`;
 
@@ -453,6 +458,19 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
 
   const liveJs = opts.live ? `<script>
   (function(){
+    document.addEventListener('toggle', async function(event){
+      var d=event.target;
+      if(!d.open || !d.dataset.repo || d.dataset.loading) return;
+      d.dataset.loading='1';
+      try{
+        var response=await fetch('/api/detail?repo='+encodeURIComponent(d.dataset.repo));
+        if(!response.ok) throw Error();
+        var card=await response.text();
+        if(d.open) d.closest('article').outerHTML=card;
+      }catch(e){
+        d.querySelector('span').textContent='Could not load details. Close and reopen to retry.';
+      }finally{delete d.dataset.loading;}
+    },true);
     // Reload only when the MEANINGFUL state changes (a repo's status, size, or
     // its latest job) — never on the snapshot timestamp or a ticking heartbeat,
     // so an open Details panel and the scroll position survive a quiet poll.
@@ -460,7 +478,7 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
       return (d.repos||[]).map(function(r){
         var j=(r.jobs&&r.jobs[0])||{};
         return [r.identity.repoId,r.status,r.scale.nodes,r.scale.edges,r.scale.files,
-          r.freshness.headShaShort,j.jobId,j.state].join(':');
+          r.freshness.headShaFull,r.freshness.indexedAtMs,j.jobId,j.state].join(':');
       }).join('|')+'#'+d.instance.repoCount;
     }
     var cur=null;
@@ -536,15 +554,24 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
 
     // Repo-aware placeholder: suggest a symbol people in THIS repo actually
     // use a lot, instead of a fixed example from some other codebase.
+    var selection=0;
     async function loadHint(){
+      var selected=selection;
       try{
         var res=await fetch('/api/hint?repo='+encodeURIComponent(r.value),{cache:'no-store'});
         var j=await res.json();
+        if(selected!==selection) return;
         q.placeholder='Search a symbol'+(j.symbol?' \\u2014 e.g. '+j.symbol:'\\u2026');
       }catch(e){}
     }
-    loadHint();
-    r.addEventListener('change',loadHint);
+    // Loading the overview alone should not open a graph for a search hint.
+    q.addEventListener('focus',loadHint,{once:true});
+    r.addEventListener('change',function(){
+      selection++; acSeq++; clearTimeout(acTimer); acHide();
+      lastSym=''; shown=total=0; G=null; go.disabled=false;
+      p.hidden=more.hidden=true; o.innerHTML=xgw.innerHTML=s.textContent=xgn.textContent='';
+      closeModal(); showTab('r'); q.placeholder='Search a symbol…'; loadHint();
+    });
 
     // ---- syntax-aware line rendering (tiny heuristic tokenizer) ----
     var KW={};
@@ -648,6 +675,7 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
       return res.json();
     }
     async function run(){
+      var selected=selection;
       var sym=q.value.trim(); if(!sym) return;
       acHide();
       go.disabled=true; p.hidden=false;
@@ -656,6 +684,7 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
       var t0=Date.now();
       try{
         var j=await fetchPage(sym,0);
+        if(selected!==selection) return;
         if(j.error){ s.textContent=j.error; return; }
         lastSym=j.symbol; shown=j.files.length; total=j.totalFiles;
         s.textContent=header(j,((Date.now()-t0)/1000).toFixed(1));
@@ -668,17 +697,19 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
           o.innerHTML='<div class="muted cs-none">No occurrences found'+(j.sourceUnavailable?' \\u2014 stored source is unavailable for this repo':'')+'.</div>';
         }
         updateMore();
-      }catch(e){ s.textContent='search failed: '+e; }
-      finally{ go.disabled=false; }
+      }catch(e){ if(selected!==selection) return; s.textContent='search failed: '+e; }
+      finally{ if(selected===selection) go.disabled=false; }
     }
     more.addEventListener('click',async function(){
+      var selected=selection;
       if(more.disabled||!lastSym) return;
       more.disabled=true; more.textContent='loading\\u2026';
       try{
         var j=await fetchPage(lastSym,shown);
+        if(selected!==selection) return;
         if(!j.error&&j.files){ o.insertAdjacentHTML('beforeend',filesHtml(j.files,lastSym)); shown+=j.files.length; total=j.totalFiles; }
       }catch(e){}
-      updateMore();
+      if(selected===selection) updateMore();
     });
     // Native form submit: Enter in the input and the button both land here.
     f.addEventListener('submit',function(e){ e.preventDefault(); run(); });
@@ -690,11 +721,13 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
     mb.addEventListener('click',function(e){ if(e.target===mb) closeModal(); });
     document.addEventListener('keydown',function(e){ if(e.key==='Escape'&&!mb.hidden) closeModal(); });
     async function openFile(path,line){
+      var selected=selection;
       mb.hidden=false; mpath.textContent=path;
       mbody.innerHTML='<div class="muted cs-none">loading\\u2026</div>';
       try{
         var res=await fetch('/api/file?repo='+encodeURIComponent(r.value)+'&path='+encodeURIComponent(path)+'&q='+encodeURIComponent(lastSym),{cache:'no-store'});
         var j=await res.json();
+        if(selected!==selection) return;
         if(j.error||j.content==null){
           mbody.innerHTML='<div class="muted cs-none">'+escHtml(j.error||'No stored source for this file.')+'</div>';
           return;
@@ -711,7 +744,7 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
         if(lines.length>cap||j.truncated) rows+='<div class="muted cs-none">\\u2026 truncated</div>';
         mbody.innerHTML=rows;
         if(line){ var el=document.getElementById('fl-'+line); if(el){ el.scrollIntoView({block:'center'}); el.classList.add('cs-jump'); } }
-      }catch(e){ mbody.innerHTML='<div class="muted cs-none">failed: '+escHtml(String(e))+'</div>'; }
+      }catch(e){ if(selected!==selection) return; mbody.innerHTML='<div class="muted cs-none">failed: '+escHtml(String(e))+'</div>'; }
     }
     // Click a file name or any snippet block to open the viewer at that spot.
     o.addEventListener('click',function(e){
@@ -785,12 +818,14 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
       G.expanded[pid]=true;
     }
     async function ensureGraph(){
+      var selected=selection;
       if(!lastSym){ xgn.textContent='Run a search first.'; return; }
       if(G&&G.sym===lastSym&&G.repo===r.value) return;
       xgn.textContent=''; xgw.innerHTML='<div class="muted cs-none">building graph\\u2026</div>';
       try{
         var res=await fetch('/api/graph?repo='+encodeURIComponent(r.value)+'&q='+encodeURIComponent(lastSym),{cache:'no-store'});
         var j=await res.json();
+        if(selected!==selection) return;
         if(j.error){ xgw.innerHTML='<div class="muted cs-none">'+escHtml(j.error)+'</div>'; G=null; return; }
         G={mode:j.mode,sym:j.root.name,repo:r.value,rootId:j.root.id,nodes:{},kids:{},fp:{},extra:[],expanded:{}};
         G.nodes[j.root.id]={id:j.root.id,name:j.root.name,fqn:j.root.qualifiedName,path:j.root.filePath,
@@ -813,7 +848,7 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
         }
         draw();
         GFIT=true; fitZoom(); // default: everything visible; zoom is the user's from there
-      }catch(e){ xgw.innerHTML='<div class="muted cs-none">graph failed: '+escHtml(String(e))+'</div>'; G=null; }
+      }catch(e){ if(selected!==selection) return; xgw.innerHTML='<div class="muted cs-none">graph failed: '+escHtml(String(e))+'</div>'; G=null; }
     }
     var GW=250, GH=48, GHF=40, GAPX=90, GAPY=14, GPAD=16;
     function draw(){
@@ -868,9 +903,11 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
       xgw.innerHTML=s;
     }
     async function expandNode(id){
+      var selected=selection;
       try{
         var res=await fetch('/api/graph?repo='+encodeURIComponent(G.repo)+'&id='+encodeURIComponent(id),{cache:'no-store'});
         var j=await res.json();
+        if(selected!==selection) return;
         if(j.error){ xgn.textContent=j.error; return; }
         if(j.recursive) G.nodes[id].recursive=true;
         if(!j.callers.length&&!j.recursive){ G.expanded[id]=true; G.nodes[id].noCallers=true; xgn.textContent='No callers found for '+G.nodes[id].name+'.'; draw(); return; }
@@ -879,7 +916,7 @@ export function renderPortal(data: PortalData, opts: { live?: boolean; search?: 
         var sl=xgw.scrollLeft, st=xgw.scrollTop; // keep the user's viewport + zoom
         draw();
         xgw.scrollLeft=sl; xgw.scrollTop=st;
-      }catch(e){ xgn.textContent='expand failed: '+e; }
+      }catch(e){ if(selected!==selection) return; xgn.textContent='expand failed: '+e; }
     }
     xgw.addEventListener('click',function(e){
       hideMenu();

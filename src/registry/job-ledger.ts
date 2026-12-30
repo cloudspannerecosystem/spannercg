@@ -20,20 +20,29 @@
  * every remote write happens inside the claimed window. The platform runner
  * will claim before cloning, per §4.6.
  */
+import { releaseTransaction } from '../db/spanner-client';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 import type { RegistryStore } from './registry-store';
+import type { RegistryReceipts } from './registry-push';
+import type { SpannerRwTransaction } from '../db/spanner-store';
 
 export interface JobHandle {
   repoId: string;
   jobId: string;
   epoch: number;
   ttlMs: number;
+  supportsSummary?: boolean;
+  /** Undefined for row writers, null for the first snapshot. */
+  segmentRoot?: string | null;
 }
 
 export type ClaimResult =
-  | { claimed: true; handle: JobHandle; adopted: boolean; plannedHeal: string[] }
+  | { claimed: true; handle: JobHandle; adopted: boolean; plannedHeal: string[]; planned?: boolean }
   | { claimed: false; reason: 'writer-active' | 'artifact-required' };
+
+// Reserved non-UUID marker. A shared purge spans multiple transactions.
+export const SHARED_PURGE = 'purging-shared-graph';
 
 export const DEFAULT_JOB_TTL_MS = 300_000;
 
@@ -62,6 +71,10 @@ export class JobLedger {
     kind: 'index' | 'sync';
     targetSha: string | null;
     artifactCarried: boolean;
+    expected?: { database: string; head: string | null };
+    /** Complete recovery plan for a specific next epoch, subject to graph-side validation. */
+    plan?: { epoch: number; paths: string[] };
+    segments?: boolean;
     artifactUri?: string;
     corpusHash?: string;
   }): Promise<ClaimResult> {
@@ -69,19 +82,36 @@ export class JobLedger {
     const ttlMs = this.ttlMs;
     return this.store.runTransaction<ClaimResult>(async (txn) => {
       const [repoRows] = await txn.run({
-        sql: `SELECT writer_epoch, active_job_id, head_sha, artifact_policy,
-                     CURRENT_TIMESTAMP() AS now FROM repos WHERE repo_id = @repo`,
+        sql: `SELECT r.*, CURRENT_TIMESTAMP() AS now FROM repos r WHERE r.repo_id = @repo`,
         params: { repo: repoId },
         json: true,
       });
       const repo = repoRows[0] as
-        | { writer_epoch: number; active_job_id: string | null; head_sha: string | null; artifact_policy: string; now: string }
+        | { segment_root?: string | null; graph_database: string; writer_epoch: number; active_job_id: string | null; head_sha: string | null; artifact_policy: string; now: string }
         | undefined;
-      if (!repo) { txn.end(); throw new Error(`repo '${repoId}' is not registered (ensureRepo first)`); }
+      if (!repo) { await releaseTransaction(txn); throw new Error(`repo '${repoId}' is not registered (ensureRepo first)`); }
+
+      if (opts.expected && (repo.graph_database !== opts.expected.database || repo.head_sha !== opts.expected.head)) {
+        await releaseTransaction(txn);
+        throw new Error('Repository changed before the writer claim. Retry the push.');
+      }
+      if (repo.active_job_id === SHARED_PURGE) {
+        await releaseTransaction(txn);
+        return { claimed: false, reason: 'writer-active' };
+      }
+
+      if (opts.segments ? !('segment_root' in repo) || (!!repo.head_sha !== !!repo.segment_root) : !!repo.segment_root) {
+        await releaseTransaction(txn);
+        throw Error('Incompatible segment format. Use a fresh scope with the segment schema.');
+      }
+      const segmentRoot = opts.segments ? repo.segment_root : undefined;
+
+      // Older registries can still publish without the optional status columns.
+      const supportsSummary = 'status_summary' in repo && 'status_published_at' in repo;
 
       // Guards before any write (§4.6 creation).
       if (repo.artifact_policy === 'required' && !artifactCarried) {
-        txn.end();
+        await releaseTransaction(txn);
         return { claimed: false, reason: 'artifact-required' };
       }
       // NOTE on F16 (older-sha refusal): the registry cannot ORDER git shas
@@ -108,13 +138,13 @@ export class JobLedger {
           if (fresh) {
             if (repo.active_job_id === jobId) {
               // §4.1 2a: our own ambiguous claim landed — adopt it.
-              txn.end();
+              await releaseTransaction(txn);
               return {
                 claimed: true, adopted: true, plannedHeal: [],
-                handle: { repoId, jobId, epoch: Number(active!.epoch), ttlMs },
+                handle: { repoId, jobId, epoch: Number(active!.epoch), ttlMs, supportsSummary, ...(opts.segments && {segmentRoot}) },
               };
             }
-            txn.end();
+            await releaseTransaction(txn);
             return { claimed: false, reason: 'writer-active' };
           }
           // Stale: take over. Mark ABANDONED + event; collect its plan.
@@ -137,29 +167,35 @@ export class JobLedger {
       }
 
       const epoch = Number(repo.writer_epoch) + 1;
+      const handle = { repoId, jobId, epoch, ttlMs, supportsSummary, ...(opts.segments && {segmentRoot}) };
+      // A takeover or intervening claim invalidates the precomputed plan.
+      // Immutable staging cannot dirty a previously published file.
+      const paths = opts.segments ? [] : !repo.active_job_id && opts.plan?.epoch === epoch && opts.plan.paths.length <= 1_000
+        ? opts.plan.paths : undefined;
       txn.insert('index_jobs', {
         repo_id: repoId, job_id: jobId, epoch, kind,
         target_sha: targetSha ?? '', corpus_hash: corpusHash ?? null,
-        state: 'PENDING', artifact_uri: artifactUri ?? null,
+        state: paths ? 'PUSH_GRAPH' : 'PENDING', artifact_uri: artifactUri ?? null,
         worker: `${os.hostname()}:pid${process.pid}`,
         heartbeat_at: 'spanner.commit_timestamp()', // NEVER null (§4.1: F14)
         created_at: 'spanner.commit_timestamp()',
       });
-      txn.insert('job_events', {
-        repo_id: repoId, job_id: jobId, seq: 1,
-        at_time: 'spanner.commit_timestamp()', from_state: null, to_state: 'PENDING', detail: kind,
-      });
+      this.recordEvent(txn, handle, 1, null, 'PENDING', kind);
+      if (paths) {
+        this.writePlan(txn, handle, paths, 0);
+        this.recordEvent(txn, handle, 2, 'PENDING', 'PUSH_GRAPH', `planned ${paths.length}`);
+      }
       txn.update('repos', {
         repo_id: repoId, writer_epoch: epoch, active_job_id: jobId,
         updated_at: 'spanner.commit_timestamp()',
       });
       await txn.commit();
-      return { claimed: true, adopted: false, plannedHeal, handle: { repoId, jobId, epoch, ttlMs } };
+      return { claimed: true, adopted: false, plannedHeal, handle, planned: !!paths };
     });
   }
 
   private async nextEventSeq(
-    txn: import('../db/spanner-store').SpannerRwTransaction,
+    txn: SpannerRwTransaction,
     repoId: string,
     jobId: string
   ): Promise<number> {
@@ -176,23 +212,27 @@ export class JobLedger {
   private async predicated(
     handle: JobHandle,
     expectState: string | string[],
-    mutate: (txn: import('../db/spanner-store').SpannerRwTransaction, currentState: string) => Promise<void>
+    mutate: (txn: SpannerRwTransaction, currentState: string, seq: number, policy: string) => void
   ): Promise<boolean> {
+    // Fetch the next event sequence under the same locks. Bind both keys to
+    // avoid scanning the catalog on every fence check at large repo counts.
     const expected = Array.isArray(expectState) ? expectState : [expectState];
     return this.store.runTransaction<boolean>(async (txn) => {
       const [rows] = await txn.run({
-        sql: `SELECT j.state AS state, j.epoch AS epoch, r.writer_epoch AS writer_epoch
+        sql: `SELECT j.state AS state, j.epoch AS epoch, r.writer_epoch AS writer_epoch,
+                     r.artifact_policy, (SELECT COALESCE(MAX(seq), 0) + 1 FROM job_events
+                                         WHERE repo_id = @repo AND job_id = @job) AS next_seq
               FROM index_jobs j JOIN repos r ON r.repo_id = j.repo_id
-              WHERE j.repo_id = @repo AND j.job_id = @job`,
+              WHERE j.repo_id = @repo AND j.job_id = @job AND r.repo_id = @repo AND r.active_job_id = @job`,
         params: { repo: handle.repoId, job: handle.jobId },
         json: true,
       });
-      const row = rows[0] as { state: string; epoch: number; writer_epoch: number } | undefined;
+      const row = rows[0] as { state: string; epoch: number; writer_epoch: number; next_seq: number; artifact_policy: string } | undefined;
       if (!row || Number(row.epoch) !== handle.epoch || Number(row.writer_epoch) !== handle.epoch || !expected.includes(row.state)) {
-        txn.end();
+        await releaseTransaction(txn);
         return false;
       }
-      await mutate(txn, row.state);
+      mutate(txn, row.state, Number(row.next_seq), row.artifact_policy);
       await txn.commit();
       return true;
     });
@@ -210,12 +250,12 @@ export class JobLedger {
    *  success so heartbeats and the commit point stay coherent. */
   async fastForwardEpoch(handle: JobHandle, toEpoch: number): Promise<boolean> {
     if (toEpoch <= handle.epoch) return true;
-    const ok = await this.predicated(handle, ['PENDING', 'PUSH_GRAPH', 'PUSH_REGISTRY'], async (txn, current) => {
+    const ok = await this.predicated(handle, ['PENDING', 'PUSH_GRAPH', 'PUSH_REGISTRY'], (txn, current, seq) => {
       txn.update('index_jobs', { repo_id: handle.repoId, job_id: handle.jobId, epoch: toEpoch });
       txn.update('repos', { repo_id: handle.repoId, writer_epoch: toEpoch, updated_at: 'spanner.commit_timestamp()' });
       txn.insert('job_events', {
         repo_id: handle.repoId, job_id: handle.jobId,
-        seq: await this.nextEventSeq(txn, handle.repoId, handle.jobId),
+        seq,
         at_time: 'spanner.commit_timestamp()', from_state: current, to_state: current,
         detail: `epoch fast-forward ${handle.epoch} → ${toEpoch} over a stale graph fence`,
       });
@@ -224,16 +264,22 @@ export class JobLedger {
     return ok;
   }
 
+  private recordTransition(txn: SpannerRwTransaction, handle: JobHandle, seq: number, from: string, to: string, detail?: string): void {
+    txn.update('index_jobs', { repo_id: handle.repoId, job_id: handle.jobId, state: to });
+    this.recordEvent(txn, handle, seq, from, to, detail);
+  }
+
+  private recordEvent(txn: SpannerRwTransaction, handle: JobHandle, seq: number, from: string | null, to: string, detail?: string): void {
+    txn.insert('job_events', {
+      repo_id: handle.repoId, job_id: handle.jobId, seq,
+      at_time: 'spanner.commit_timestamp()', from_state: from, to_state: to, detail: detail ?? null,
+    });
+  }
+
   /** Stage transition + event, predicated (§4.1 step 5). */
   async transition(handle: JobHandle, from: string | string[], to: string, detail?: string): Promise<boolean> {
-    return this.predicated(handle, from, async (txn, current) => {
-      txn.update('index_jobs', { repo_id: handle.repoId, job_id: handle.jobId, state: to });
-      txn.insert('job_events', {
-        repo_id: handle.repoId, job_id: handle.jobId,
-        seq: await this.nextEventSeq(txn, handle.repoId, handle.jobId),
-        at_time: 'spanner.commit_timestamp()', from_state: current, to_state: to, detail: detail ?? null,
-      });
-    });
+    return this.predicated(handle, from, (txn, current, seq) =>
+      this.recordTransition(txn, handle, seq, current, to, detail));
   }
 
   /** Heartbeat, predicated like everything else — a zombie's beat bounces. */
@@ -241,7 +287,7 @@ export class JobLedger {
     return this.predicated(
       handle,
       ['PENDING', 'HYDRATING', 'EXTRACTING', 'RESOLVING', 'PUSH_GRAPH', 'PUSH_REGISTRY'],
-      async (txn) => {
+      (txn) => {
         txn.update('index_jobs', {
           repo_id: handle.repoId, job_id: handle.jobId, heartbeat_at: 'spanner.commit_timestamp()',
         });
@@ -249,31 +295,22 @@ export class JobLedger {
     );
   }
 
-  /** Persist the blast-radius plan. MUST complete before the transition to
-   *  PUSH_GRAPH (§4.6): state < PUSH_GRAPH proves no graph data was written,
-   *  so a half-written plan is safely ignorable by a successor. */
-  async persistPlannedFiles(handle: JobHandle, paths: string[]): Promise<boolean> {
-    // Idempotent by seq; small enough for chunked transactions (a plan is
-    // paths only — the IntelliJ worst case is ~84K short rows).
-    for (let i = 0; i < paths.length; i += 2000) {
+  private writePlan(txn: SpannerRwTransaction, handle: JobHandle, paths: string[], offset: number): void {
+    if (paths.length) txn.upsert('job_planned_files', paths.map((file_path, k) => ({
+      repo_id: handle.repoId, job_id: handle.jobId, seq: offset + k, file_path,
+    })));
+  }
+
+  /** Earlier chunks commit in PENDING. Atomically publishing the final
+   *  chunk and PUSH_GRAPH keeps a partial plan invisible to graph writers. */
+  async persistPlannedFiles(handle: JobHandle, paths: string[], startGraph = false): Promise<boolean> {
+    for (let i = 0; i < paths.length || (startGraph && i === 0); i += 2000) {
       const chunk = paths.slice(i, i + 2000);
-      const ok = await this.store.runTransaction<boolean>(async (txn) => {
-        const [rows] = await txn.run({
-          sql: `SELECT j.epoch AS epoch, r.writer_epoch AS writer_epoch FROM index_jobs j
-                JOIN repos r ON r.repo_id = j.repo_id WHERE j.repo_id = @repo AND j.job_id = @job`,
-          params: { repo: handle.repoId, job: handle.jobId },
-          json: true,
-        });
-        const row = rows[0] as { epoch: number; writer_epoch: number } | undefined;
-        if (!row || Number(row.epoch) !== handle.epoch || Number(row.writer_epoch) !== handle.epoch) {
-          txn.end();
-          return false;
+      const ok = await this.predicated(handle, 'PENDING', (txn, current, seq) => {
+        this.writePlan(txn, handle, chunk, i);
+        if (startGraph && i + chunk.length === paths.length) {
+          this.recordTransition(txn, handle, seq, current, 'PUSH_GRAPH', `planned ${paths.length}`);
         }
-        txn.upsert('job_planned_files', chunk.map((p, k) => ({
-          repo_id: handle.repoId, job_id: handle.jobId, seq: i + k, file_path: p,
-        })));
-        await txn.commit();
-        return true;
       });
       if (!ok) return false;
     }
@@ -286,7 +323,7 @@ export class JobLedger {
     return this.predicated(
       handle,
       ['PENDING', 'HYDRATING', 'EXTRACTING', 'RESOLVING', 'PUSH_GRAPH', 'PUSH_REGISTRY'],
-      async (txn, current) => {
+      (txn, current, seq) => {
         txn.update('index_jobs', {
           repo_id: handle.repoId, job_id: handle.jobId,
           state: 'FAILED', error_stage: info.stage,
@@ -296,7 +333,7 @@ export class JobLedger {
         });
         txn.insert('job_events', {
           repo_id: handle.repoId, job_id: handle.jobId,
-          seq: await this.nextEventSeq(txn, handle.repoId, handle.jobId),
+          seq,
           at_time: 'spanner.commit_timestamp()', from_state: current, to_state: 'FAILED', detail: info.stage,
         });
         txn.update('repos', {
@@ -311,32 +348,39 @@ export class JobLedger {
    * transaction, then advance head_sha, self-configure artifact_policy on
    * the first artifact-carrying DONE, clear active_job_id, flip DONE.
    */
-  async commitPoint(handle: JobHandle, opts: { targetSha: string | null; artifactCarried: boolean }): Promise<boolean> {
-    return this.predicated(handle, 'PUSH_REGISTRY', async (txn, current) => {
+  async commitPoint(handle: JobHandle, opts: {
+    targetSha: string | null; artifactCarried: boolean; summary?: string; receipts?: RegistryReceipts; segmentRoot?: string;
+  }): Promise<boolean> {
+    // A bounded, symbol-free diff needs no separate registry write phase.
+    // Guard its receipts and both events with the same predicate as DONE.
+    const { receipts } = opts;
+    if ((handle.segmentRoot !== undefined) !== !!opts.segmentRoot || (opts.segmentRoot && !receipts)) {
+      throw Error('Segment publication requires an atomic root and receipts');
+    }
+    return this.predicated(handle, receipts ? 'PUSH_GRAPH' : 'PUSH_REGISTRY', (txn, current, seq, policy) => {
+      if (receipts) {
+        const repo_id = handle.repoId;
+        if (receipts.upserts.size) txn.upsert('registry_files', Array.from(receipts.upserts,
+          ([file_path, fingerprint]) => ({ repo_id, file_path, fingerprint })));
+        if (receipts.removed.length) txn.deleteRows('registry_files', receipts.removed.map(p => [repo_id, p]));
+        this.recordEvent(txn, handle, seq++, current, 'PUSH_REGISTRY');
+      }
       const repoUpdate: Record<string, unknown> = {
         repo_id: handle.repoId, active_job_id: null, updated_at: 'spanner.commit_timestamp()',
       };
+      if (opts.segmentRoot) repoUpdate.segment_root = opts.segmentRoot;
       if (opts.targetSha) repoUpdate.head_sha = opts.targetSha;
-      if (opts.artifactCarried) {
-        const [rows] = await txn.run({
-          sql: 'SELECT artifact_policy FROM repos WHERE repo_id = @repo',
-          params: { repo: handle.repoId }, json: true,
-        });
-        if ((rows[0] as { artifact_policy: string }).artifact_policy === 'optional') {
-          repoUpdate.artifact_policy = 'required'; // using an artifact once declares intent (§4.6/#37)
-        }
+      if (handle.supportsSummary) {
+        repoUpdate.status_summary = opts.summary ?? null;
+        repoUpdate.status_published_at = opts.summary ? 'spanner.commit_timestamp()' : null;
       }
+      if (opts.artifactCarried && policy === 'optional') repoUpdate.artifact_policy = 'required';
       txn.update('repos', repoUpdate);
       txn.update('index_jobs', {
         repo_id: handle.repoId, job_id: handle.jobId, state: 'DONE',
         finished_at: 'spanner.commit_timestamp()',
       });
-      txn.insert('job_events', {
-        repo_id: handle.repoId, job_id: handle.jobId,
-        seq: await this.nextEventSeq(txn, handle.repoId, handle.jobId),
-        at_time: 'spanner.commit_timestamp()', from_state: current, to_state: 'DONE',
-        detail: opts.targetSha ?? null,
-      });
+      this.recordEvent(txn, handle, seq, 'PUSH_REGISTRY', 'DONE', opts.targetSha ?? undefined);
     });
   }
 }

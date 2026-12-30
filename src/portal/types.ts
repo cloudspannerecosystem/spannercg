@@ -55,6 +55,8 @@ export type RepoStatus =
 // ── Repo level ──────────────────────────────────────────────────────────────
 
 export interface RepoSummary {
+  /** Registry-only card. Fetch live details before showing the job timeline. */
+  overviewOnly?: true;
   identity: RepoIdentity;
   freshness: RepoFreshness;
   scale: RepoScale;
@@ -104,6 +106,7 @@ export interface RepoIdentity {
   gitRemote: string | null;
   defaultBranch: string | null;
   graphDatabase: string;
+  updatedAt?: string; // Registry commit timestamp for the live search cache.
   languages: string[];
   artifactPolicy: string;
   extractorVersion: string | null;
@@ -184,6 +187,8 @@ export interface JobSummary {
 }
 
 export interface PortalData {
+  /** Present only for an explicitly paged overview. Totals cover this page. */
+  page?: { limit: number; nextAfter: string | null };
   instance: InstanceSummary;
   repos: RepoSummary[];
   /** Epoch ms this snapshot was collected. */
