@@ -246,7 +246,6 @@ export class MCPEngine {
       const coords = resolveRegistryCoords();
       const router = coords ? new RepoRouter(coords) : null;
       this.toolHandler.setRepoRouter(router);
-      router?.warm(); // background list fetch so initialize's note is warm
     } catch {
       this.toolHandler.setRepoRouter(null);
     }

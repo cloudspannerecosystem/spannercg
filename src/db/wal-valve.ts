@@ -104,8 +104,8 @@ export class WalCheckpointValve {
    * Futility latch: consecutive backfill give-ups (a reader pinning the WAL)
    * disable further writer pauses for a cooldown, so a pinned phase degrades
    * to the pre-valve behavior (unbounded WAL, folded when the pinner exits)
-   * instead of burning a 20-pass checkpoint attempt — each pass a worker
-   * thread + fresh connection — at EVERY over-cap boundary. That churn is
+   * instead of burning a 20-pass checkpoint attempt with fresh connections
+   * at EVERY over-cap boundary. That churn is
    * what turned a pinned kernel-scale resolution from slow into OOM-killed
    * (§7a.1 run 1: 22GB WAL, exit 137 at an envelope the pre-fix build
    * survived).

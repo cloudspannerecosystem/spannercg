@@ -46,6 +46,7 @@ describe('portal metrics', () => {
 
   it('tsToMs parses ISO, tolerates junk', () => {
     expect(tsToMs('2026-08-19T22:41:46Z')).toBe(Date.parse('2026-08-19T22:41:46Z'));
+    expect(tsToMs(new Date(NOW + 123))).toBe(NOW + 123);
     expect(tsToMs(null)).toBeNull();
     expect(tsToMs('not-a-date')).toBeNull();
   });

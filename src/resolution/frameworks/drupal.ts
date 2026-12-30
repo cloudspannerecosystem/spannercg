@@ -228,17 +228,16 @@ function isDrupalHookFile(filePath: string): boolean {
  * produce false positives on non-hook helper functions.
  *
  * Each detected hook emits an UnresolvedRef from the implementing function node
- * (identified by computing the same ID tree-sitter would generate) to the
- * canonical hook name, e.g. `hook_form_alter`.
+ * to the canonical hook name, e.g. `hook_form_alter`.
  */
 function extractDrupalHooks(
   filePath: string,
-  content: string
+  content: string,
+  declarations?: readonly Node[],
 ): { nodes: Node[]; references: UnresolvedRef[] } {
   const references: UnresolvedRef[] = [];
 
   // Build a map of function name → 1-indexed line number for all top-level functions.
-  // This mirrors tree-sitter's line numbering so we can reconstruct node IDs.
   const funcLineMap = new Map<string, number>();
   const funcDef = /^function\s+(\w+)\s*\(/gm;
   let fm: RegExpExecArray | null;
@@ -250,10 +249,14 @@ function extractDrupalHooks(
     }
   }
 
+  // Preserve the extractor's actual ID. Only standalone callers lack a parse.
+  const ids = new Map<string,string>();
+  for (const n of declarations ?? []) if (n.kind === 'function') ids.set(n.startLine + ':' + n.name, n.id);
   const emitHookRef = (hookName: string, funcName: string) => {
     const lineNum = funcLineMap.get(funcName);
     if (lineNum === undefined) return;
-    const nodeId = generateNodeId(filePath, 'function', funcName, lineNum);
+    const nodeId = declarations ? ids.get(lineNum + ':' + funcName) : generateNodeId(filePath, 'function', funcName, lineNum);
+    if (!nodeId) return;
     references.push({
       fromNodeId: nodeId,
       referenceName: hookName,
@@ -408,13 +411,13 @@ export const drupalResolver: FrameworkResolver = {
     return null;
   },
 
-  extract(filePath: string, content: string): { nodes: Node[]; references: UnresolvedRef[] } {
+  extract(filePath, content, declarations) {
     if (filePath.endsWith('.routing.yml')) {
       return extractDrupalRoutes(filePath, content);
     }
 
     if (isDrupalHookFile(filePath) || filePath.endsWith('.php')) {
-      return extractDrupalHooks(filePath, content);
+      return extractDrupalHooks(filePath, content, declarations);
     }
 
     return { nodes: [], references: [] };

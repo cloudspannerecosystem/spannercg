@@ -44,6 +44,9 @@ const pad = (s: string, w: number): string => (s.length >= w ? s : s + ' '.repea
 
 interface Col { header: string; value: (r: RepoSummary) => string }
 
+// Quote IDs in copyable commands if they contain shell metacharacters.
+const shellArg = (id: string) => /^[a-zA-Z0-9._/-]+$/.test(id) ? id : "'" + id.replaceAll("'", "'\\''") + "'";
+
 const OVERVIEW_COLUMNS: Col[] = [
   { header: 'REPO', value: (r) => r.identity.repoId },
   { header: 'STATUS', value: (r) => r.status },
@@ -92,21 +95,25 @@ export function renderInstanceStatus(
     .filter(([, n]) => n > 0)
     .map(([s, n]) => `${n} ${s}`)
     .join(' · ');
+  if (data.page) lines.push('Page totals (repos in this page only)');
   lines.push(`Repos:     ${instance.repoCount}${statusBits ? `   (${statusBits})` : ''}`);
   lines.push(`Totals:    ${fmt(instance.totalNodes)} nodes · ${fmt(instance.totalEdges)} edges · ${fmt(instance.totalFiles)} files`);
   lines.push('');
 
   if (repos.length === 0) {
-    lines.push('No repos are indexed on this instance yet.');
-    lines.push('Onboard one from its checkout:  spannercg index');
+    lines.push(data.page ? 'No more repos.' : 'No repos are indexed on this instance yet.');
+    if (!data.page) lines.push('Onboard one from its checkout:  spannercg index');
   } else {
-    const sorted = [...repos].sort((a, b) => b.scale.nodes - a.scale.nodes);
+    const sorted = data.page ? repos : [...repos].sort((a, b) => b.scale.nodes - a.scale.nodes);
     const widths = OVERVIEW_COLUMNS.map((c) =>
-      Math.max(c.header.length, ...sorted.map((r) => c.value(r).length))
+      sorted.reduce((width, r) => Math.max(width, c.value(r).length), c.header.length)
     );
     lines.push(OVERVIEW_COLUMNS.map((c, i) => pad(c.header, widths[i]!)).join('  ').trimEnd());
     for (const r of sorted) {
       lines.push(OVERVIEW_COLUMNS.map((c, i) => pad(c.value(r), widths[i]!)).join('  ').trimEnd());
+    }
+    if (data.page?.nextAfter) {
+      lines.push('', `Next page: spannercg status --limit ${data.page.limit} --after ${shellArg(data.page.nextAfter)}`);
     }
     if (opts.localNote) {
       lines.push('');
@@ -115,7 +122,7 @@ export function renderInstanceStatus(
     // One streamlined Explore block instead of scattered hints — aligned
     // command → what-it-does pairs, with a REAL repo name substituted when
     // the caller knows one so every line is copy-pastable.
-    const name = opts.exampleRepo ?? sorted[0]?.identity.repoId ?? '<name>';
+    const name = shellArg(opts.exampleRepo ?? sorted[0]!.identity.repoId);
     const explore: Array<[string, string]> = [
       [`spannercg status --repo ${name}`, 'one repo in detail'],
       ['spannercg status --dashboard', 'interactive portal — code search & call-graph exploration (--html <file> writes a shareable page)'],
@@ -224,6 +231,7 @@ export function renderRepoDetail(repo: RepoSummary, data: PortalData): string {
 export function instanceStatusJson(data: PortalData, version: string): Record<string, unknown> {
   return {
     scope: 'instance',
+    ...(data.page && { page: data.page }),
     version,
     instance: {
       backend: data.instance.backend,
