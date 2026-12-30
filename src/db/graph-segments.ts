@@ -7,7 +7,8 @@
  */
 
 import { createHash } from 'node:crypto';
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { deflateRaw, deflateRawSync, inflateRawSync } from 'node:zlib';
+import { promisify } from 'node:util';
 import type { Edge, EdgeKind } from '../types';
 import { compareEdgesCanonical } from './driver';
 import type { GitSource } from '../git-source';
@@ -20,6 +21,7 @@ import type { SqliteDatabase } from './sqlite-adapter';
 import { SpannerStore, type SpannerStoreOptions } from './spanner-store';
 import { readBodies, stampMetadata, MAX_MANIFEST_PATHS, type PushResult } from './spanner-push';
 import { hydrateSegments, segmentEncoder, visitSegment, type SegmentFile } from './segment-codec';
+import { assemble, fragment } from './segment-fragments';
 import type { beginPushManifest } from './push-manifest';
 
 // A bounded, self-contained manifest. A reader never walks a parent chain.
@@ -29,16 +31,21 @@ const MAX_WIRE = 8 << 20;
 const digest = (s: string) => createHash('sha256').update(s).digest('hex');
 type FileEntry = SegmentFile & { raw: number; wire: number };
 type Manifest = {
-  v: 1; repoId: string; sha: string; jobId: string; epoch: number;
+  v: 1 | 2 | 3; repoId: string; sha: string; jobId: string; epoch: number;
   metadata: Record<string, string>; files: FileEntry[];
 };
 
-function unpack(objects: Map<string, string>, key: string, limit: number) {
-  const payload = objects.get(key);
-  if (!payload) throw Error('Missing graph segment');
-  if (digest(payload) !== key) throw Error('Graph segment digest mismatch');
-  const data = inflateRawSync(Buffer.from(payload, 'base64'), {maxOutputLength: limit});
-  return {value: JSON.parse(data.toString()), raw: data.length};
+export function unpack(objects: Map<string, string>, key: string, limit: number, direct = false) {
+  let raw = 0;
+  const value = assemble(key, id => {
+    const payload = objects.get(id);
+    if (!payload) throw Error('Missing graph segment');
+    if (digest(payload) !== id) throw Error('Graph segment digest mismatch');
+    const data = inflateRawSync(Buffer.from(payload, 'base64'), {maxOutputLength: limit - raw});
+    raw += data.length;
+    return data;
+  }, direct);
+  return {value, raw};
 }
 
 function references(files: FileEntry[]) {
@@ -47,24 +54,22 @@ function references(files: FileEntry[]) {
   for (const f of files) {
     if (!Number.isSafeInteger(f.raw) || f.raw <= 0 || !Number.isSafeInteger(f.wire) || f.wire <= 0 ||
         (raw += f.raw) > MAX_RAW || (wire += f.wire) > MAX_WIRE) throw Error('Graph snapshot exceeds segment budget');
-    keys.add(f.graph);
-    keys.add(f.sites);
-    if (f.body) keys.add(f.body);
+    for (const ref of [f.graph, f.sites, f.body]) {
+      if (ref !== undefined) for (const key of ref.split(/[/:]/)) keys.add(key);
+    }
   }
   return keys;
 }
 
 async function readManifest(store: SpannerStore, key: string, repoId: string, sha: string | null): Promise<Manifest> {
   const m: Manifest = unpack(await store.readSegments([key]), key, 4 << 20).value;
-  if (m.v !== 1 || m.repoId !== repoId || m.sha !== sha || m.metadata.indexed_commit_sha !== sha ||
+  if ((m.v !== 1 && m.v !== 2 && m.v !== 3) || m.repoId !== repoId || m.sha !== sha || m.metadata.indexed_commit_sha !== sha ||
       m.metadata.push_manifest_job !== m.jobId || m.metadata['writer_epoch:' + repoId] !== String(m.epoch) ||
       !Array.isArray(m.files) || m.files.length > MAX_MANIFEST_PATHS) throw Error('Invalid graph manifest');
   return m;
 }
 
-/** Pin the committed root once. All later reads use only immutable objects. */
-async function withRoot<T>(cfg: SpannerStoreOptions, registry: RegistryConfig,
-  read: (store: SpannerStore, m: Manifest, keys: Set<string>, root: string) => Promise<T>) {
+export async function pinSegments(cfg: SpannerStoreOptions, registry: RegistryConfig, expectedSha?: string) {
   if (!cfg.repoId) throw Error('A segment snapshot requires a repository ID');
   const store = SpannerStore.open(cfg);
   let catalog: RegistryStore | undefined;
@@ -74,23 +79,37 @@ async function withRoot<T>(cfg: SpannerStoreOptions, registry: RegistryConfig,
     if (!head?.segment_root || !head.head_sha || head.graph_database !== cfg.database) {
       throw Error('Missing committed segment root for this placement');
     }
+    if (expectedSha !== undefined && head.head_sha !== expectedSha) throw Error('Unexpected published revision');
     const m = await readManifest(store, head.segment_root, cfg.repoId, head.head_sha);
-    return await read(store, m, references(m.files), head.segment_root);
+    return {store, m, keys: references(m.files), root: head.segment_root};
+  } catch (e) {
+    await store.close().catch(() => undefined);
+    throw e;
   } finally {
-    await Promise.allSettled([catalog?.close(), store.close()]);
+    await catalog?.close().catch(() => undefined);
   }
 }
 
-export async function openSegmentSnapshot(cfg: SpannerStoreOptions, registry: RegistryConfig) {
-  return withRoot(cfg, registry, async (store, m, keys) => {
-    const objects = keys.size ? await store.readSegments([...keys]) : new Map<string, string>();
-    let remaining = MAX_RAW;
-    return hydrateSegments(m.files, m.metadata, key => {
-      const part = unpack(objects, key, remaining);
-      remaining -= part.raw;
-      return part.value;
-    });
+export async function materializeSegments({store,m,keys}: Awaited<ReturnType<typeof pinSegments>>) {
+  const objects = keys.size ? await store.readSegments([...keys]) : new Map<string, string>();
+  let remaining = MAX_RAW;
+  return hydrateSegments(m.files, m.metadata, key => {
+    const part = unpack(objects, key, remaining);
+    remaining -= part.raw;
+    return part.value;
   });
+}
+
+/** Close eager readers on both success and failure. Lazy readers retain their pin. */
+async function withRoot<T>(cfg: SpannerStoreOptions, registry: RegistryConfig,
+  read: (pin: Awaited<ReturnType<typeof pinSegments>>) => Promise<T>) {
+  const pin = await pinSegments(cfg, registry);
+  try { return await read(pin); }
+  finally { await pin.store.close().catch(() => undefined); }
+}
+
+export function openSegmentSnapshot(cfg: SpannerStoreOptions, registry: RegistryConfig) {
+  return withRoot(cfg, registry, materializeSegments);
 }
 
 type Index = Map<string, Edge[]>;
@@ -128,14 +147,13 @@ export function createSegmentEdgeReader(config: SpannerStoreOptions, catalog: Re
   const cfg = {...config}, registry = {...catalog};
   type Owner = ReturnType<typeof projectEdges>;
   let previous = new Map<string, Owner>();
-  return () => withRoot(cfg, registry, async (store, m, _all, root) => {
-    // A v1 manifest has no reverse routing index. Every file can introduce a caller.
+  return () => withRoot(cfg, registry, async ({store, m, root}) => {
+    // Eager readers still validate all graph and site tables, even with hints.
     const prior = previous, keys = new Set<string>();
     const entries = m.files.map(file => {
       const key = JSON.stringify([file.path, file.graph, file.sites]);
       if (!prior.has(key)) {
-        keys.add(file.graph);
-        keys.add(file.sites);
+        for (const ref of [file.graph, file.sites]) for (const id of ref.split(/[/:]/)) keys.add(id);
       }
       return {file, key};
     });
@@ -211,17 +229,25 @@ export async function prepareSegments(opts: {
   const bodies = new Map(storeSource ? readBodies(projectRoot, paths, local, git, MAX_RAW).map(b => [b.path, b.content]) : []);
   const objects = new Map<string, string>();
   let raw = 0, wire = 0;
-  const put = (value: unknown, max = MAX_RAW) => {
-    const bytes = Buffer.from(JSON.stringify(value));
-    if (bytes.length > max) throw Error('Graph manifest too large');
-    if ((raw += bytes.length) > MAX_RAW) throw Error('Graph segment expansion budget exceeded');
-    const payload = deflateRawSync(bytes, {level: 1}).toString('base64');
+  const pending: Buffer[] = [];
+  const storeBlock = (compressed: Buffer) => {
+    const payload = compressed.toString('base64');
     if ((wire += payload.length) > MAX_WIRE) throw Error('Graph segment wire budget exceeded');
     const key = digest(payload);
     objects.set(key, payload);
     return key;
   };
-  const encode = segmentEncoder(db, put);
+  const put = (bytes: Buffer, max = MAX_RAW) => {
+    if (bytes.length > max) throw Error('Graph manifest too large');
+    if ((raw += bytes.length) > MAX_RAW) throw Error('Graph segment expansion budget exceeded');
+    if (max === MAX_RAW && bytes.length >= 32768 && process.env.SPANNERCG_PARALLEL_ENCODE === '1')
+      return '@' + (pending.push(bytes) - 1);
+    return storeBlock(deflateRawSync(bytes, {level: 1}));
+  };
+  const v = prior?.v === 3 || process.env.SPANNERCG_COLUMNS === '1' ? 3
+    : prior?.v === 2 || process.env.SPANNERCG_FRAGMENTS === '1' ? 2 : 1;
+  const encode = segmentEncoder(db, (value, sites) => v >= 2
+    ? fragment(value, !!sites, put) : put(Buffer.from(JSON.stringify(value))));
   const metadata: Record<string, string> = {push_manifest_job: jobId, ['writer_epoch:' + repoId]: String(epoch)};
   let summary: string | undefined;
   await stampMetadata({setMetadata: async (k, v) => { metadata[k] = v; }}, queries, projectRoot,
@@ -237,10 +263,34 @@ export async function prepareSegments(opts: {
     const before = {raw, wire};
     return {...encode(path, bodies.get(path)), raw: raw - before.raw, wire: wire - before.wire};
   });
+  if (pending.length) {
+    // Compression runs on the native zlib pool. Resolve handles in input order
+    // so completion order cannot change the manifest or mutation order.
+    const compress = promisify(deflateRaw);
+    const digests: string[] = [];
+    for (let i = 0; i < pending.length; i += 4) {
+      const batch = await Promise.all(pending.slice(i,i+4).map(b => compress(b, {level:1})));
+      digests.push(...batch.map(storeBlock));
+    }
+    for (const f of files) if (changed.has(f.path)) {
+      const resolve = (key: string) => key.replace(/@(\d+)/g, (_, i) => {
+        const id = digests[Number(i)]!;
+        f.wire += objects.get(id)!.length;
+        return id;
+      });
+      f.graph = resolve(f.graph);
+      f.sites = resolve(f.sites);
+      if (f.body) f.body = resolve(f.body);
+    }
+  }
   const keys = references(files);
-  const manifest: Manifest = {v: 1, repoId, sha: git.sha, epoch, jobId, files, metadata};
+  const manifest: Manifest = {v, repoId, sha: git.sha, epoch, jobId, files, metadata};
+  // Optional routing hints must never prevent a previously valid publication.
+  if (files.some(f => f.endpointsV1) && Buffer.byteLength(JSON.stringify(manifest)) > (4 << 20)) {
+    for (const f of files) delete f.endpointsV1;
+  }
   raw = wire = 0;
-  const root = put(manifest, 4 << 20);
+  const root = put(Buffer.from(JSON.stringify(manifest)), 4 << 20);
   keys.add(root);
   const inserted = await store.stageSegments(objects, keys);
   const result: PushResult = {

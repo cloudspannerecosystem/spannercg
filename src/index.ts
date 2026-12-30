@@ -185,6 +185,7 @@ function checkIdentity(queries: QueryBuilder, initialize = false): void {
 }
 
 export { createSegmentEdgeReader, openSegmentSnapshot } from './db/graph-segments';
+export { openDemandSnapshot } from './db/demand-graph';
 
 /**
  * Main SpannerCG class

@@ -155,7 +155,12 @@ export interface SpannerStoreOptions {
  */
 export function getSpannerSchemaDDL(): string[] {
   const schemaPath = path.join(__dirname, 'schema.spanner.sql');
-  const raw = fs.readFileSync(schemaPath, 'utf8');
+  let raw = fs.readFileSync(schemaPath, 'utf8');
+  // Only new experimental databases. Never trust a digest supplied by a writer.
+  if (process.env.SPANNERCG_STORED_DIGEST === '1') {
+    raw = raw.replace('CREATE TABLE graph_segments (', `CREATE TABLE graph_segments (
+  payload_digest STRING(64) AS (LOWER(TO_HEX(SHA256(payload)))) STORED,`);
+  }
   const noComments = raw
     .split('\n')
     .filter((line) => !line.trimStart().startsWith('--'))
@@ -2448,8 +2453,11 @@ export class SpannerStore implements GraphStore {
     await this.ensureReady();
     try {
       return await this.db.runTransactionAsync(async txn => {
+        // Keep the existence check and corruption fence inside the transaction.
+        // A generated column shifts hashing to mutation time, including repairs.
+        const actual = process.env.SPANNERCG_STORED_DIGEST === '1' ? 'payload_digest' : 'LOWER(TO_HEX(SHA256(payload)))';
         const [rows] = await txn.run({
-          ...this.statement(`SELECT digest, LOWER(TO_HEX(SHA256(payload))) AS actual
+          ...this.statement(`SELECT digest, ${actual} AS actual
             FROM graph_segments WHERE digest IN UNNEST(@keys)`, {keys: [...required]}),
           json: true,
         });

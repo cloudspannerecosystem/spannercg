@@ -6,6 +6,7 @@
  * https://opensource.org/licenses/MIT.
  */
 
+import { crc32 } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -37,6 +38,7 @@ const tables = [
 ];
 
 export type SegmentFile = {
+  endpointsV1?: string;
   path: string; contentHash: string; graph: string; sites: string; body?: string;
   language: string; size: number; modifiedAt: number; indexedAt: number; nodeCount: number;
   errors: string | null; scipDocHash: string | null;
@@ -49,7 +51,19 @@ function checkedBody(body: unknown, hash: string): string {
   return body;
 }
 
-export function segmentEncoder(db: SqliteDatabase, put: (data: unknown) => string) {
+// A collision costs an extra owner read. The edge tuples decide membership.
+// Missing hints on existing manifests conservatively select every owner.
+function endpoints(edges: unknown[][]) {
+  const bytes = Math.min(8192, Math.max(8, edges.length * 4));
+  const bits = Buffer.alloc(bytes);
+  for (const edge of edges) for (const id of [edge[0],edge[1]]) {
+    const i = crc32(String(id)) % (8 * bytes);
+    bits[i >> 3] = bits[i >> 3]! | (1 << (i & 7));
+  }
+  return bits.toString('base64');
+}
+
+export function segmentEncoder(db: SqliteDatabase, put: (data: unknown, sites?: boolean) => string) {
   const file = db.prepare(`SELECT path,content_hash contentHash,language,size,modified_at modifiedAt,
     indexed_at indexedAt,node_count nodeCount,errors,scip_doc_hash scipDocHash FROM files WHERE path=?`);
   const reads = tables.map(t => ({
@@ -65,7 +79,8 @@ export function segmentEncoder(db: SqliteDatabase, put: (data: unknown) => strin
       graph.push(rows.map(r => r.slice(0, split)));
       sites.push(rows.map(r => r.slice(split)));
     }
-    return { ...record, graph: put(graph), sites: put(sites),
+    return { ...record, graph: put(graph), sites: put(sites, true),
+      endpointsV1: process.env.SPANNERCG_DEMAND === '1' ? endpoints(graph[1]!) : undefined,
       body: body === undefined ? undefined : put(checkedBody(body, record.contentHash)) };
   };
 }

@@ -2293,9 +2293,18 @@ export class ExtractionOrchestrator {
     content: string,
     stats: FileStats
   ): Promise<ExtractionResult> {
+    const store = await this.prepareFile(relativePath, content, stats);
+    return store();
+  }
+
+  // The store can alter other files (e.g. resurrecting references on delete).
+  // Defer every graph mutation, including unindexed-file tracking, until its turn.
+  private async prepareFile(
+    relativePath: string, content: string, stats: FileStats, workers?: () => ParseWorkerPool
+  ): Promise<() => ExtractionResult | Promise<ExtractionResult>> {
     // Path budget first — a PK component in every store; see MAX_FILE_PATH_BYTES.
     if (Buffer.byteLength(relativePath, 'utf8') > MAX_FILE_PATH_BYTES) {
-      return {
+      return () => ({
         nodes: [],
         edges: [],
         unresolvedReferences: [],
@@ -2306,20 +2315,20 @@ export class ExtractionOrchestrator {
           code: 'path_too_long',
         }],
         durationMs: 0,
-      };
+      });
     }
 
     // Prevent `../` traversal; follow in-root symlinks like the directory walk (#935).
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
     if (!this.git && !fullPath) {
       logWarn('Path traversal blocked in indexFileWithContent', { relativePath });
-      return {
+      return () => ({
         nodes: [],
         edges: [],
         unresolvedReferences: [],
         errors: [{ message: 'Path traversal blocked', filePath: relativePath, severity: 'error', code: 'path_traversal' }],
         durationMs: 0,
-      };
+      });
     }
 
     // Check file size
@@ -2332,26 +2341,18 @@ export class ExtractionOrchestrator {
           code: 'size_exceeded',
         },
       ];
-      this.trackUnindexedFile(relativePath, content, stats, errors);
-      return {
-        nodes: [],
-        edges: [],
-        unresolvedReferences: [],
-        errors,
-        durationMs: 0,
+      return () => {
+        this.trackUnindexedFile(relativePath, content, stats, errors);
+        return {nodes: [], edges: [], unresolvedReferences: [], errors, durationMs: 0};
       };
     }
 
     // Detect language (honoring the project's spannercg.json extension overrides)
     const language = detectLanguage(relativePath, content, this.git?.config.extensions ?? loadExtensionOverrides(this.rootDir));
     if (!isLanguageSupported(language)) {
-      this.trackUnindexedFile(relativePath, content, stats, []);
-      return {
-        nodes: [],
-        edges: [],
-        unresolvedReferences: [],
-        errors: [],
-        durationMs: 0,
+      return () => {
+        this.trackUnindexedFile(relativePath, content, stats, []);
+        return {nodes: [], edges: [], unresolvedReferences: [], errors: [], durationMs: 0};
       };
     }
 
@@ -2360,21 +2361,24 @@ export class ExtractionOrchestrator {
     // route nodes / middleware / etc.
     const frameworkNames = this.ensureDetectedFrameworks();
     const parsed = await this.parseCached(relativePath, content, language, frameworkNames,
-      () => extractFromSource(relativePath, content, language, frameworkNames));
+      () => workers ? workers().requestParse({filePath: relativePath, content, language, frameworkNames})
+        : extractFromSource(relativePath, content, language, frameworkNames));
     const result = materializeKernelResult(parsed, relativePath, language);
 
-    // Store in database
-    if (result.nodes.length > 0 || result.errors.length === 0) {
-      await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder());
-    } else {
-      // ZERO nodes + parse errors: the graph write is (deliberately)
-      // skipped — a transiently-failing re-parse must not wipe a file's
-      // good graph — but the file must still be TRACKED, or change
-      // detection re-detects it on every sync forever.
-      this.trackUnindexedFile(relativePath, content, stats, result.errors);
-    }
+    return async () => {
+      // Store in database
+      if (result.nodes.length > 0 || result.errors.length === 0) {
+        await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder());
+      } else {
+        // ZERO nodes + parse errors: the graph write is (deliberately)
+        // skipped — a transiently-failing re-parse must not wipe a file's
+        // good graph — but the file must still be TRACKED, or change
+        // detection re-detects it on every sync forever.
+        this.trackUnindexedFile(relativePath, content, stats, result.errors);
+      }
 
-    return result;
+      return result;
+    };
   }
 
   /**
@@ -2872,9 +2876,10 @@ export class ExtractionOrchestrator {
     }
 
     // Load only grammars needed for changed files
+    let neededLanguages: Language[] = [];
     if (filesToIndex.length > 0) {
       const overrides = this.git?.config.extensions ?? loadExtensionOverrides(this.rootDir);
-      const neededLanguages = [...new Set(filesToIndex.map((f) => detectLanguage(f, undefined, overrides)))];
+      neededLanguages = [...new Set(filesToIndex.map((f) => detectLanguage(f, undefined, overrides)))];
       // .h files default to 'c' but may be C++ — ensure cpp grammar is loaded
       if (neededLanguages.includes('c') && !neededLanguages.includes('cpp')) {
         neededLanguages.push('cpp');
@@ -2882,20 +2887,39 @@ export class ExtractionOrchestrator {
       await loadGrammarsForLanguages(neededLanguages);
     }
 
-    // Index changed files
-    const total = filesToIndex.length;
-    for (let i = 0; i < filesToIndex.length; i++) {
-      const filePath = filesToIndex[i]!;
-      onProgress?.({
-        phase: 'parsing',
-        current: i + 1,
-        total,
-        currentFile: filePath,
-      });
-
-      const blob = this.git?.file(filePath);
-      const result = blob ? await this.indexFileWithContent(filePath, blob.content, blob.stats) : await this.indexFile(filePath);
-      nodesUpdated += result.nodes.length;
+    // Only sealed Git inputs are immutable during lookahead. Full indexing
+    // already uses ParseWorkerPool. Reuse it here only on actual cache misses.
+    const total = filesToIndex.length, git = this.git;
+    const workerScriptPath = path.join(__dirname, 'parse-worker.js');
+    const size = git && total > 1 && process.env.SPANNERCG_PARALLEL === '1' && fs.existsSync(workerScriptPath)
+      ? Math.min(total, resolveParsePoolSize(process.env.SPANNERCG_PARSE_WORKERS, os.availableParallelism())) : 1;
+    let pool: ParseWorkerPool | undefined;
+    const workers = () => pool ??= new ParseWorkerPool({
+      languages: neededLanguages, size, workerScriptPath, parseTimeoutMs: PARSE_TIMEOUT_MS,
+    });
+    const ahead: ReturnType<typeof this.prepareFile>[] = [];
+    try {
+      for (let i = 0; i < total; i++) {
+        const file = filesToIndex[i]!;
+        onProgress?.({phase: 'parsing', current: i + 1, total, currentFile: file});
+        if (git && size > 1) {
+          // Bound the number of completed parses waiting behind a slow file.
+          while (ahead.length < 2 * size && i + ahead.length < total) {
+            const name = filesToIndex[i + ahead.length]!;
+            const {content, stats} = git.file(name);
+            ahead.push(this.prepareFile(name, content, stats, workers).catch(error => () => { throw error; }));
+          }
+          const store = await ahead.shift()!;
+          nodesUpdated += (await store()).nodes.length;
+        } else {
+          const blob = git?.file(file);
+          const result = blob ? await this.indexFileWithContent(file, blob.content, blob.stats) : await this.indexFile(file);
+          nodesUpdated += result.nodes.length;
+        }
+      }
+    } finally {
+      if (ahead.length) await Promise.all(ahead);
+      await pool?.destroy();
     }
 
     return {

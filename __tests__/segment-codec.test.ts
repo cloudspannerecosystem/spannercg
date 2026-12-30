@@ -9,14 +9,14 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { QueryBuilder } from '../src/db/queries';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { hydrateSegments, segmentEncoder } from '../src/db/segment-codec';
 
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const close: Array<{close(): void}> = [];
-afterEach(() => { for (const item of close.splice(0)) item.close(); });
+afterEach(() => { vi.unstubAllEnvs(); for (const item of close.splice(0)) item.close(); });
 
 function fixture() {
   const { db } = createDatabase(':memory:');
@@ -92,6 +92,50 @@ it('rejects corrupt source, mismatched cardinality, duplicate owners and absent 
   broken[2][0].pop();
   expect(() => hydrateSegments([a, b], {}, k => k === a.graph ? broken : get(k))).toThrow(/Malformed segment row/);
   expect(() => hydrateSegments([a], {}, get)).toThrow(/FOREIGN KEY/);
+});
+
+it('reuses suffix fragments across insertions while enforcing the combined expansion limit', async () => {
+  vi.stubEnv('SPANNERCG_BLOCK_KIB','0');
+  const { fragment } = await import('../src/db/segment-fragments');
+  const { unpack } = await import('../src/db/graph-segments');
+  const { deflateRawSync } = await import('node:zlib');
+  const objects = new Map<string,string>();
+  const put = (bytes: Buffer) => {
+    const payload = deflateRawSync(bytes).toString('base64');
+    const key = hash(payload);
+    objects.set(key, payload);
+    return key;
+  };
+  const source = Array.from({length:4000}, (_,i) => 'π𐀀' + hash(String(i))).join('\n');
+  const first = fragment(source,false,put);
+  const second = fragment('inserted\n' + source,false,put);
+  expect(first).not.toBe(second);
+  expect(first.split(':').length).toBeGreaterThan(3);
+  expect(first.split(':').slice(1)).toEqual(second.split(':').slice(1));
+  const bytes = Buffer.byteLength(JSON.stringify(source));
+  expect(unpack(objects,first,bytes).value).toBe(source);
+  expect(unpack(objects,second,bytes+100).value).toBe('inserted\n' + source);
+  expect(() => unpack(objects,first,bytes-1)).toThrow();
+  objects.delete(first.split(':')[1]!);
+  expect(() => unpack(objects,first,bytes)).toThrow(/Missing/);
+});
+
+it.each([64,256,1024])('reassembles deterministic %i KiB target blocks with no natural cuts', async kib => {
+  vi.stubEnv('SPANNERCG_BLOCK_KIB',String(kib));
+  const {fragment,assemble} = await import('../src/db/segment-fragments');
+  const source = 'x'.repeat(4*kib*1024) + 'λ';
+  const blocks = new Map<string,Buffer>();
+  const encode = () => fragment(source,false,b => {
+    const key = createHash('sha256').update(b).digest('hex');
+    blocks.set(key,b);
+    return key;
+  });
+  const ref = encode();
+  expect(ref).toContain(':');
+  expect(encode()).toBe(ref);
+  expect(assemble(ref,id=>blocks.get(id)!)).toBe(source);
+  vi.stubEnv('SPANNERCG_BLOCK_KIB','typo');
+  expect(encode).toThrow(/block size/);
 });
 
 it('keeps retry order and checks dangling targets beyond a full batch', () => {

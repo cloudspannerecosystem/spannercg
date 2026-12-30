@@ -57,11 +57,11 @@ it('rejects an unupgraded catalog or a committed row graph before taking a segme
 });
 
 const local = /^127\.0\.0\.1:\d+$/.test(process.env.SPANNER_EMULATOR_HOST ?? '');
-it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('pins committed segments across moves, takeover, failure and retry', async () => {
+it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE).each([1,2,3])('v%s pins committed segments across moves, takeover, failure and retry', async version => {
   const { CodeGraph, openSegmentSnapshot, createSegmentEdgeReader } = await import('../src');
   const cfg = { backend: 'cloud' as const, instance: process.env.SPANNERCG_SPANNER_TEST_INSTANCE!,
     gcpProjectId: process.env.SPANNERCG_SPANNER_TEST_PROJECT };
-  const id = Date.now().toString(36), repoId = 'org/segments', path = 'a.ts';
+  const id = 'p' + version + Date.now().toString(36), repoId = 'org/segments', path = 'a.ts';
   const graphCfg = { ...cfg, database: 'shared:pool-' + id, repoId };
   const regCfg = { ...cfg, database: 'catalog-' + id };
   const graph = await SpannerStore.create(graphCfg), registry = await RegistryStore.create(regCfg);
@@ -97,6 +97,8 @@ it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('pins committed
   };
   let writer: ReturnType<typeof CodeGraph.initSync> | undefined;
   try {
+    vi.stubEnv('SPANNERCG_FRAGMENTS', version >= 2 ? '1' : '0');
+    vi.stubEnv('SPANNERCG_COLUMNS', version === 3 ? '1' : '0');
     vi.stubEnv('SPANNERCG_SPANNER_BACKEND', cfg.backend);
     vi.stubEnv('SPANNERCG_SPANNER_INSTANCE', cfg.instance);
     vi.stubEnv('SPANNERCG_SPANNER_PROJECT', cfg.gcpProjectId);
@@ -160,7 +162,10 @@ it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('pins committed
     expect((await registry.getRegistryFiles(repoId)).get(path)).not.toBe(receipts.get(path));
     expect(next.files.get('b.ts')).toEqual(initial.files.get('b.ts'));
     const before = initial.files.get(path)!, after = next.files.get(path)!;
-    expect(after.graph).toMatch(/^[a-f0-9]{64}$/);
+    const keys = after.graph.split(/[/:]/);
+    expect(keys).toHaveLength(version >= 2 ? 3 : 1);
+    for (const key of keys) expect(key).toMatch(/^[a-f0-9]{64}$/);
+    const primary = keys[0]!;
     expect(after.graph).toBe(before.graph);
     expect(after.sites).not.toBe(before.sites);
     expect(after.body).not.toBe(before.body);
@@ -175,19 +180,19 @@ it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('pins committed
     expect(await pinned.getOutgoingEdges(caller!.id, ['calls'])).toEqual(await old.getOutgoingEdges(caller!.id, ['calls']));
     // An intact object under a sibling repo cannot rescue a missing or corrupt local one.
     const segments = graph['db'].table('pool_graph_segments');
-    const original = await read(after.graph);
-    await segments.insert({repo_id: repoId + '-other', digest: after.graph, payload: original});
-    await segments.update({repo_id: repoId, digest: after.graph, payload: next.payload});
+    const original = await read(primary);
+    await segments.insert({repo_id: repoId + '-other', digest: primary, payload: original});
+    await segments.update({repo_id: repoId, digest: primary, payload: next.payload});
     await expect(createSegmentEdgeReader(graphCfg, regCfg)()).rejects.toThrow(/digest/i);
     await expect(open()).rejects.toThrow(/digest|integrity|corrupt/i);
     await expect(push()).rejects.toThrow(/corrupt graph segment/i);
     expect((await manifest()).digest).toBe(next.digest);
     // Restore the corrupted object and checkpoint before testing a missing shared row.
-    await segments.update({repo_id: repoId, digest: after.graph, payload: original});
+    await segments.update({repo_id: repoId, digest: primary, payload: original});
     await push();
     const intact = await manifest();
     await graph['db'].runTransactionAsync(async txn => {
-      txn.deleteRows('pool_graph_segments', [[repoId, after.graph]]);
+      txn.deleteRows('pool_graph_segments', [[repoId, primary]]);
       await txn.commit();
     });
     await expect(createSegmentEdgeReader(graphCfg, regCfg)()).rejects.toThrow(/missing/i);
@@ -205,10 +210,10 @@ it.runIf(local && !!process.env.SPANNERCG_SPANNER_TEST_INSTANCE)('pins committed
     expect(await graph.hasStoredSegments()).toBe(true);
     await graph.purgeSharedGraph(repoId);
     expect(await graph.hasStoredSegments()).toBe(false);
-    expect((await graph.readSegments([after.graph, initial.digest, restored.digest])).size).toBe(0);
+    expect((await graph.readSegments([primary, initial.digest, restored.digest])).size).toBe(0);
     const sibling = SpannerStore.open({...graphCfg, repoId: repoId + '-other'});
     try {
-      expect((await sibling.readSegments([after.graph])).get(after.graph)).toBe(original);
+      expect((await sibling.readSegments([primary])).get(primary)).toBe(original);
     } finally { await sibling.close(); }
   } finally {
     vi.restoreAllMocks();
