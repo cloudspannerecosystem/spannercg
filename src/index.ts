@@ -15,6 +15,7 @@
 
 import * as path from 'path';
 import { createHash } from 'node:crypto';
+import { functionFacts } from './extraction/function-facts';
 import { GitSource, type GitInput } from './git-source';
 import type { TypeScriptOptions } from './resolution';
 import { affectedFiles, recordDependencies } from './resolution/invalidation';
@@ -677,6 +678,8 @@ export class CodeGraph {
     this.snapshotInputs = undefined;
     const source = spec ? new GitSource(this.projectRoot, spec, fresh ? undefined : prior!, warm) : undefined;
     this.snapshot = this.resolver.git = this.orchestrator.git = source;
+    const disk = source && options.typeScript && functionFacts(this.db.getDb());
+    this.resolver.checkpoint = disk && source ? {disk,source,signature,prior:fresh ? undefined : prior ?? undefined} : undefined;
     this.resolver.setTypeScript(options.typeScript && (source
       ? { ...options.typeScript, source: source.compilerSource() } : options.typeScript), !!warm);
     if (fresh && (source || options.typeScript || inputs)) {
@@ -689,6 +692,7 @@ export class CodeGraph {
   private finishRevision(source: GitSource, touched?: readonly string[]) {
     if (!touched || touched.length) {
       recordDependencies(this.db.getDb(), this.projectRoot, touched, source, this.resolver.typeScriptImports());
+      this.resolver.saveFunctions();
     }
     if (!touched) this.queries.setMetadata('git_frameworks', this.orchestrator.frameworkInputs());
     this.queries.setMetadata('git_revision', source.sha);
@@ -1130,6 +1134,9 @@ export class CodeGraph {
           for (const p of this.resolver.typeScriptDependents(changed)) affected.add(p);
         }
         const touched = changed && [...new Set([...changed, ...affected])];
+        this.orchestrator.directCalls.clear();
+        this.orchestrator.retainedMisses = 0;
+        this.orchestrator.functionCuts = this.resolver.functionCuts;
         const result = await this.orchestrator.sync(options.onProgress, touched, affected);
 
         // Marker-first SCIP memo invalidation: ANY sync that re-extracted or
@@ -1232,6 +1239,15 @@ export class CodeGraph {
                 total,
               });
             });
+
+            // Skip staging transient TypeScript calls in the retry table. Use the
+            // same resolver and edge encoder once all current declarations exist.
+            for (const [path,{cut,refs}] of this.orchestrator.directCalls) {
+              const {resolved,unresolved} = this.resolver.resolveAll(refs);
+              this.queries.insertEdges(this.resolver.createEdges(resolved));
+              this.orchestrator.retainedMisses += this.queries.reconcileCalls(path,cut,unresolved);
+            }
+            this.orchestrator.directCalls.clear();
 
             // Retry previously-failed refs the changed files may now satisfy
             // (#1240). Scoped resolution above only re-resolves refs FROM the

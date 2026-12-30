@@ -7,6 +7,7 @@
  */
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
+import { FunctionReuse, type FunctionCheckpoint } from './function-reuse';
 import type * as TS from 'typescript';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 
@@ -35,6 +36,7 @@ export class TypeScriptCalls {
   private readonly program: TS.Program;
   private readonly imports = new Map<string, Set<string>>();
   private readonly sites = new WeakMap<TS.SourceFile, Map<number, TS.CallExpression[]>>();
+  private readonly partial = new WeakSet<TS.SourceFile>();
   private readonly symbols = new WeakMap<TS.SourceFile, Map<string, { start: number; id: string }[]>>();
 
   private readonly reuse: boolean;
@@ -43,10 +45,11 @@ export class TypeScriptCalls {
   // Only strings escape this program. No earlier checker, coordinates or misses.
   private readonly bindings: Bindings = new Map();
   private readonly prior?: Bindings;
-  readonly stats = { checks: 0, inherited: 0, lexical: 0, symbol: 0 };
+  readonly functions?: FunctionReuse;
+  readonly stats = { skippedBodies: 0, skippedCalls: 0, skippedMisses: 0, checks: 0, inherited: 0, lexical: 0, symbol: 0 };
 
   constructor(private readonly context: ResolutionContext, options: TypeScriptOptions, changed: readonly string[] = [],
-    previous?: TypeScriptCalls, modified: readonly string[] = []) {
+    previous?: TypeScriptCalls, modified: readonly string[] = [], private checkpoint?: FunctionCheckpoint) {
     this.root = context.getProjectRoot();
     const { ts, root } = this;
     const { source, config, conditions } = options;
@@ -117,7 +120,14 @@ export class TypeScriptCalls {
       return results;
     };
     this.program = ts.createProgram(roots, settings, host, old);
+    if (source && process.env.SPANNERCG_FUNCTIONS === '1') {
+      this.functions = new FunctionReuse(context,ts,this.program,old,previous?.functions,modified,f => path.resolve(root,f),checkpoint);
+    }
     old = undefined; // the host must not retain the chain of earlier programs
+  }
+
+  saveFunctions() {
+    if (this.checkpoint) this.functions?.save(this.ts,this.program,this.checkpoint);
   }
 
   private relative(file: string): string {
@@ -166,20 +176,26 @@ export class TypeScriptCalls {
     return [...seen].filter(f => indexed.has(f));
   }
 
+  call(ref: UnresolvedRef): ResolvedRef | null {
+    return this.functions ? this.functions.lookup(ref,() => this.resolve(ref),this.stats) : this.resolve(ref);
+  }
+
   resolve(ref: UnresolvedRef): ResolvedRef | null {
     const {ts, program} = this;
     const source = program.getSourceFile(path.resolve(this.root, ref.filePath));
     const start = source?.getLineStarts()[ref.line - 1];
     if (!source || start === undefined) return null;
     // Nested calls can start at the same offset, e.g. client.send().then().
+    const statement = this.functions?.statement(ref.filePath);
     let calls = this.sites.get(source);
+    if (statement === undefined && this.partial.delete(source)) calls = undefined;
     if (!calls) {
       const map = new Map<number, TS.CallExpression[]>();
       // An external module's own function wins over globals. Permit only
       // direct calls and the one declaration. ANY other occurrence (including
       // a shadow, overload or shorthand binding) rules that spelling out.
       const unique = new Map<string, Lexical>();
-      if (this.reuse && ts.isExternalModule(source) && !source.isDeclarationFile &&
+      if (statement === undefined && this.reuse && ts.isExternalModule(source) && !source.isDeclarationFile &&
           /\.[cm]?tsx?$/i.test(source.fileName) && !program.getSyntacticDiagnostics(source).length) {
         for (const stmt of source.statements) {
           if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body && !stmt.modifiers?.length)
@@ -205,7 +221,12 @@ export class TypeScriptCalls {
         }
         ts.forEachChild(node, visit);
       };
-      visit(source);
+      // A partial walk cannot prove uniqueness across the whole module.
+      if (statement === undefined) visit(source);
+      else {
+        this.partial.add(source);
+        visit(source.statements[statement]!);
+      }
       this.sites.set(source, calls = map);
       if (unique.size) this.lexical.set(source, unique);
     }
@@ -273,7 +294,9 @@ export class TypeScriptCalls {
     if (!byName) {
       byName = new Map();
       const lines = file.getLineStarts();
-      for (const n of this.context.getNodesInFile(relative)) {
+      const nodes = this.context.getNodesInFile(relative);
+      this.functions?.observe(relative,nodes);
+      for (const n of nodes) {
         if (n.kind === 'file' || n.kind === 'import') continue;
         if (!byName.has(n.name)) byName.set(n.name, []);
         byName.get(n.name)!.push({ start: lines[n.startLine - 1]! + n.startColumn, id: n.id });

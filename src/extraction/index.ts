@@ -44,6 +44,7 @@ import { detectFrameworks } from '../resolution/frameworks';
 import type { ResolutionContext } from '../resolution/types';
 import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
 import { ExtractionFacts } from './facts';
+import { patchCalls, type FunctionCut } from './function-cuts';
 import type { GitSource } from '../git-source';
 type FileStats = Pick<fs.Stats, 'size' | 'mtimeMs'>;
 
@@ -1470,8 +1471,14 @@ export class ExtractionOrchestrator {
 
   private rootDir: string;
   private queries: QueryBuilder;
+  functionCuts?: ReadonlyMap<string, FunctionCut>;
+  private readonly patched = new WeakSet<ExtractionResult>();
+  readonly directCalls = new Map<string,{cut:FunctionCut; refs:UnresolvedReference[]}>();
+  retainedMisses = 0;
+  private skippedBytes = 0;
   private facts?: ExtractionFacts;
   get cacheStats() {
+    if (this.skippedBytes) return { ...this.facts!.stats, skippedBytes: this.skippedBytes };
     return this.facts?.stats ?? { hits: 0, misses: 0, memoryHits: 0, diskHits: 0 };
   }
 
@@ -1481,7 +1488,19 @@ export class ExtractionOrchestrator {
   ): Promise<ExtractionResult> {
     if (!this.git && process.env.SPANNERCG_EXTRACTION_CACHE !== '1') return parse();
     this.facts ??= new ExtractionFacts(this.factsDb);
-    return this.facts.parse(file, hashContent(content), language, frameworks, parse);
+    const cut = language === 'typescript' && this.functionCuts?.get(file);
+    const old = cut && this.git?.previousFile(file);
+    return this.facts.parse(file, hashContent(content), language, frameworks, parse, cut && old ? {
+      hash: hashContent(old),
+      apply: parent => {
+        const result = patchCalls(file, parent, old, content, cut, frameworks);
+        if (result) {
+          this.skippedBytes += result.skipped;
+          if (process.env.SPANNERCG_DIRECT_CALLS === '1') this.patched.add(result.facts);
+        }
+        return result?.facts;
+      },
+    } : undefined);
   }
 
   /**
@@ -2469,6 +2488,21 @@ export class ExtractionOrchestrator {
       const ids = new Set(this.queries.getNodesByFile(filePath).map(n => n.id));
       if (!result.errors.length && ids.size === bundle.nodes.length && bundle.nodes.every(n => ids.has(n.id))) {
         this.queries.storeFileBundle(bundle, true);
+        return;
+      }
+    }
+
+    const cut = this.patched.has(result) && this.functionCuts?.get(filePath);
+    if (cut && existingFile && !existingFile.scipDocHash && this.git && !result.errors.length) {
+      const bundle = this.buildFreshStoreBundle(filePath,content,language,stats,result);
+      const ids = new Set(this.queries.getNodesByFile(filePath).map(n => n.id));
+      const refs = bundle.refs.filter(r => r.referenceKind === 'calls');
+      if (refs.length && refs.every(r => !r.candidates && r.language === 'typescript') &&
+          ids.size === bundle.nodes.length && bundle.nodes.every(n => ids.has(n.id))) {
+        // Sealed Git sync is marked pending until resolution and reconciliation finish.
+        bundle.refs = bundle.refs.filter(r => r.referenceKind !== 'calls');
+        this.queries.storeFileBundle(bundle,true,true);
+        this.directCalls.set(filePath,{cut,refs});
         return;
       }
     }

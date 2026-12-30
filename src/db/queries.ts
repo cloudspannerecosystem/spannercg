@@ -517,13 +517,19 @@ export class QueryBuilder {
     edges: Edge[];
     refs: UnresolvedReference[];
     file: FileRecord;
-  }, referencesOnly = false): void {
+  }, referencesOnly = false, retainCalls = false): void {
     this.db.transaction(() => {
       if (referencesOnly) {
         // Keep node identity, incoming edges and file order. The publication
         // journal can then cancel identical outgoing rows and retry records.
         this.db.prepare('DELETE FROM edges WHERE source IN (SELECT id FROM nodes WHERE file_path=?)').run(bundle.file.path);
-        this.db.prepare('DELETE FROM unresolved_refs WHERE file_path=?').run(bundle.file.path);
+        if (retainCalls) {
+          // A proven call-only edit preserves declaration identities and incoming edges.
+          this.db.prepare("DELETE FROM unresolved_refs WHERE file_path=? AND reference_kind!='calls'").run(bundle.file.path);
+          const move = this.db.prepare('UPDATE nodes SET start_line=?,end_line=?,updated_at=? WHERE id=?');
+          for (const n of bundle.nodes) move.run(n.startLine,n.endLine,n.updatedAt,n.id);
+          this.upsertFile(bundle.file);
+        } else this.db.prepare('DELETE FROM unresolved_refs WHERE file_path=?').run(bundle.file.path);
       } else this.insertNodes(bundle.nodes);
       if (bundle.edges.length > 0) {
         const rows: unknown[][] = [];
@@ -2328,6 +2334,32 @@ export class QueryBuilder {
       r.from_node_id, r.reference_name, r.reference_kind, Math.trunc(r.line), Math.trunc(r.col),
       r.candidates, r.file_path, r.language, r.name_tail
     );
+  }
+
+  // The compiler has already decided every call against the new graph.
+  // Keep parked misses outside the cut only on exact ordered tuple equality.
+  // A discrepancy costs a rewrite, never a stale answer.
+  reconcileCalls(file: string, cut: {start:number; oldEnd:number; end:number}, misses: UnresolvedReference[]) {
+    const {start, oldEnd, end} = cut, delta = end - oldEnd;
+    const outside = misses.filter(r => r.line < start || r.line > end);
+    const expected = outside.map(r => [r.fromNodeId,r.referenceName,r.line > end ? r.line-delta : r.line,
+      r.column,null,'typescript','failed',referenceNameTail(r.referenceName)]);
+    return this.db.transaction(() => {
+      const all = "file_path=? AND reference_kind='calls'";
+      const old = this.db.prepare(`SELECT json_group_array(json_array(from_node_id,reference_name,line,col,
+        candidates,language,status,name_tail)) AS rows FROM
+        (SELECT * FROM unresolved_refs WHERE ${all} AND line NOT BETWEEN ? AND ? ORDER BY id)`).get(file,start,oldEnd);
+      const keep = old?.rows === JSON.stringify(expected);
+      if (keep) {
+        this.db.prepare(`DELETE FROM unresolved_refs WHERE ${all} AND line BETWEEN ? AND ?`).run(file,start,oldEnd);
+        if (delta) this.db.prepare(`UPDATE unresolved_refs SET line=line+? WHERE ${all} AND line>?`).run(delta,file,oldEnd);
+      } else this.db.prepare(`DELETE FROM unresolved_refs WHERE ${all}`).run(file);
+      for (const r of misses) if (!keep || r.line >= start && r.line <= end) {
+        this.insertFailedRefRow({from_node_id:r.fromNodeId,reference_name:r.referenceName,reference_kind:'calls',
+          line:r.line,col:r.column,candidates:null,file_path:file,language:'typescript',name_tail:referenceNameTail(r.referenceName)});
+      }
+      return keep ? outside.length : 0;
+    })();
   }
 
   insertUnresolvedRef(ref: UnresolvedReference): void {

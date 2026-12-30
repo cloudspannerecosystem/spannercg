@@ -460,7 +460,7 @@ export class TreeSitterExtractor {
   /**
    * Parse and extract from the source code
    */
-  extract(): ExtractionResult {
+  extract(scope?: ExtractionResult): ExtractionResult {
     const startTime = Date.now();
 
     if (!isLanguageSupported(this.language)) {
@@ -544,7 +544,7 @@ export class TreeSitterExtractor {
 
       // Gate + flush function-as-value candidates (#756) while the file's
       // nodes and import refs are complete and the file node is still pushed.
-      this.flushFnRefCandidates();
+      this.flushFnRefCandidates(scope);
       this.flushValueRefs();
 
       if (packageNodeId) this.nodeStack.pop();
@@ -645,7 +645,7 @@ export class TreeSitterExtractor {
    * is not captured. Same-file registration — the dominant C pattern (static
    * callback + same-file ops struct) — is.
    */
-  private flushFnRefCandidates(): void {
+  private flushFnRefCandidates(scope?: ExtractionResult): void {
     if (this.fnRefCandidates.length === 0) return;
     const candidates = this.fnRefCandidates;
     this.fnRefCandidates = [];
@@ -656,7 +656,7 @@ export class TreeSitterExtractor {
     if (isGeneratedFile(this.filePath)) return;
 
     const definedHere = new Set<string>();
-    for (const n of this.nodes) {
+    for (const n of scope?.nodes ?? this.nodes) {
       if (n.kind === 'function' || n.kind === 'method') definedHere.add(n.name);
       // Python only (#1478): class-as-value is a first-class idiom (DRF
       // get_serializer_class, Meta.model, registry dicts), so same-file CLASS
@@ -679,7 +679,7 @@ export class TreeSitterExtractor {
     // segment — the simple name code uses to reference them.
     const QUALIFIED_IMPORT = /^[A-Za-z_$][A-Za-z0-9_$.\\]*[.\\]([A-Za-z_$][A-Za-z0-9_$]*)$/;
     const importedNames = new Set<string>();
-    for (const r of this.unresolvedReferences) {
+    for (const r of scope?.unresolvedReferences ?? this.unresolvedReferences) {
       if (r.referenceKind !== 'imports') continue;
       if (SIMPLE_NAME.test(r.referenceName)) {
         importedNames.add(r.referenceName);

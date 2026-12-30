@@ -13,6 +13,7 @@
  */
 
 import * as fs from 'fs';
+import type { FunctionCheckpoint } from './function-reuse';
 import type { GitSource } from '../git-source';
 import * as path from 'path';
 import { createHash } from 'node:crypto';
@@ -234,6 +235,7 @@ export class ReferenceResolver {
   private context: ResolutionContext;
   private frameworks: FrameworkResolver[] = [];
   private tsOptions?: TypeScriptOptions;
+  checkpoint?: FunctionCheckpoint;
   private tsCalls?: TypeScriptCalls;
   private previousCalls?: TypeScriptCalls;
 
@@ -249,10 +251,17 @@ export class ReferenceResolver {
 
   private compiler(roots: readonly string[] = []): TypeScriptCalls {
     if (!this.tsCalls) {
-      this.tsCalls = new TypeScriptCalls(this.context, this.tsOptions!, roots, this.previousCalls, this.git?.changed);
+      this.tsCalls = new TypeScriptCalls(this.context, this.tsOptions!, roots, this.previousCalls, this.git?.changed, this.checkpoint);
       this.previousCalls = undefined;
     }
     return this.tsCalls;
+  }
+
+  saveFunctions() { this.tsCalls?.saveFunctions(); }
+
+  get functionCuts() {
+    const reuse = this.tsCalls?.functions;
+    return reuse?.ready ? reuse.cuts : undefined;
   }
 
   typeScriptImports(): Iterable<[string,string]> {
@@ -934,7 +943,7 @@ export class ReferenceResolver {
    */
   resolveOne(ref: UnresolvedRef): ResolvedRef | null {
     if (this.tsOptions && ref.referenceKind === 'calls' && (ref.language === 'typescript' || ref.language === 'tsx')) {
-      return this.compiler().resolve(ref);
+      return this.compiler().call(ref);
     }
     // Skip built-in/external references
     if (this.isBuiltInOrExternal(ref)) {
