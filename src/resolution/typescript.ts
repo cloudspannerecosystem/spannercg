@@ -25,6 +25,9 @@ export interface TypeScriptOptions {
   };
 }
 
+type Lexical = { declaration: TS.Identifier; answer?: string | null; inherited?: boolean };
+type Bindings = Map<string, Map<string, string>>;
+
 /** One semantic view per snapshot. Only explicit callers require TypeScript. */
 export class TypeScriptCalls {
   private readonly ts: typeof TS = require('typescript');
@@ -34,11 +37,21 @@ export class TypeScriptCalls {
   private readonly sites = new WeakMap<TS.SourceFile, Map<number, TS.CallExpression[]>>();
   private readonly symbols = new WeakMap<TS.SourceFile, Map<string, { start: number; id: string }[]>>();
 
+  private readonly reuse: boolean;
+  private readonly lexical = new WeakMap<TS.SourceFile, Map<string, Lexical>>();
+  private readonly answers = new WeakMap<TS.Symbol, string | null>();
+  // Only strings escape this program. No earlier checker, coordinates or misses.
+  private readonly bindings: Bindings = new Map();
+  private readonly prior?: Bindings;
+  readonly stats = { checks: 0, inherited: 0, lexical: 0, symbol: 0 };
+
   constructor(private readonly context: ResolutionContext, options: TypeScriptOptions, changed: readonly string[] = [],
     previous?: TypeScriptCalls, modified: readonly string[] = []) {
     this.root = context.getProjectRoot();
     const { ts, root } = this;
     const { source, config, conditions } = options;
+    this.reuse = !!source && process.env.SPANNERCG_TS_REUSE === '1';
+    if (this.reuse) this.prior = previous?.bindings;
     // Explicit inputs only. Resolving an import must never consult a dirty
     // checkout or the compiler process's own ambient node_modules tree.
     const extra = new Map(options.declarations);
@@ -162,7 +175,29 @@ export class TypeScriptCalls {
     let calls = this.sites.get(source);
     if (!calls) {
       const map = new Map<number, TS.CallExpression[]>();
+      // An external module's own function wins over globals. Permit only
+      // direct calls and the one declaration. ANY other occurrence (including
+      // a shadow, overload or shorthand binding) rules that spelling out.
+      const unique = new Map<string, Lexical>();
+      if (this.reuse && ts.isExternalModule(source) && !source.isDeclarationFile &&
+          /\.[cm]?tsx?$/i.test(source.fileName) && !program.getSyntacticDiagnostics(source).length) {
+        for (const stmt of source.statements) {
+          if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body && !stmt.modifiers?.length)
+            unique.set(stmt.name.text, { declaration: stmt.name });
+          if (ts.isImportDeclaration(stmt)) {
+            const names = stmt.importClause?.namedBindings;
+            if (names && ts.isNamedImports(names)) for (const {name} of names.elements)
+              unique.set(name.text, { declaration: name });
+          }
+        }
+        unique.delete('arguments');
+      }
       const visit = (node: TS.Node): void => {
+        if (unique.size) {
+          if (ts.isWithStatement(node) || ts.isModuleDeclaration(node) || ts.isEnumDeclaration(node)) unique.clear();
+          if (ts.isIdentifier(node) && unique.has(node.text) && unique.get(node.text)!.declaration !== node &&
+              !(ts.isCallExpression(node.parent) && node.parent.expression === node)) unique.delete(node.text);
+        }
         if (ts.isCallExpression(node)) {
           const pos = node.getStart(source);
           if (!map.has(pos)) map.set(pos, []);
@@ -172,6 +207,7 @@ export class TypeScriptCalls {
       };
       visit(source);
       this.sites.set(source, calls = map);
+      if (unique.size) this.lexical.set(source, unique);
     }
     const matches = calls.get(start + ref.column)?.filter(c => {
       const name = c.expression;
@@ -179,16 +215,50 @@ export class TypeScriptCalls {
         : name.getText(source) === ref.referenceName;
     });
     if (matches?.length !== 1) return null;
-    const call = matches[0]!, checker = program.getTypeChecker();
-    const callee = ts.isPropertyAccessExpression(call.expression) ? call.expression.name : call.expression;
+    const expr = matches[0]!.expression;
+    const entry = ts.isIdentifier(expr) ? this.lexical.get(source)?.get(expr.text) : undefined;
+    if (entry && entry.answer === undefined) {
+      const name = entry.declaration;
+      // Validate a relocated definition against the CURRENT graph. Imports
+      // always re-enter the checker once per program, even on a prior miss.
+      if (ts.isFunctionDeclaration(name.parent)) {
+        const prior = this.prior?.get(ref.filePath)?.get(name.text);
+        if (prior && prior === this.target(name.parent)) {
+          entry.answer = prior;
+          entry.inherited = true;
+        }
+      }
+      entry.answer ??= this.bind(expr);
+      if (entry.answer && ts.isFunctionDeclaration(name.parent)) {
+        if (!this.bindings.has(ref.filePath)) this.bindings.set(ref.filePath, new Map());
+        this.bindings.get(ref.filePath)!.set(name.text, entry.answer);
+      }
+    } else if (entry && !entry.inherited) this.stats.lexical++;
+    if (entry?.inherited) this.stats.inherited++;
+    const targetNodeId = entry ? entry.answer : this.bind(expr);
+    return targetNodeId ? {original:ref, targetNodeId, confidence:1, resolvedBy:'typescript'} : null;
+  }
+
+  private bind(expr: TS.Expression): string | null {
+    const {ts} = this, checker = this.program.getTypeChecker();
+    this.stats.checks++;
+    const callee = ts.isPropertyAccessExpression(expr) ? expr.name : expr;
     let symbol = checker.getSymbolAtLocation(callee);
-    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    if (!symbol) return null;
+    if (symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    const cached = this.reuse ? this.answers.get(symbol) : undefined;
+    if (cached !== undefined) { this.stats.symbol++; return cached; }
     // The signature of a callable getter describes its return type. The edge
     // belongs to the getter itself. For overloads bind the unique implementation.
-    const defs = symbol?.getDeclarations()?.filter(d => !ts.isSetAccessorDeclaration(d) &&
+    const defs = symbol.getDeclarations()?.filter(d => !ts.isSetAccessorDeclaration(d) &&
       (!(ts.isMethodDeclaration(d) || ts.isFunctionDeclaration(d)) || !!d.body));
-    if (defs?.length !== 1) return null;
-    const declaration = defs[0] as TS.NamedDeclaration;
+    const target = defs?.length === 1 ? this.target(defs[0] as TS.NamedDeclaration) : null;
+    if (this.reuse) this.answers.set(symbol, target);
+    return target;
+  }
+
+  private target(declaration: TS.NamedDeclaration): string | null {
+    const {ts} = this;
     const name = declaration.name;
     if (!name || !ts.isIdentifier(name)) return null;
     const file = name.getSourceFile(), relative = this.relative(file.fileName);
@@ -211,7 +281,6 @@ export class TypeScriptCalls {
       this.symbols.set(file, byName);
     }
     const targets = byName.get(name.text)?.filter(n => from <= n.start && n.start <= to);
-    return targets?.length === 1
-      ? { original: ref, targetNodeId: targets[0]!.id, confidence: 1, resolvedBy: 'typescript' } : null;
+    return targets?.length === 1 ? targets[0]!.id : null;
   }
 }
