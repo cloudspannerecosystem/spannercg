@@ -25,11 +25,13 @@
  * Gated exactly like spanner-store.test.ts (local Spanner Omni or Cloud Spanner
  * test instance).
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import CodeGraph from '../src/index';
+import { RepoRouter } from '../src/mcp/repo-router';
+import { ToolHandler } from '../src/mcp/tools';
 import { SpannerStore } from '../src/db/spanner-store';
 import { findNearestCodeGraphRoot, isSpannerAttachRoot } from '../src/directory';
 import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
@@ -81,7 +83,7 @@ function writeFixture(dir: string): void {
 
 function targetConfig() {
   return USE_CLOUD
-    ? { gcpProjectId: GCP_PROJECT, instance: REAL_INSTANCE!, database: DB_ID }
+    ? { backend: 'cloud' as const, gcpProjectId: GCP_PROJECT, instance: REAL_INSTANCE!, database: DB_ID }
     : omniGraphConfig(DB_ID);
 }
 
@@ -159,7 +161,7 @@ describe.runIf(ENABLED)('spannercg: local index → push → attach', () => {
   it('first push creates the database and transfers every file', async () => {
     expect(writer.hasSpannerBackend()).toBe(true);
     expect(writer.isAttached()).toBe(false);
-    const res = await writer.pushToSpanner();
+    const res = await writer.pushToSpanner({ storeSource: true });
     expect(res.filesPushed).toBeGreaterThan(0);
     expect(res.filesDeleted).toBe(0);
     const localCount = await writer.getStats();
@@ -170,6 +172,34 @@ describe.runIf(ENABLED)('spannercg: local index → push → attach', () => {
     expect(await store.getMetadata('schema_version')).toBe('1');
     await store.close();
   }, 120_000);
+
+  it('reads a known remote file on a cold router without listing or starting search', async () => {
+    const getRepo = vi.fn(async () => ({
+      repo_id: REPO_ID, graph_database: DB_ID, updated_at: new Date().toISOString(),
+      languages: null, head_sha: null, git_remote: null, default_branch: null, extractor_version: null,
+      artifact_policy: 'optional', writer_epoch: 1, active_job_id: null,
+    }));
+    const listRepos = vi.fn(async () => []);
+    const router = new RepoRouter(targetConfig(), { getRepo, listRepos });
+    const handler = new ToolHandler(null);
+    handler.setRepoRouter(router);
+    const files = vi.spyOn(SpannerStore.prototype, 'getAllFiles');
+    const file = vi.spyOn(SpannerStore.prototype, 'getFileByPath');
+    const search = vi.spyOn(SpannerStore.prototype, 'startSearchShim');
+    try {
+      const result = await handler.execute('spannercg_node', { repo: REPO_ID, file: 'src/lib.ts', limit: 1 });
+      expect(result.content[0]!.text).toContain('1\texport function greet');
+      expect(result.content[0]!.text).toContain('src/app.ts');
+      expect(getRepo).toHaveBeenCalledTimes(1);
+      expect(file).toHaveBeenCalledTimes(1);
+      expect(listRepos).not.toHaveBeenCalled();
+      expect(files).not.toHaveBeenCalled();
+      expect(search).not.toHaveBeenCalled();
+    } finally {
+      router.closeAll();
+      vi.restoreAllMocks();
+    }
+  }, 60_000);
 
   it('coordinates never touch the repo; a legacy spanner block is not an attach root', () => {
     // On-disk invariant: after init + index + push, the committed file still

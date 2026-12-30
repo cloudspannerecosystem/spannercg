@@ -15,7 +15,8 @@
 
 import { Node as SyntaxNode } from 'web-tree-sitter';
 import * as crypto from 'crypto';
-import { NodeKind } from '../types';
+import type { NodeKind, Node as SymbolNode } from '../types';
+import { symbolIdentity } from './extraction-version';
 
 /**
  * Generate a unique node ID
@@ -29,12 +30,32 @@ export function generateNodeId(
   name: string,
   line: number
 ): string {
+  return nodeHash(kind, `${filePath}:${kind}:${name}:${line}`);
+}
+
+function nodeHash(kind: NodeKind, key: string): string {
   const hash = crypto
     .createHash('sha256')
-    .update(`${filePath}:${kind}:${name}:${line}`)
+    .update(key)
     .digest('hex')
     .substring(0, 32);
   return `${kind}:${hash}`;
+}
+
+/** Per-file declaration identity shared by the WASM walker and native decoder.
+ * Only otherwise indistinguishable siblings depend on encounter order. */
+export function semanticIds() {
+  const version = symbolIdentity();
+  if (!version) return undefined;
+  const seen = new Map<string, number>();
+  return ({ filePath, kind, qualifiedName, signature, isStatic }: SymbolNode) => {
+    const callable = kind === 'function' || kind === 'method';
+    const key = JSON.stringify([version, filePath, kind, qualifiedName.replace(/\$anon@\d+>/g, '$anon>'),
+      callable ? signature : null, Boolean(isStatic)]);
+    const ordinal = seen.get(key) ?? 0;
+    seen.set(key, ordinal + 1);
+    return nodeHash(kind, `${key}:${ordinal}`);
+  };
 }
 
 /**

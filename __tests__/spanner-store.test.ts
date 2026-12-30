@@ -23,7 +23,7 @@
  *   SPANNERCG_SPANNER_TEST_PROJECT=<gcp-project>
  * Skips cleanly when neither is reachable (unless `SPANNERCG_OMNI_REQUIRED=1`).
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -182,6 +182,26 @@ export function main(): void {
   async function both<T>(fn: (store: GraphStore) => Promise<T>): Promise<[T, T]> {
     return Promise.all([fn(sqlite), fn(spanner)]);
   }
+
+  it('serves exact symbol lookups before building the ranked search index', async () => {
+    const start = vi.spyOn(spanner, 'startSearchShim');
+    try {
+      await spanner.getNodesByName('run');
+      await spanner.getNodesByNames(['run', 'helper']);
+      const folded = await spanner.getNodesByLowerNames(['run', 'helper']);
+      await spanner.getNodesByQualifiedNameExact('WorkerService');
+      const names = ['run', 'WorkerService', 'helper'];
+      const before = await spanner.findNodesByExactName(names);
+      expect(before.length).toBeGreaterThan(0);
+      expect(start).not.toHaveBeenCalled();
+      await Promise.all([spanner.searchNodes('WorkerService'), spanner.searchNodes('helper')]);
+      expect(start).toHaveBeenCalled();
+      expect(await spanner.findNodesByExactName(names)).toEqual(before);
+      expect(await spanner.getNodesByLowerNames(['run', 'helper'])).toEqual(folded);
+    } finally {
+      start.mockRestore();
+    }
+  });
 
   it('agrees on node and edge counts', async () => {
     const [a, b] = await both((s) => s.getNodeAndEdgeCount());

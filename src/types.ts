@@ -272,6 +272,9 @@ export interface FileRecord {
 
   /** Extractor version that produced this file's rows (derivation part, remote only). */
   extractorVersion?: string;
+
+  /** Versioned anchor translation from the remote file receipt. */
+  positionMap?: string;
 }
 
 // =============================================================================
