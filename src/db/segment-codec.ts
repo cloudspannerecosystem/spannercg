@@ -87,8 +87,34 @@ export class SegmentSnapshot extends SqliteStore {
   }
 }
 
-// Restore in manifest order for FTS ties. Plain INSERT and deferred foreign
-// keys reject duplicate nodes, dangling edges and dropped retry records.
+// Both readers validate the same tuple shapes and file ownership.
+export function visitSegment(graph: unknown, sites: unknown,
+  visit: (table: number, row: unknown[], point: unknown[]) => void) {
+  if (!Array.isArray(graph) || !Array.isArray(sites) || graph.length !== tables.length || sites.length !== tables.length) {
+    throw Error('Malformed graph segment');
+  }
+  const owners = new Set<string>();
+  tables.forEach((table, i) => {
+    const rows = graph[i], points = sites[i];
+    if (!Array.isArray(rows) || !Array.isArray(points) || rows.length !== points.length) throw Error('Incomplete sites');
+    const width = table.graph.split(',').length, coords = table.sites.split(',').length;
+    for (const [j, row] of rows.entries()) {
+      const point = points[j];
+      if (!Array.isArray(row) || !Array.isArray(point) || row.length !== width || point.length !== coords) {
+        throw Error('Malformed segment row');
+      }
+      if (table.name === 'nodes') {
+        if (typeof row[0] !== 'string' || owners.has(row[0])) throw Error('Invalid segment node');
+        owners.add(row[0]);
+      } else if (!owners.has(row[0])) throw Error('Invalid segment owner');
+      visit(i, row, point);
+    }
+  });
+  return owners;
+}
+
+// Restore in manifest order for FTS ties. Plain INSERT and a final foreign
+// key check reject duplicate nodes, dangling edges and dropped retry records.
 export function hydrateSegments(files: SegmentFile[], metadata: Record<string, string>,
   get: (digest: string) => unknown): SegmentSnapshot {
   const { db } = createDatabase(':memory:');
@@ -99,7 +125,7 @@ export function hydrateSegments(files: SegmentFile[], metadata: Record<string, s
     // As in SearchShim, build FTS once after loading instead of on every row.
     // Snapshot readers never run the resolver or mutate retry rows. Keep
     // the status index for pending counts, skip five writer-only indexes.
-    db.exec(`PRAGMA foreign_keys=ON; DROP TRIGGER nodes_ai;
+    db.exec(`PRAGMA foreign_keys=OFF; DROP TRIGGER nodes_ai;
       DROP INDEX idx_unresolved_from_node; DROP INDEX idx_unresolved_name;
       DROP INDEX idx_unresolved_file_path; DROP INDEX idx_unresolved_from_name;
       DROP INDEX idx_unresolved_failed_tail;`);
@@ -107,39 +133,34 @@ export function hydrateSegments(files: SegmentFile[], metadata: Record<string, s
       VALUES(?,?,?,?,?,?,?,?,?)`);
     const inserts = tables.map(t => {
       const columns = t.graph + ',' + t.sites + (t.name === 'edges' ? '' : ',file_path');
-      return db.prepare(`INSERT INTO ${t.name}(${columns}) VALUES(${columns.split(',').map(() => '?')})`);
+      return (rows: unknown[][]) => queries.runBatched('segment:' + t.name,
+        `INSERT INTO ${t.name}(${columns}) VALUES `, `(${columns.split(',').map(() => '?')})`, rows);
     });
     db.transaction(() => {
-      db.exec('PRAGMA defer_foreign_keys=ON');
+      // Check the private DB once before publication. Deferred checks can
+      // re-scan unindexed retry rows for every later parent insertion.
+      const batches = tables.map((): unknown[][] => []);
       for (const f of files) {
         file.run(f.path, f.contentHash, f.language, f.size, f.modifiedAt, f.indexedAt, f.nodeCount, f.errors, f.scipDocHash);
         if (f.body !== undefined) bodies.set(f.path, checkedBody(get(f.body), f.contentHash));
         const graph = get(f.graph), sites = get(f.sites);
-        if (!Array.isArray(graph) || !Array.isArray(sites) || graph.length !== tables.length || sites.length !== tables.length) {
-          throw Error('Malformed graph segment');
-        }
-        const owners = new Set<string>();
-        inserts.forEach((stmt, i) => {
-          const rows = graph[i], points = sites[i], table = tables[i]!;
-          if (!Array.isArray(rows) || !Array.isArray(points) || rows.length !== points.length) throw Error('Incomplete sites');
-          const width = table.graph.split(',').length, coords = table.sites.split(',').length;
-          for (const [j, row] of rows.entries()) {
-            const point = points[j];
-            if (!Array.isArray(row) || !Array.isArray(point) || row.length !== width || point.length !== coords) {
-              throw Error('Malformed segment row');
-            }
-            if (table.name === 'nodes') owners.add(row[0]);
-            else if (!owners.has(row[0])) throw Error('Invalid segment owner');
-            stmt.run(...row, ...point, ...(table.name === 'edges' ? [] : [f.path]));
+        visitSegment(graph, sites, (i, row, point) => {
+          const batch = batches[i]!;
+          batch.push(tables[i]!.name === 'edges' ? [...row, ...point] : [...row, ...point, f.path]);
+          if (batch.length === 128) {
+            inserts[i]!(batch);
+            batch.length = 0;
           }
         });
       }
+      batches.forEach((batch, i) => inserts[i]!(batch));
+      if (db.prepare('PRAGMA foreign_key_check').get()) throw Error('FOREIGN KEY constraint failed');
       db.exec(`INSERT INTO nodes_fts(nodes_fts) VALUES ('rebuild');
         CREATE INDEX idx_segment_name_nocase ON nodes(name COLLATE NOCASE)`);
       for (const [k, v] of Object.entries(metadata)) queries.setMetadata(k, v);
       queries.insertNameSegmentsBatch(queries.getDistinctNodeNames(-1, 0));
     })();
-    db.exec('PRAGMA query_only=ON');
+    db.exec('PRAGMA foreign_keys=ON; PRAGMA query_only=ON');
     return new SegmentSnapshot(db, bodies);
   } catch (err) {
     db.close();

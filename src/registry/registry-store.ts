@@ -692,7 +692,19 @@ export class RegistryStore {
   }
 
   async getSegmentHead(repoId: string) {
-    const [row] = await this.q<{segment_root: string | null; head_sha: string | null; graph_database: string}>(
+    type Head = {segment_root: string | null; head_sha: string | null; graph_database: string};
+    await this.ensureReady();
+    try {
+      const [rows] = await withOmniHealthWatch(this.profile, () => this.db.table('repos').read({
+        columns: ['segment_root', 'head_sha', 'graph_database'], ranges: [{startClosed: [repoId], endClosed: [repoId]}],
+        json: true, gaxOptions: { timeout: READ_TIMEOUT_MS },
+      }));
+      return (rows as Head[])[0];
+    } catch (err) {
+      this.onRpcError(err);
+      if (![3, 5, 7, 9, 12].includes((err as {code?: number}).code ?? -1)) throw err;
+    }
+    const [row] = await this.q<Head>(
       'SELECT segment_root, head_sha, graph_database FROM repos WHERE repo_id = @repo', {repo: repoId});
     return row;
   }

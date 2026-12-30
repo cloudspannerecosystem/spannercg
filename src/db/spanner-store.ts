@@ -408,9 +408,9 @@ export class SpannerStore implements GraphStore {
   /** Closed prefix ranges bind the repository on every pooled read. Even
    *  an unrestricted node scan is restricted to that repository in a pool. */
   private async readPrefixes<T>(
-    table: 'nodes' | 'edges' | 'unresolved_refs',
+    table: 'nodes' | 'edges' | 'unresolved_refs' | 'graph_segments',
     columns: string[],
-    by?: { index: string; keys: string[] }
+    by?: { index?: string; keys: string[] }
   ): Promise<T[] | null> {
     if (by && !by.keys.length) return [];
     const scope = this.repoId ? [this.repoId] : [];
@@ -2436,7 +2436,8 @@ export class SpannerStore implements GraphStore {
   // --- metadata / segment vocab ---
 
   async readSegments(keys: string[]): Promise<Map<string, string>> {
-    const rows = await this.q<{digest: string; payload: string}>(
+    type Part = {digest: string; payload: string};
+    const rows = await this.readPrefixes<Part>('graph_segments', ['digest', 'payload'], {keys}) ?? await this.q<Part>(
       'SELECT digest, payload FROM graph_segments WHERE digest IN UNNEST(@keys)', {keys});
     return new Map(rows.map(r => [r.digest, r.payload]));
   }

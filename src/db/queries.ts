@@ -165,7 +165,7 @@ function rowToNode(row: NodeRow): Node {
 /**
  * Convert database row to Edge object
  */
-function rowToEdge(row: EdgeRow): Edge {
+export function rowToEdge(row: Omit<EdgeRow, 'id'>): Edge {
   return {
     source: row.source,
     target: row.target,
@@ -273,7 +273,7 @@ export class QueryBuilder {
    * Run `rows` through a multi-row `INSERT` built as `head + (tuple,)*n`,
    * decomposed greedily into the cached batch sizes. Preserves row order.
    */
-  private runBatched(kind: string, head: string, tuple: string, rows: unknown[][]): void {
+  runBatched(kind: string, head: string, tuple: string, rows: unknown[][]): void {
     if (rows.length === 0) return;
     let i = 0;
     for (const size of QueryBuilder.BATCH_SIZES) {

@@ -1,6 +1,6 @@
 # Immutable graph snapshots for Git writers
 
-Use this experimental format for bounded repositories with many reads per revision. A reader opens one committed revision and can keep serving it while a successor publishes. The existing row writer and Spanner query APIs remain the default. The segment reader has a higher startup cost because it builds a local SQLite graph.
+Use this experimental format for bounded repositories with many reads per revision. A reader opens one committed revision and can keep serving it while a successor publishes. The existing row writer and Spanner query APIs remain the default. The full reader builds a local SQLite graph. For caller and callee lookups by known node ID, you can skip that build.
 
 ## Try it
 
@@ -30,6 +30,25 @@ try {
 
 Use the existing graph and registry connection options. The database name in the registry must match the graph configuration, including the `shared:` prefix. A reader needs access to both databases. Keep the handle across requests and reopen to observe a later revision. A failed refresh can leave the previous handle in service.
 
+### Follow callers across revisions
+
+Create one reader per repository and access context. Keep the returned snapshot for a consistent sequence of queries. Call the reader again to pin the latest committed root.
+
+```js
+const { createSegmentEdgeReader } = require('./dist')
+const openEdges = createSegmentEdgeReader(graphConfig, registryConfig)
+const before = await openEdges()
+const callers = await before.getIncomingEdges(nodeId, ['calls'])
+// After the next publication, both handles still refer to their own roots.
+const after = await openEdges()
+const callees = await after.getOutgoingEdges(nodeId)
+console.log(before.root, after.root, after.sha, callers.length, callees.length)
+```
+
+Each open reads the registry and verifies the manifest, even for an unchanged Git SHA. Any file can add a caller. On a cold open the reader fetches every graph and site pair in one request. On refresh it fetches pairs missing from the last successful open. A path, graph digest or site digest change requires a new projection. Before returning it checks owners, duplicate nodes and edges, and all targets against the new file set. An old handle never sees the new projections.
+
+This reader serves only incoming and outgoing edges. It skips source objects, SQLite, text search and retry storage. Use `openSegmentSnapshot` for source validation, search or a complete integrity check. A cache hit trusts previously verified immutable bytes and cannot detect subsequent storage damage to those objects. Start a new reader to force fresh graph and site reads. Network handles close before return. Release the reader and snapshots when the access context ends or before retiring the scope. There is no process-wide or disk cache.
+
 ## What gets written
 
 For each changed owner the writer packs the SQLite rows in a deterministic order. A file owns declarations, outbound edges and unresolved references, including failed retries. The writer separates three independently addressed objects.
@@ -52,7 +71,7 @@ The self-contained manifest lists file descriptors and object keys in search tie
 
 A writer that loses its lease can leave unreachable objects. It cannot change the root. A crash after staging leaves the prior revision readable. A lost acknowledgment after completion leaves a committed root and forces local reconciliation. Repeating the same SHA can change the source policy, so readers always use the root returned with the head. A reader never falls back to data in a neighboring repository or to a partially populated row graph.
 
-Opening a nonempty snapshot takes three strong reads for the registry head, manifest and referenced objects. The reader verifies hashes, cardinality, ownership, source hashes and SQLite foreign keys. It builds the usual FTS index once, enables query-only mode and closes the network handles. The returned store implements the local graph query interface plus file content lookup. Native GQL, the ordinary attach API, the dashboard and stateless hydration still require the row format.
+Opening a nonempty full snapshot takes three strong reads for the registry head, manifest and referenced objects. The reader verifies hashes, cardinality, ownership, source hashes and SQLite foreign keys. The reader batches inserts in manifest order and runs `foreign_key_check` on the private database before commit. It builds the usual FTS index once, enables query-only mode and closes the network handles. The returned store implements the local graph query interface plus file content lookup. Native GQL, the ordinary attach API, the dashboard and stateless hydration still require the row format.
 
 ## Deployment and rollback
 
