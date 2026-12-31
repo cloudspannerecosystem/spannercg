@@ -451,7 +451,9 @@ TypeScript · JavaScript · ArkTS · Python · Go · Rust · Java · C# · VB.NE
 
 For Bash (`.sh` and `.bash`), SpannerCG links bare and simply quoted commands inside functions and at file scope to unambiguous top-level functions in the same script. Dynamic dispatch and calls across sourced scripts remain unresolved. Bash callers include the call site in `callLine`.
 
-`spannercg index` lists skipped file counts for every unsupported extension. `spannercg callers <symbol> -j` returns `found: false` with an empty `callers` array when no exact or qualified match exists. A known symbol with no callers keeps the existing empty array without that flag. Interactive output still allows approximate matches.
+`spannercg index` groups skipped files by extension and lists skipped files without an extension under `(no extension)`.
+
+`spannercg callers <symbol> -j` returns `found: false` with an empty `callers` array when no exact or qualified match exists. A known symbol with no resolved callers keeps the existing empty array without that flag. Interactive output still allows approximate matches.
 
 Compiler-verified accuracy through `--scip` is available for TypeScript/JavaScript, Python, Java, Kotlin, C#, Go, Rust, Ruby, and C/C++. Every other language indexes with best-effort reference resolution.
 

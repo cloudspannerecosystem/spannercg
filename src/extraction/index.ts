@@ -108,7 +108,7 @@ export interface IndexResult {
    * counts. Only set by full-index runs (indexAll), not indexFiles/sync.
    */
   filesDiscovered?: number;
-  /** Visible files rejected by extension before the indexable-file count. */
+  /** Visible files rejected by extension. The empty key counts extensionless files. */
   skippedByExtension?: Record<string, number>;
   nodesCreated: number;
   edgesCreated: number;
@@ -1254,7 +1254,7 @@ function acceptSourceFile(
   if (isSourceFile(file, overrides)) return true;
   if (skipped) {
     const ext = path.extname(file).toLowerCase();
-    if (ext) skipped.set(ext, (skipped.get(ext) ?? 0) + 1);
+    skipped.set(ext, (skipped.get(ext) ?? 0) + 1);
   }
   return false;
 }

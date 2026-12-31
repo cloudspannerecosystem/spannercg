@@ -420,7 +420,7 @@ function printIndexResult(clack: typeof import('@clack/prompts'), result: IndexR
   const skipped = Object.entries(result.skippedByExtension ?? {});
   if (skipped.length) {
     skipped.sort(([a, n], [b, m]) => m - n || a.localeCompare(b));
-    const summary = skipped.map(([ext, count]) => `${ext} (${count})`);
+    const summary = skipped.map(([ext, count]) => `${ext || '(no extension)'} (${count})`);
     clack.log.info(`Skipped unsupported extensions: ${summary.join(', ')}`);
   }
 

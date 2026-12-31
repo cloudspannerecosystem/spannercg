@@ -158,13 +158,17 @@ describe('mixed-language caller coverage (#82)', () => {
     expect(runCodegraph(['index'], dir)).toContain('.fish (1)');
   }, 30_000);
 
-  it.each([false, true])('counts only visible unsupported extensions (git=%s)', git => {
+  it.each([false, true])('counts skipped files with and without extensions (git=%s)', git => {
     if (git) execFileSync('git', ['init', '-q'], { cwd: dir });
-    fs.writeFileSync(path.join(dir, '.gitignore'), 'ignored.xyz\n');
-    for (const file of ['one.xyz', 'two.XYZ', 'ignored.xyz']) fs.writeFileSync(path.join(dir, file), '');
+    fs.writeFileSync(path.join(dir, '.gitignore'), '.gitignore\nignored.xyz\nignored\n');
+    for (const file of ['one.xyz', 'two.XYZ', 'ignored.xyz', 'ignored']) fs.writeFileSync(path.join(dir, file), '');
+    fs.writeFileSync(path.join(dir, 'tool'), '#!/usr/bin/env bash\nlaunch() { :; }\n');
+    fs.mkdirSync(path.join(dir, 'conf'));
+    fs.writeFileSync(path.join(dir, 'conf', 'routes'), '# Play routes\n');
     const output = runCodegraph(['index'], dir);
-    expect(output).toContain('Indexed 2 files');
+    expect(output).toContain('Indexed 3 files');
     expect(output).toContain('.xyz (2)');
+    expect(output).toContain('(no extension) (1)');
     expect(output).not.toContain('PARTIAL');
   }, 30_000);
 });
