@@ -16,6 +16,7 @@
 
 import { Node as SyntaxNode } from 'web-tree-sitter';
 import {
+  Edge,
   Node,
   NodeKind,
   UnresolvedReference,
@@ -62,6 +63,8 @@ export interface ExtractorContext {
   visitNode(node: SyntaxNode): void;
   /** Visit a function body to extract calls */
   visitFunctionBody(body: SyntaxNode, functionId: string): void;
+  /** Record an edge when both endpoints are already known in this file. */
+  addEdge(edge: Edge): void;
   /** Add an unresolved reference */
   addUnresolvedReference(ref: UnresolvedReference): void;
   /** Push a node ID onto the scope stack (for containment/qualified name building) */

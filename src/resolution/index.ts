@@ -139,6 +139,12 @@ const GO_BUILT_INS = new Set([
  *  identical to what the LRU would cache for them, without the eviction cost. */
 const EMPTY_NODES: Node[] = Object.freeze([]) as unknown as Node[];
 
+// Bash calls resolve during extraction. Neither a shell function nor a
+// filename like tools.sh should capture another language's call.
+function isGlobalCandidate(node: Node): boolean {
+  return node.language !== 'bash';
+}
+
 const PASCAL_UNIT_PREFIXES = [
   'System.', 'Winapi.', 'Vcl.', 'Fmx.', 'Data.', 'Datasnap.',
   'Soap.', 'Xml.', 'Web.', 'REST.', 'FireDAC.', 'IBX.',
@@ -460,7 +466,7 @@ export class ReferenceResolver {
         if (this.knownNames && !this.knownNames.has(name)) return EMPTY_NODES;
         const cached = this.nameCache.get(name);
         if (cached !== undefined) return cached;
-        const result = this.queries.getNodesByName(name);
+        const result = this.queries.getNodesByName(name).filter(isGlobalCandidate);
         this.nameCache.set(name, result);
         return result;
       },
@@ -469,14 +475,7 @@ export class ReferenceResolver {
         const key = `${language} ${typeName}::${methodName}`;
         const cached = this.methodMatchCache.get(key);
         if (cached !== undefined) return cached;
-        let candidates =
-          this.knownNames && !this.knownNames.has(methodName)
-            ? EMPTY_NODES
-            : this.nameCache.get(methodName);
-        if (candidates === undefined) {
-          candidates = this.queries.getNodesByName(methodName);
-          this.nameCache.set(methodName, candidates);
-        }
+        const candidates = this.context.getNodesByName(methodName);
         const want = `${typeName}::${methodName}`;
         let matches: Node[];
         if (typeName.includes('::') || methodName.includes(':')) {
@@ -532,7 +531,7 @@ export class ReferenceResolver {
       getNodesByQualifiedName: (qualifiedName: string) => {
         const cached = this.qualifiedNameCache.get(qualifiedName);
         if (cached !== undefined) return cached;
-        const result = this.queries.getNodesByQualifiedNameExact(qualifiedName);
+        const result = this.queries.getNodesByQualifiedNameExact(qualifiedName).filter(isGlobalCandidate);
         this.qualifiedNameCache.set(qualifiedName, result);
         return result;
       },
@@ -607,7 +606,7 @@ export class ReferenceResolver {
       getNodesByLowerName: (lowerName: string) => {
         const cached = this.lowerNameCache.get(lowerName);
         if (cached !== undefined) return cached;
-        const result = this.queries.getNodesByLowerName(lowerName);
+        const result = this.queries.getNodesByLowerName(lowerName).filter(isGlobalCandidate);
         this.lowerNameCache.set(lowerName, result);
         return result;
       },
@@ -2040,7 +2039,7 @@ export class ReferenceResolver {
         // But allow if the capitalized receiver matches a known codebase class
         if (PYTHON_BUILT_IN_METHODS.has(method)) {
           const capitalized = receiver.charAt(0).toUpperCase() + receiver.slice(1);
-          if (!this.knownNames?.has(capitalized)) {
+          if (this.context.getNodesByName(capitalized).length === 0) {
             return true;
           }
         }
@@ -2048,10 +2047,10 @@ export class ReferenceResolver {
       // A bare name colliding with a builtin method (index, get, update, count…)
       // is only a builtin when NOTHING in the codebase declares it. A declared
       // symbol with that exact name — e.g. a Flask/FastAPI view `def index()` or
-      // `def get()` — is a real reference target. Mirrors the knownNames guard on
+      // `def get()` — is a real reference target. Mirrors the filtered lookup on
       // the dotted branch above; without it, every handler named after a builtin
       // method silently loses its route→handler edge.
-      if (PYTHON_BUILT_IN_METHODS.has(name) && !this.knownNames?.has(name)) {
+      if (PYTHON_BUILT_IN_METHODS.has(name) && this.context.getNodesByName(name).length === 0) {
         return true;
       }
     }

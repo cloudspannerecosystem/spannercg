@@ -365,6 +365,7 @@ type IndexResult = {
   success: boolean;
   filesIndexed: number;
   filesSkipped: number;
+  skippedByExtension?: Record<string, number>;
   filesErrored: number;
   nodesCreated: number;
   edgesCreated: number;
@@ -414,6 +415,13 @@ function printIndexResult(clack: typeof import('@clack/prompts'), result: IndexR
     clack.log.error(`Indexing failed ${getGlyphs().dash} all ${formatNumber(result.filesErrored)} files had errors`);
   } else {
     clack.log.warn('No files found to index');
+  }
+
+  const skipped = Object.entries(result.skippedByExtension ?? {});
+  if (skipped.length) {
+    skipped.sort(([a, n], [b, m]) => m - n || a.localeCompare(b));
+    const summary = skipped.map(([ext, count]) => `${ext || '(no extension)'} (${count})`);
+    clack.log.info(`Skipped unsupported extensions: ${summary.join(', ')}`);
   }
 
   if (hasErrors) {
@@ -3139,34 +3147,38 @@ program
       }
       const limit = parseInt(options.limit || '20', 10);
 
-      const matches = await cg.searchNodes(symbol, { limit: 50 });
-      if (matches.length === 0) {
-        info(`Symbol "${symbol}" not found`);
+      // Ranked search can omit real symbols (including "_" and common names).
+      // Prefer literal names, since dots can also be part of a Bash command.
+      let targets = await cg.getNodesByName(symbol);
+      if (!targets.length && /::|\./.test(symbol)) {
+        const qualified = symbol.replaceAll('::', '.');
+        const leaf = qualified.slice(qualified.lastIndexOf('.') + 1);
+        targets = (await cg.getNodesByName(leaf)).filter(node =>
+          node.kind !== 'file' && node.language !== 'bash' &&
+          node.qualifiedName.replaceAll('::', '.') === qualified
+        );
+      }
+      if (!targets.length && !options.json) {
+        const [suggestion] = await cg.searchNodes(symbol, { limit: 50 });
+        if (suggestion) targets = [suggestion.node];
+      }
+      if (targets.length === 0) {
+        if (options.json) console.log(JSON.stringify({ symbol, found: false, callers: [] }, null, 2));
+        else info(`Symbol "${symbol}" not found`);
         cg.destroy();
         return;
       }
 
       const seen = new Set<string>();
-      const allCallers: Array<{ name: string; kind: string; filePath: string; startLine?: number }> = [];
-
-      for (const match of matches) {
-        const exactMatch = match.node.name === symbol || match.node.name.endsWith(`.${symbol}`) || match.node.name.endsWith(`::${symbol}`);
-        if (!exactMatch && matches.length > 1) continue;
-        for (const c of await cg.getCallers(match.node.id)) {
-          if (!seen.has(c.node.id)) {
-            seen.add(c.node.id);
-            allCallers.push({ name: c.node.name, kind: c.node.kind, filePath: c.node.filePath, startLine: c.node.startLine });
-          }
-        }
-      }
-
-      // Fallback: if exact filter removed everything, use the top match
-      if (allCallers.length === 0 && matches[0]) {
-        for (const c of await cg.getCallers(matches[0].node.id)) {
-          if (!seen.has(c.node.id)) {
-            seen.add(c.node.id);
-            allCallers.push({ name: c.node.name, kind: c.node.kind, filePath: c.node.filePath, startLine: c.node.startLine });
-          }
+      const allCallers: Array<{ name: string; kind: string; filePath: string; startLine?: number; callLine?: number }> = [];
+      for (const target of targets) {
+        for (const { node, edge } of await cg.getCallers(target.id)) {
+          if (seen.has(node.id)) continue;
+          seen.add(node.id);
+          allCallers.push({
+            name: node.name, kind: node.kind, filePath: node.filePath, startLine: node.startLine,
+            callLine: node.language === 'bash' ? edge.line : undefined,
+          });
         }
       }
 
@@ -3179,7 +3191,8 @@ program
       } else {
         console.log(chalk.bold(`\nCallers of "${symbol}" (${limited.length}):\n`));
         for (const node of limited) {
-          const loc = node.startLine ? `:${node.startLine}` : '';
+          const line = node.callLine ?? node.startLine;
+          const loc = line ? `:${line}` : '';
           console.log(
             chalk.cyan(node.kind.padEnd(12)) +
             chalk.white(node.name)

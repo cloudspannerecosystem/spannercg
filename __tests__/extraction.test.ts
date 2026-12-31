@@ -189,6 +189,75 @@ class ENGINE_API UNetConnectionRepControl : public UObject
   });
 });
 
+describe('Bash scripts (#82)', () => {
+  it('records callers inside conditional definitions without guessing conditional targets', () => {
+    const graph = extractFromSource('conditional.sh', [
+      'emit() { :; }',
+      'if test -n "$DEBUG"; then',
+      '  debug() { emit; }',
+      'fi',
+      'debug',
+    ].join('\n'));
+    const names = new Map(graph.nodes.map(n => [n.id, n.name]));
+    expect(graph.edges.filter(e => e.kind === 'calls').map(e =>
+      [names.get(e.source), names.get(e.target), e.line]
+    )).toEqual([['debug', 'emit', 3]]);
+  });
+
+  it('links quoted literal commands but skips expansions and concatenations', () => {
+    const graph = extractFromSource('launch.sh', [
+      'launch() { :; }',
+      'run() { "launch"; }',
+      "'launch'",
+      '"$cmd"; "launch$suffix"; "launch"more; echo "launch"',
+    ].join('\n'));
+    expect(graph.errors).toEqual([]);
+    expect(graph.edges.filter(e => e.kind === 'calls').map(e => e.line)).toEqual([2, 3]);
+  });
+
+  it('parses case arms without breaking subsequent scripts', () => {
+    for (const command of ['case "$1" in start) launch;; esac', 'launch']) {
+      const graph = extractFromSource('server.sh', `launch() { :; }\n${command}\n`);
+      expect(graph.errors).toEqual([]);
+      expect(graph.edges.filter(e => e.kind === 'calls')).toMatchObject([
+        { source: 'file:server.sh', line: 2 },
+      ]);
+    }
+  });
+
+  it('recognizes literal commands, including pipelines, substitutions and forward calls in functions', () => {
+    const graph = extractFromSource('jobs.bash', [
+      'function run { render-row | cat; }',
+      'render-row() { echo ok; }',
+      'value="$(render-row)"',
+      'MODE=fast render-row',
+    ].join('\n'));
+    expect(graph.errors).toEqual([]);
+    const render = graph.nodes.find(n => n.name === 'render-row');
+    const run = graph.nodes.find(n => n.name === 'run');
+    expect(render?.language).toBe('bash');
+    const calls = graph.edges.filter(e => e.kind === 'calls');
+    expect(calls.map(e => [e.source, e.target, e.line])).toEqual([
+      [run!.id, render!.id, 1],
+      ['file:jobs.bash', render!.id, 3],
+      ['file:jobs.bash', render!.id, 4],
+    ]);
+  });
+
+  it('does not guess targets for dynamic dispatch, external commands or redefinitions', () => {
+    const graph = extractFromSource('commands.sh', [
+      'deploy; deploy() { echo ok; }',
+      'cmd=deploy; "$cmd"; eval deploy; command deploy; ./deploy; echo deploy',
+      'other() { :; }',
+      'other() { :; }',
+      'other',
+    ].join('\n'));
+    expect(graph.nodes.some(n => n.name === 'deploy')).toBe(true);
+    expect(graph.edges.filter(e => e.kind === 'calls')).toEqual([]);
+    expect(graph.unresolvedReferences).toEqual([]);
+  });
+});
+
 describe('Language Support', () => {
   it('should report supported languages', () => {
     expect(isLanguageSupported('typescript')).toBe(true);

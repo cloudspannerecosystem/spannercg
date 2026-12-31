@@ -23,6 +23,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking Changes
 
+- Across all languages, `spannercg callers <symbol> -j` now requires an exact or qualified match. Partial names such as `hell` for `hello` return `found: false` and an empty `callers` array. Omit `-j` to keep approximate matching.
+
 - Removed duplicate `SPANNERCG_REGISTRY_PROJECT`, `SPANNERCG_REGISTRY_INSTANCE`, and `SPANNERCG_REGISTRY_ENDPOINT` environment variables in favor of the single-namespace Layer 1 connection profile (`SPANNERCG_SPANNER_BACKEND`, `SPANNERCG_SPANNER_ENDPOINT`, `SPANNERCG_SPANNER_PROJECT`, `SPANNERCG_SPANNER_INSTANCE`) plus Layer 2 target selectors (`SPANNERCG_SPANNER_DATABASE`, `SPANNERCG_REGISTRY_DATABASE`, `SPANNERCG_REGISTRY_REPO_ID`). Setting any removed `SPANNERCG_REGISTRY_{PROJECT,INSTANCE,ENDPOINT}` variable fails closed with a migration error.
 - Removed Cloud Spanner emulator (`:9010` / `SPANNER_EMULATOR_HOST`) references; local development targets Spanner Omni (`localhost:15000`).
 
