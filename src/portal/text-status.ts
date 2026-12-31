@@ -24,7 +24,7 @@ const fmt = (n: number | null | undefined): string =>
   n == null ? '—' : n.toLocaleString('en-US');
 
 const pct = (p: number | null | undefined): string =>
-  p == null ? '—' : `${Math.round(p)}%`;
+  p == null ? '—' : `${p}%`;
 
 /** Top languages by indexed file count, compact ("c, cpp +3"). */
 function langSummary(repo: RepoSummary, max = 3): string {
