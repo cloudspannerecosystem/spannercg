@@ -114,6 +114,18 @@ describe('renderInstanceStatus', () => {
     expect(out).toContain('--repo acme/'); // no <name> placeholder when repos exist
   });
 
+  it('preserves fractional percentages in the overview and repo detail', async () => {
+    const data = await buildPortalData(sources());
+    const repo = data.repos[0]!;
+    repo.quality.compilerVerifiedPct = 99.9;
+    repo.quality.refResolutionPct = 0.1;
+
+    expect(renderInstanceStatus(data)).toContain('99.9%');
+    const detail = renderRepoDetail(repo, data);
+    expect(detail).toMatch(/Compiler-verified relationships:\s+99\.9%/);
+    expect(detail).toMatch(/References resolved:\s+0\.1%/);
+  });
+
   it('substitutes the caller-supplied example repo into the Explore commands', async () => {
     const data = await buildPortalData(sources());
     const out = renderInstanceStatus(data, { exampleRepo: 'acme/valkey' });
