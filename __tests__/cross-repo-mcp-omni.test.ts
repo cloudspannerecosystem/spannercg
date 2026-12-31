@@ -119,6 +119,7 @@ describeOmni('cross-repo MCP routing over Omni', () => {
     __clearAttachCachesForTests();
 
     const dirB = makeRepo(B.gdb, B.repoId, {
+      'demo.sh': 'say_hello() { echo ok; }\ngreet() { say_hello; }\nsay_hello\n',
       'builder.ts': `export function buildRequest(url: string): string {\n  return retryHook(url);\n}\nexport function retryHook(u: string): string {\n${B_BODY}\n}\n`,
     });
     dirA = makeRepo(A.gdb, A.repoId, {
@@ -151,6 +152,13 @@ describeOmni('cross-repo MCP routing over Omni', () => {
   }, 60_000);
 
   const text = (r: { content: { text: string }[] }) => r.content.map((c) => c.text).join('\n');
+
+  it('returns Bash function and file callers from a published graph', async () => {
+    const r = await handler.execute('spannercg_callers', { repo: 'library-b', symbol: 'say_hello' });
+    expect(r.isError).not.toBe(true);
+    expect(text(r)).toContain('greet (function)');
+    expect(text(r)).toContain('demo.sh (file)');
+  }, 60_000);
 
   it('explore repo:"library-b" returns library-b\'s flow + stored body (service-a is local)', async () => {
     const r = await handler.execute('spannercg_explore', { query: 'buildRequest retryHook', repo: 'library-b' });

@@ -108,6 +108,8 @@ export interface IndexResult {
    * counts. Only set by full-index runs (indexAll), not indexFiles/sync.
    */
   filesDiscovered?: number;
+  /** Visible files rejected by extension before the indexable-file count. */
+  skippedByExtension?: Record<string, number>;
   nodesCreated: number;
   edgesCreated: number;
   errors: ExtractionError[];
@@ -1244,13 +1246,27 @@ export function scanDirectory(
   return scanDirectoryWalk(rootDir, onProgress);
 }
 
+function acceptSourceFile(
+  file: string,
+  overrides: Record<string, Language> | undefined,
+  skipped?: Map<string, number>
+): boolean {
+  if (isSourceFile(file, overrides)) return true;
+  if (skipped) {
+    const ext = path.extname(file).toLowerCase();
+    if (ext) skipped.set(ext, (skipped.get(ext) ?? 0) + 1);
+  }
+  return false;
+}
+
 /**
  * Async variant of scanDirectory that yields to the event loop periodically,
  * allowing worker threads to receive and render progress messages.
  */
 export async function scanDirectoryAsync(
   rootDir: string,
-  onProgress?: (current: number, file: string) => void
+  onProgress?: (current: number, file: string) => void,
+  skipped?: Map<string, number>
 ): Promise<string[]> {
   // Custom extension → language overrides from the project's spannercg.json.
   const overrides = loadExtensionOverrides(rootDir);
@@ -1260,7 +1276,7 @@ export async function scanDirectoryAsync(
     const files: string[] = [];
     let count = 0;
     for (const filePath of gitFiles) {
-      if (isSourceFile(filePath, overrides)) {
+      if (acceptSourceFile(filePath, overrides, skipped)) {
         files.push(filePath);
         count++;
         onProgress?.(count, filePath);
@@ -1273,7 +1289,7 @@ export async function scanDirectoryAsync(
     return files;
   }
 
-  return scanDirectoryWalk(rootDir, onProgress);
+  return scanDirectoryWalk(rootDir, onProgress, skipped);
 }
 
 /**
@@ -1281,7 +1297,8 @@ export async function scanDirectoryAsync(
  */
 function scanDirectoryWalk(
   rootDir: string,
-  onProgress?: (current: number, file: string) => void
+  onProgress?: (current: number, file: string) => void,
+  skipped?: Map<string, number>
 ): string[] {
   const files: string[] = [];
   let count = 0;
@@ -1364,7 +1381,7 @@ function scanDirectoryWalk(
               walk(fullPath, active);
             }
           } else if (stat.isFile()) {
-            if (!isIgnored(fullPath, false, active) && isSourceFile(relativePath, overrides)) {
+            if (!isIgnored(fullPath, false, active) && acceptSourceFile(relativePath, overrides, skipped)) {
               files.push(relativePath);
               count++;
               onProgress?.(count, relativePath);
@@ -1381,7 +1398,7 @@ function scanDirectoryWalk(
           walk(fullPath, active);
         }
       } else if (entry.isFile()) {
-        if (!isIgnored(fullPath, false, active) && isSourceFile(relativePath, overrides)) {
+        if (!isIgnored(fullPath, false, active) && acceptSourceFile(relativePath, overrides, skipped)) {
           files.push(relativePath);
           count++;
           onProgress?.(count, relativePath);
@@ -1586,6 +1603,7 @@ export class ExtractionOrchestrator {
     // early-run 5-10s single stalls were observed on 95k-file repos but never
     // attributed — these labels settle scan vs framework-detect vs grammars.
     const tScan = Date.now();
+    const skipped = new Map<string, number>();
     const files = await scanDirectoryAsync(this.rootDir, (current, file) => {
       onProgress?.({
         phase: 'scanning',
@@ -1593,7 +1611,7 @@ export class ExtractionOrchestrator {
         total: 0,
         currentFile: file,
       });
-    });
+    }, skipped);
     if (process.env.SPANNERCG_SYNTH_TIMINGS) console.error(`[phase-timing] scan: ${Date.now() - tScan}ms (${files.length} files)`);
 
     // Detect frameworks once per indexAll run using the scanned file list.
@@ -2144,6 +2162,7 @@ export class ExtractionOrchestrator {
       success: filesIndexed > 0 || errors.filter((e) => e.severity === 'error').length === 0,
       filesIndexed,
       filesSkipped,
+      skippedByExtension: Object.fromEntries(skipped),
       filesErrored,
       filesDiscovered: total,
       nodesCreated: totalNodes,

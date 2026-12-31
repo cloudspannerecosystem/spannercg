@@ -57,6 +57,118 @@ async function graphCounts(dir: string): Promise<{ nodes: number; edges: number 
   }
 }
 
+describe('mixed-language caller coverage (#82)', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-callers-'));
+    fs.writeFileSync(path.join(dir, 'control.py'), 'def hello():\n    return "ok"\ndef run():\n    return hello()\n');
+    fs.writeFileSync(path.join(dir, 'demo.sh'), [
+      '#!/usr/bin/env bash',
+      'say_hello() { echo ok; }',
+      'greet() { say_hello; }',
+      'say_hello',
+    ].join('\n'));
+  });
+  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+  it('distinguishes missing symbols from functions with no callers in JSON', () => {
+    fs.writeFileSync(path.join(dir, 'worker.py'), [
+      'class Worker:', '    def execute(self): pass', '    def start(self): self.execute()',
+    ].join('\n'));
+    runCodegraph(['index', '--no-store-source'], dir);
+    const query = (name: string) => JSON.parse(runCodegraph(['callers', name, '-j'], dir));
+    expect(query('hello').callers).toMatchObject([{ name: 'run' }]);
+    expect(query('Worker.execute').callers).toMatchObject([{ name: 'start' }]);
+    expect(query('Worker::execute').callers).toMatchObject([{ name: 'start' }]);
+    expect(query('run')).toEqual({ symbol: 'run', callers: [] });
+    expect(query('absent_symbol')).toEqual({ symbol: 'absent_symbol', found: false, callers: [] });
+    for (const symbol of ['say_hell', 'SAY_HELLO']) {
+      expect(query(symbol)).toEqual({ symbol, found: false, callers: [] });
+    }
+    expect(runCodegraph(['callers', 'say_hell'], dir)).toContain('greet');
+    expect(runCodegraph(['callers', 'absent_symbol'], dir)).toContain('Symbol "absent_symbol" not found');
+  }, 30_000);
+
+  it('looks up exact names independently of search ranking and filename suffixes', () => {
+    fs.writeFileSync(path.join(dir, 'Bar.java'), [
+      'package com.example.foo;',
+      'class Bar { void greet() {} void start() { greet(); } }',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'busy.py'), [
+      ...Array.from({ length: 80 }, (_, i) => `def worker_execute_${i}(): pass`),
+      'class Worker:', '    def execute(self): pass', '    def dispatch(self): self.execute()',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'short.sh'), '_() { :; }\n_\n');
+    runCodegraph(['index', '--no-store-source'], dir);
+    const query = (name: string) => JSON.parse(runCodegraph(['callers', name, '-j'], dir));
+    for (const symbol of ['com.example.foo::Bar::greet', 'com.example.foo.Bar.greet']) {
+      expect.soft(query(symbol).callers).toMatchObject([{ name: 'start' }]);
+    }
+    expect.soft(query('Worker.execute').callers).toMatchObject([{ name: 'dispatch' }]);
+    expect.soft(query('_').callers).toMatchObject([{ name: 'short.sh', callLine: 2 }]);
+    expect.soft(query('py')).toEqual({ symbol: 'py', found: false, callers: [] });
+  }, 30_000);
+
+  it('ignores shell filenames and function names when resolving Python receivers', () => {
+    fs.writeFileSync(path.join(dir, 'tools.sh'), 'Config() { :; }\n');
+    fs.writeFileSync(path.join(dir, 'app.py'), [
+      'class Tools:', '    def sh(self): pass',
+      'class DB:', '    def get(self): pass',
+      'def invoke(tools): tools.sh()',
+      'def read(config): return config.get("key")',
+    ].join('\n'));
+    runCodegraph(['index', '--no-store-source'], dir);
+    const query = (name: string) => JSON.parse(runCodegraph(['callers', name, '-j'], dir));
+    expect.soft(query('sh').callers).toMatchObject([{ name: 'invoke', filePath: 'app.py' }]);
+    expect.soft(query('get')).toEqual({ symbol: 'get', callers: [] });
+  }, 30_000);
+
+  it('reports both function and file callers without storing source', () => {
+    fs.writeFileSync(path.join(dir, 'other.bash'), 'say_hello\nhello\n');
+    fs.appendFileSync(path.join(dir, 'control.py'), 'def unrelated():\n    say_hello()\n    SAY_HELLO()\n');
+    runCodegraph(['index', '--no-store-source'], dir);
+    const { callers } = JSON.parse(runCodegraph(['callers', 'say_hello', '--json'], dir));
+    expect(callers).toHaveLength(2);
+    expect(callers).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'greet', kind: 'function', callLine: 3 }),
+      expect.objectContaining({ name: 'demo.sh', kind: 'file', callLine: 4 }),
+    ]));
+  }, 30_000);
+
+  it('keeps shell functions out of qualified and framework lookups', () => {
+    fs.writeFileSync(path.join(dir, 'requirements.txt'), 'fastapi\n');
+    fs.writeFileSync(path.join(dir, 'main.py'), [
+      'from external import get_token',
+      'def api(): return get_token()',
+      'def release(lib): lib.deploy()',
+    ].join('\n'));
+    fs.writeFileSync(path.join(dir, 'tools.sh'), [
+      'get_token() { :; }', 'lib.deploy() { :; }', 'get_token', 'lib.deploy',
+    ].join('\n'));
+    runCodegraph(['index', '--no-store-source'], dir);
+    for (const symbol of ['get_token', 'lib.deploy']) {
+      const result = JSON.parse(runCodegraph(['callers', symbol, '-j'], dir));
+      expect(result.callers).toMatchObject([{ name: 'tools.sh' }]);
+    }
+  }, 30_000);
+
+  it('includes rare unsupported extensions beyond the ten most common', () => {
+    for (let i = 0; i < 11; i++) fs.writeFileSync(path.join(dir, 'file.ext' + i), '');
+    fs.writeFileSync(path.join(dir, 'script.fish'), '');
+    expect(runCodegraph(['index'], dir)).toContain('.fish (1)');
+  }, 30_000);
+
+  it.each([false, true])('counts only visible unsupported extensions (git=%s)', git => {
+    if (git) execFileSync('git', ['init', '-q'], { cwd: dir });
+    fs.writeFileSync(path.join(dir, '.gitignore'), 'ignored.xyz\n');
+    for (const file of ['one.xyz', 'two.XYZ', 'ignored.xyz']) fs.writeFileSync(path.join(dir, file), '');
+    const output = runCodegraph(['index'], dir);
+    expect(output).toContain('Indexed 2 files');
+    expect(output).toContain('.xyz (2)');
+    expect(output).not.toContain('PARTIAL');
+  }, 30_000);
+});
+
 describe('spannercg index — full re-index keeps the graph populated (#874)', () => {
   let tempDir: string;
 

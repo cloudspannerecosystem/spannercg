@@ -445,9 +445,13 @@ The quick start above covers the main path. The guides cover the rest:
 
 ## Language support
 
-Every supported language gets the same treatment: full structural extraction and cross-file resolution into one graph, with no per-language setup.
+SpannerCG detects supported languages automatically and indexes them into one graph.
 
 TypeScript · JavaScript · ArkTS · Python · Go · Rust · Java · C# · VB.NET · PHP · Ruby · C · C++ · CUDA · Objective-C · Metal · Swift · Kotlin · Scala · Dart · Lua · Luau · R · Nix · Erlang · CFML · COBOL · Solidity · Terraform/OpenTofu · Svelte · Vue · Astro · Liquid · Pascal/Delphi
+
+For Bash (`.sh` and `.bash`), SpannerCG links bare and simply quoted commands inside functions and at file scope to unambiguous top-level functions in the same script. Dynamic dispatch and calls across sourced scripts remain unresolved. Bash callers include the call site in `callLine`.
+
+`spannercg index` lists skipped file counts for every unsupported extension. `spannercg callers <symbol> -j` returns `found: false` with an empty `callers` array when no exact or qualified match exists. A known symbol with no callers keeps the existing empty array without that flag. Interactive output still allows approximate matches.
 
 Compiler-verified accuracy through `--scip` is available for TypeScript/JavaScript, Python, Java, Kotlin, C#, Go, Rust, Ruby, and C/C++. Every other language indexes with best-effort reference resolution.
 
