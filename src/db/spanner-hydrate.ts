@@ -60,6 +60,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
+import { readSourceSync } from '../redact';
+import { shouldRedactSecrets } from '../project-config';
 import type { QueryBuilder } from './queries';
 import type { SpannerStore } from './spanner-store';
 import type { Node, Edge, UnresolvedReference } from '../types';
@@ -244,9 +246,10 @@ export async function hydrateScratchFromRemote(opts: {
   const removed: string[] = [];
   for (const f of inventory) {
     const abs = path.join(projectRoot, f.path);
-    let bytes: Buffer;
+    let bytes: Buffer | string;
     try {
-      bytes = fs.readFileSync(abs);
+      // Hash what the index hashed: the redacted text when the project opted in.
+      bytes = shouldRedactSecrets(projectRoot) ? readSourceSync(projectRoot, f.path, abs) : fs.readFileSync(abs);
     } catch {
       removed.push(f.path);
       continue;
@@ -301,7 +304,7 @@ export async function hydrateScratchFromRemote(opts: {
   const parseTargets = [...changed, ...added].filter((p) => fs.existsSync(path.join(projectRoot, p)));
   for (const rel of parseTargets) {
     try {
-      const res = extractFromSource(rel, fs.readFileSync(path.join(projectRoot, rel), 'utf8'));
+      const res = extractFromSource(rel, readSourceSync(projectRoot, rel, path.join(projectRoot, rel)));
       for (const r of res.unresolvedReferences) {
         referenced.add(r.referenceName);
         const tail = r.referenceName.split(/::|\./).pop();

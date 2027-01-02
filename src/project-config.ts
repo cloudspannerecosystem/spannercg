@@ -81,6 +81,12 @@ export interface ProjectConfig {
    * without a local checkout. Defaults to `false` (opt-in).
    */
   storeSource?: boolean;
+  /**
+   * Replace recognised secrets in source (passwords, keys, tokens) with `*`
+   * before anything is indexed, stored or returned. Defaults to `false`:
+   * answers quote source verbatim. Turning it on needs a re-index.
+   */
+  redactSecrets?: boolean;
 }
 
 /** Parsed, validated view of a project's `spannercg.json`. */
@@ -89,6 +95,7 @@ interface ParsedConfig {
   includeIgnored: string[];
   exclude: string[];
   include: string[];
+  redactSecrets: boolean;
 }
 
 interface CacheEntry {
@@ -111,6 +118,7 @@ const EMPTY_CONFIG: ParsedConfig = Object.freeze({
   includeIgnored: Object.freeze([]) as unknown as string[],
   exclude: Object.freeze([]) as unknown as string[],
   include: Object.freeze([]) as unknown as string[],
+  redactSecrets: false,
 });
 
 /**
@@ -163,15 +171,26 @@ function parseConfig(file: string): ParsedConfig {
   const includeIgnored = extractIncludeIgnored(parsed, file);
   const exclude = extractExclude(parsed, file);
   const include = extractInclude(parsed, file);
+  const redactSecrets = extractRedactSecrets(parsed, file);
   if (
     extensions === EMPTY_EXTENSIONS &&
     includeIgnored.length === 0 &&
     exclude.length === 0 &&
-    include.length === 0
+    include.length === 0 &&
+    !redactSecrets
   ) {
     return EMPTY_CONFIG;
   }
-  return { extensions, includeIgnored, exclude, include };
+  return { extensions, includeIgnored, exclude, include, redactSecrets };
+}
+
+/** Validate `redactSecrets`: only the boolean `true` turns it on, and a mistyped value is reported. */
+function extractRedactSecrets(parsed: object, file: string): boolean {
+  const raw = (parsed as ProjectConfig).redactSecrets;
+  if (raw !== undefined && typeof raw !== 'boolean') {
+    logWarn(`Ignoring "redactSecrets" in ${PROJECT_CONFIG_FILENAME}: must be true or false`, { file });
+  }
+  return raw === true;
 }
 
 /**
@@ -350,6 +369,11 @@ export function loadExcludePatterns(rootDir: string): string[] {
  */
 export function loadIncludePatterns(rootDir: string): string[] {
   return loadParsedConfig(rootDir).include;
+}
+
+/** Whether the project opted in to blanking recognised secrets in source, mtime-cached. */
+export function shouldRedactSecrets(rootDir: string): boolean {
+  return loadParsedConfig(rootDir).redactSecrets;
 }
 
 /** Test/maintenance hook: forget cached config (e.g. after rewriting it in a test). */

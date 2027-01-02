@@ -18,6 +18,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
 import { execFileSync } from 'child_process';
+import { readSource, readSourceSync } from '../redact';
 import {
   Language,
   FileRecord,
@@ -1497,7 +1498,7 @@ export class ExtractionOrchestrator {
         const full = validatePathWithinRoot(rootDir, relativePath);
         if (!full) return null;
         try {
-          return fs.readFileSync(full, 'utf-8');
+          return readSourceSync(rootDir, relativePath, full);
         } catch {
           return null;
         }
@@ -1905,7 +1906,7 @@ export class ExtractionOrchestrator {
               logWarn('Path traversal blocked in batch reader', { filePath: fp });
               return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: new Error('Path traversal blocked') };
             }
-            const content = await fsp.readFile(fullPath, 'utf-8');
+            const content = await readSource(this.rootDir, fp, fullPath);
             const stats = await fsp.stat(fullPath);
             return { filePath: fp, content, stats, error: null as Error | null };
           } catch (err) {
@@ -2057,7 +2058,7 @@ export class ExtractionOrchestrator {
         try {
           const fullPath = validatePathWithinRoot(this.rootDir, filePath);
           if (!fullPath) continue;
-          content = await fsp.readFile(fullPath, 'utf-8');
+          content = await readSource(this.rootDir, filePath, fullPath);
         } catch {
           continue;
         }
@@ -2101,7 +2102,7 @@ export class ExtractionOrchestrator {
           try {
             const fullPath = validatePathWithinRoot(this.rootDir, filePath);
             if (!fullPath) continue;
-            fullContent = await fsp.readFile(fullPath, 'utf-8');
+            fullContent = await readSource(this.rootDir, filePath, fullPath);
           } catch {
             continue;
           }
@@ -2222,7 +2223,7 @@ export class ExtractionOrchestrator {
     let stats: fs.Stats;
     try {
       stats = await fsp.stat(fullPath);
-      content = await fsp.readFile(fullPath, 'utf-8');
+      content = await readSource(this.rootDir, relativePath, fullPath);
     } catch (error) {
       return {
         nodes: [],
@@ -2801,7 +2802,7 @@ export class ExtractionOrchestrator {
       // New, or size/mtime changed — read + hash to confirm a real content change.
       let content: string;
       try {
-        content = fs.readFileSync(fullPath, 'utf-8');
+        content = readSourceSync(this.rootDir, filePath, fullPath);
       } catch (error) {
         logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
         continue;
@@ -2886,7 +2887,7 @@ export class ExtractionOrchestrator {
         const fullPath = path.join(this.rootDir, filePath);
         let content: string;
         try {
-          content = fs.readFileSync(fullPath, 'utf-8');
+          content = readSourceSync(this.rootDir, filePath, fullPath);
         } catch (error) {
           logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
           continue;
@@ -2931,7 +2932,7 @@ export class ExtractionOrchestrator {
       const fullPath = path.join(this.rootDir, filePath);
       let content: string;
       try {
-        content = fs.readFileSync(fullPath, 'utf-8');
+        content = readSourceSync(this.rootDir, filePath, fullPath);
       } catch (error) {
         logDebug('Skipping unreadable file while detecting changes', { filePath, error: String(error) });
         continue;

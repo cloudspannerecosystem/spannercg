@@ -66,6 +66,16 @@ Repeat these steps for each repo. All repos share the one instance, and engineer
 
 **Note:** `spannercg index` works without `--scip`, but symbol references then resolve by best-effort name matching instead of compiler-verified data. Answer quality may vary. For the full output of each onboarding command, see the [quick start](README.md#get-started).
 
+### Keep secrets in source out of the graph
+
+Config files such as `application.yml` are always indexed by key, without values. Source code is quoted as written, so a password in a constant is indexed too. To replace recognised passwords, keys, and tokens with `*` before anything is indexed, stored, or returned, add this to the repo's `spannercg.json`:
+
+```json
+{ "redactSecrets": true }
+```
+
+Line and column positions don't change. Redaction recognises common forms only, so still remove the secret from the code and rotate it. On a repo that is already indexed, [drop it and add it back](#drop-a-repo-and-add-it-back) for the setting to reach every file.
+
 ## View every repo in the dashboard
 
 The dashboard is the quickest way to inspect the instance. To start it, run the following command from any directory:

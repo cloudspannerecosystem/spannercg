@@ -32,7 +32,8 @@
  * the handlers.
  */
 
-import { existsSync, readFileSync, statSync } from 'fs';
+import { existsSync, statSync } from 'fs';
+import { readSourceSync } from '../redact';
 import { createHash } from 'crypto';
 import { validatePathWithinRoot } from '../utils';
 import { SpannerBackendError } from '../errors';
@@ -135,7 +136,7 @@ class HybridSource implements SourceProvider {
         return { text: null, freshness: 'as-built', fromDisk: false, rangesTrustworthy: true };
       }
       if (existsSync(absPath)) {
-        try { diskText = readFileSync(absPath, 'utf-8'); } catch { diskText = null; }
+        try { diskText = readSourceSync(root, relPath, absPath); } catch { diskText = null; }
       }
       // No local bytes → serve the as-built stored body (may be null).
       if (diskText === null) {
