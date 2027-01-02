@@ -13,6 +13,7 @@
  * Outputs structured context ready to inject into Claude.
  */
 
+import { readSourceSync } from '../redact';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
@@ -1365,7 +1366,7 @@ export class ContextBuilder {
     }
 
     try {
-      const content = fs.readFileSync(filePath, 'utf-8');
+      const content = readSourceSync(this.projectRoot, node.filePath, filePath);
       const lines = content.split('\n');
 
       // Extract lines (1-indexed to 0-indexed)

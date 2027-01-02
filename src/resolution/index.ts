@@ -12,6 +12,7 @@
  * Coordinates all reference resolution strategies.
  */
 
+import { readSourceSync } from '../redact';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Language, Node, UnresolvedReference, Edge } from '../types';
@@ -429,7 +430,7 @@ export class ReferenceResolver {
     }
     const fullPath = path.join(this.projectRoot, filePath);
     try {
-      const content = fs.readFileSync(fullPath, 'utf-8');
+      const content = readSourceSync(this.projectRoot, filePath, fullPath);
       this.fileCache.set(filePath, content);
       return content;
     } catch (error) {

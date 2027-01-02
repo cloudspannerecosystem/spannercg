@@ -33,6 +33,7 @@
 
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
+import { readSourceSync } from '../redact';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Node, Edge, FileRecord } from '../types';
@@ -570,7 +571,7 @@ export async function pushFileContents(
     if (abs === null) continue;
     let text: string;
     try {
-      text = fs.readFileSync(abs, 'utf-8');
+      text = readSourceSync(projectRoot, p, abs);
     } catch {
       continue; // file gone/unreadable at push time — no body stored
     }
